@@ -21,6 +21,8 @@ import os
 from dataclasses import dataclass
 from typing import Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
+from .utils import parse_flag
+
 #: Minimum genomes for a reliable persistent/shell/cloud partitioning, from PPanGGOLiN's guidance.
 #: Smaller groups are still built and flagged.
 RELIABLE_GENOMES = 15
@@ -73,10 +75,17 @@ def read_clusters(path: str) -> Dict[str, List[Tuple[str, bool]]]:
             genome = (row.get("genome") or "").strip()
             if not cluster or not genome:
                 continue
-            representative = (row.get("representative") or "").strip().lower() in (
-                "yes",
-                "true",
-                "1",
+            # `dereplicate` writes yes/no; a hand-made file may use another spelling. A cell that
+            # is neither stops the read, since every genome read as non-representative would lose
+            # the cluster its pangenome is built around.
+            representative = (
+                parse_flag(
+                    row.get("representative"),
+                    path=path,
+                    column="representative",
+                    row="genome %s in cluster %s" % (genome, cluster),
+                )
+                is True
             )
             out.setdefault(cluster, []).append((genome, representative))
     return out

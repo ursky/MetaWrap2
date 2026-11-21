@@ -191,8 +191,10 @@ LEARNED_DEVICES = ("cpu", "cuda", "auto")
 #: and a CPU run of the same seeded network need not agree, so results would depend on the host.
 #:
 #: The GPU path is much faster: COMEBin on CPU used over 280 CPU-hours on three CAMI2 samples
-#: without finishing, against 7.1 for metaBAT2 and MaxBin2 together. Use ``--device auto`` or
-#: ``--device cuda``; `benchmark` measures the GPU arms separately.
+#: before it was stopped, against 7.1 for metaBAT2 and MaxBin2 together, and one CPU epoch costs
+#: about COMEBIN_CPU_EPOCH_FACTOR times one GPU epoch. Use ``--device auto`` or ``--device cuda``;
+#: `benchmark` measures the GPU arms separately. SemiBin2 and VAMB also train faster on a GPU, at
+#: hours rather than days on a CPU (VAMB 4.9 GPU cpu-hours against 67).
 DEFAULT_LEARNED_DEVICE = "cpu"
 #: Where COMEBin writes its final bin set. The intermediate clusterings under
 #: ``comebin_res/cluster_res`` are candidates, selected among on single-copy marker genes.
@@ -201,6 +203,33 @@ COMEBIN_BIN_DIR = os.path.join("comebin_res", "comebin_res_bins")
 #: so the underlying defaults (1000/1001) always apply. When ``-l`` is higher, the assembly given to
 #: COMEBin is pre-filtered; see _comebin_assembly.
 COMEBIN_MIN_LEN = 1000
+#: Epochs COMEBin trains for, from its own default. Used in the CPU cost note.
+COMEBIN_EPOCHS = 200
+#: One training epoch of the same dataset on a CPU and on one GPU, measured on a deeply sequenced
+#: co-assembly. The CPU run does finish; in an end-to-end comparison over six datasets COMEBin on
+#: CPU was 90% of the pipeline's whole CPU time.
+COMEBIN_CPU_HOURS_PER_EPOCH = 0.95
+COMEBIN_GPU_SECONDS_PER_EPOCH = 102.5
+#: The ratio of the two, so the note and the preset help cannot drift from the measurements.
+COMEBIN_CPU_EPOCH_FACTOR = round(COMEBIN_CPU_HOURS_PER_EPOCH * 3600 / COMEBIN_GPU_SECONDS_PER_EPOCH)
+#: Peak GPU memory of that run, in GB, so the note can say what size of card is enough.
+COMEBIN_PEAK_GPU_GB = 4.7
+#: Warned before COMEBin trains on a CPU. The cost is why the `deep` preset defaults to
+#: --device cuda; naming --comebin keeps the CPU default, so a CPU run is reported here.
+COMEBIN_CPU_NOTE = (
+    "COMEBin is training on the CPU, which costs about %dx more per epoch than on one GPU (about "
+    "%.2f hours per epoch against %.1f seconds, over %d epochs). Train it on a GPU with "
+    "--device cuda, or --device auto on a machine with one (the measured peak was %.1f GB of GPU "
+    "memory), or run --preset default, which bins with metaBAT2 and SemiBin2 and leaves COMEBin "
+    "out."
+    % (
+        COMEBIN_CPU_EPOCH_FACTOR,
+        COMEBIN_CPU_HOURS_PER_EPOCH,
+        COMEBIN_GPU_SECONDS_PER_EPOCH,
+        COMEBIN_EPOCHS,
+        COMEBIN_PEAK_GPU_GB,
+    )
+)
 # ───────────────────────────────────────────────────────────────────────────────────────────
 
 #: Every binner this module can run, in the order their bin sets are passed downstream. Each name
@@ -243,30 +272,40 @@ BAM_BINNERS: Tuple[str, ...] = ("concoct", "semibin2", "vamb", "comebin")
 #:
 #: metaBAT2 is the third member on cost. The best trio by union, COMEBin + SemiBin2 + MaxBin2,
 #: reaches 182 genomes against 181, but MaxBin2 costs 24.5 cpu-hours against metaBAT2's ~1.5, and
-#: only 37.7% of MaxBin2's bins pass GUNC. metaBAT2 reuses the depth table SemiBin2 already built;
+#: only 37.7% of all the bins in MaxBin2's own set pass GUNC. metaBAT2 reuses the depth table
+#: SemiBin2 already built;
 #: VAMB costs 4.9 cpu-hours on a GPU (67 on a CPU) and CONCOCT 238. metaBAT2 is also the most widely
 #: validated of the six.
 #:
-#: `deep` needs a GPU. COMEBin on CPU reached epoch 20 of 200 after 305 cpu-hours and was stopped;
-#: on one GPU the same run finishes in 40. `deep` therefore defaults to `--device cuda` (see
-#: GPU_PRESETS).
+#: `deep` is meant for a GPU. COMEBin on CPU reached epoch 20 of 200 after 305 cpu-hours and was
+#: stopped; on one GPU the same run finishes in 40. A CPU run does finish, at about
+#: COMEBIN_CPU_EPOCH_FACTOR times the cost per epoch (COMEBIN_CPU_NOTE says so before it starts).
+#: `deep` therefore defaults to `--device cuda` (see GPU_PRESETS).
 #:
 #: The two hidden entries are the former `fast` and `very-fast` presets (metaBAT2 + MaxBin2, and
 #: metaBAT2 alone). They still run, so existing sheets and scripts keep working, but they are left
 #: out of --help, error messages and the docs: end to end they returned 41 and 36 clean MAGs, fewer
 #: than metaWRAP 1's 48.
+#: `exhaustive` runs every binner MetaWrap2 can run. It is not a recommendation and no benchmark
+#: supports it: on the datasets measured here, adding MaxBin2, CONCOCT and VAMB to `deep` costs far
+#: more than it returns, and more input bin sets do not by themselves yield more genomes. It exists
+#: because the consolidator takes any number of bin sets and some users want all of them, for a
+#: single difficult sample or to see what each binner contributes. Like `deep` it needs a GPU to be
+#: practical, and CONCOCT and MaxBin2 dominate its cost.
 PRESETS: Dict[str, Tuple[str, ...]] = {
     "default": ("metabat2", "semibin2"),
     # Three different algorithm families. See the note above for the margin over COMEBin alone, and
     # for why the third member is metaBAT2 and not the binner that adds one genome to the union.
     "deep": ("metabat2", "semibin2", "comebin"),
+    # Every binner, in BINNERS order so the bin sets reach the consolidator in a fixed order.
+    "exhaustive": BINNERS,
     # Hidden: accepted, not listed.
     "fast": ("metabat2", "maxbin2"),
     "very-fast": ("metabat2",),
 }
 
 #: The presets --help, error messages and the docs list. The rest of PRESETS is hidden.
-ADVERTISED_PRESETS: Tuple[str, ...] = ("default", "deep")
+ADVERTISED_PRESETS: Tuple[str, ...] = ("default", "deep", "exhaustive")
 
 #: Older preset names that are still accepted, mapped to the current name. `deep` was called `slow`
 #: up to 2.1.3 and `gpu` in 2.1.4.
@@ -274,7 +313,7 @@ PRESET_ALIASES: Dict[str, str] = {"gpu": "deep", "slow": "deep"}
 
 #: Presets whose learned binners need a GPU to finish in reasonable time. They default to
 #: ``--device cuda``; an explicit ``--device`` overrides this.
-GPU_PRESETS = frozenset({"deep"})
+GPU_PRESETS = frozenset({"deep", "exhaustive"})
 
 
 def resolve_preset(name: Optional[str]) -> Optional[str]:
@@ -337,8 +376,10 @@ def _parse_args(argv: List[str]) -> argparse.Namespace:
         metavar="{%s}" % ",".join(ADVERTISED_PRESETS),
         help="which binners to run. 'default' is metaBAT2 + SemiBin2. 'deep' adds COMEBin and "
         "trains SemiBin2 and COMEBin on a GPU (--device cuda unless --device is given); on CPU "
-        "COMEBin did not finish three CAMI2 samples in 280 CPU-hours. Ignored if you name binners "
-        "yourself",
+        "COMEBin costs about %dx more per training epoch. 'exhaustive' runs all %d binners (%s), "
+        "which no benchmark here recommends: it costs far more than it returns and is offered for "
+        "a single difficult sample or to see what each binner contributes. Ignored if you name "
+        "binners yourself" % (COMEBIN_CPU_EPOCH_FACTOR, len(BINNERS), ", ".join(BINNERS)),
     )
     p.add_argument("--metabat2", action="store_true", help="bin with metaBAT2")
     p.add_argument("--maxbin2", action="store_true", help="bin with MaxBin2")
@@ -1251,6 +1292,11 @@ def _run_comebin(args, env, work, assembly_copy):
     # Check before the output directory is made and the augmentation pass starts. COMEBin can run
     # for hours.
     gpu_preflight(args, device)
+    if not device.startswith("cuda"):
+        # Reported here rather than at --preset time, because `--device auto` resolves to the CPU
+        # only once this binner's env has been probed. SemiBin2 and VAMB get no such note: their
+        # CPU runs cost hours, not days (see DEFAULT_LEARNED_DEVICE and the tier table).
+        warning(COMEBIN_CPU_NOTE)
     pin = gpu_pin(device)
     out = os.path.join(work, "comebin_out")
     ensure_dir(out)

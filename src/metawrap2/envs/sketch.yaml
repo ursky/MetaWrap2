@@ -1,0 +1,17 @@
+# Read sketching for co-assembly grouping (`group_samples`).
+#
+# Its own environment because sourmash is in none of the others, and because the grouping step
+# needs the branchwater plugin: core sourmash's sketcher and comparison are single-threaded, and
+# sketching 50 metagenomes with them is hours instead of minutes. The plugin provides
+# `sourmash scripts manysketch` and `sourmash scripts pairwise`, which are the two commands the
+# module runs.
+#
+# sourmash-minimal rather than sourmash: the full package pulls matplotlib and a Qt stack for
+# plotting commands this module never calls. The `sourmash` executable is the same.
+name: metawrap2-sketch
+channels:
+  - conda-forge
+  - bioconda
+dependencies:
+  - sourmash-minimal >=4.8.11
+  - sourmash_plugin_branchwater >=0.9.11

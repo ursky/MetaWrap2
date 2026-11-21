@@ -26,6 +26,9 @@ SPACE_MULTIPLIERS: Dict[str, float] = {
     "reassemble_bins": 6.0,
     "bin_refinement": 2.0,
     "quant_bins": 2.0,
+    # Sketches are about 1/1000 of the distinct k-mers, so the output is a rounding error on the
+    # input. The multiplier covers the sketch zip and the pairwise table only.
+    "group_samples": 0.1,
     "kraken2": 1.5,
     "classify_bins": 2.0,
     "annotate_bins": 1.5,

@@ -18,6 +18,9 @@ from typing import Dict, List, NamedTuple, Optional
 from .cmdtemplate import fill_command
 from .command import run, runner
 from .constants import BIN_EXTENSION
+from .utils import FLAG_MISSING as _FLAG_MISSING
+from .utils import FLAG_WORDS as _FLAG_WORDS
+from .utils import flag_text
 
 #: GUNC's clade-separation-score threshold; above it a bin is called chimeric. 0.45 is GUNC's
 #: published cut-off (Orakov et al., Genome Biology 2021;22:178), kept for comparability.
@@ -99,16 +102,19 @@ def passed_value(raw: object) -> Optional[bool]:
 
     ``nan`` is None, not False: GUNC writes it when a bin has too little reference representation
     to be assessed.
+
+    The words come from :data:`metawrap2.utils.FLAG_WORDS`, the vocabulary every yes/no column
+    uses. Unlike :func:`metawrap2.utils.parse_flag` this returns None for anything else rather than
+    raising, because :func:`parse_report` then falls back to :data:`CSS_THRESHOLD`, which is a
+    measurement of the same bin.
     """
     if raw is None:
         return None
     text = str(raw).strip().lower()
-    if text in ("", "nan", "na", "none"):
+    if text in _FLAG_MISSING:
         return None
-    if text in ("true", "yes", "pass", "passed"):
-        return True
-    if text in ("false", "no", "fail", "failed"):
-        return False
+    if text in _FLAG_WORDS:
+        return _FLAG_WORDS[text]
     try:
         return float(text) != 0.0
     except ValueError:
@@ -188,7 +194,8 @@ def run_gunc(
 def annotate_stats(stats_path: str, verdicts: Dict[str, Verdict]) -> int:
     """Add ``gunc_css`` and ``gunc_pass`` to a ``.stats.tsv``; return how many rows were annotated.
 
-    A bin GUNC did not score gets empty cells, not a pass or a fail.
+    A bin GUNC did not score gets empty cells, not a pass or a fail. The verdict is written with
+    :func:`metawrap2.utils.flag_text`, the one spelling every reader of the column accepts.
     """
     if not os.path.isfile(stats_path):
         return 0
@@ -216,7 +223,7 @@ def annotate_stats(stats_path: str, verdicts: Dict[str, Verdict]) -> int:
         verdict = verdicts.get(row[0])
         if verdict is not None:
             row[css_at] = "%.4f" % verdict.css
-            row[pass_at] = "yes" if verdict.passed else "no"
+            row[pass_at] = flag_text(verdict.passed)
             annotated += 1
         out.append(row)
     with open(stats_path, "w") as fh:

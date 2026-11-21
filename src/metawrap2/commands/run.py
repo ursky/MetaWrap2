@@ -54,6 +54,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+from .. import grouping as _grouping
 from .. import limits as _limits
 from .. import provenance as _provenance
 from .. import slurm as _slurm
@@ -68,6 +69,7 @@ from ..modules import _common
 from ..modules import binning as _binning
 from ..modules import coverage as _coverage
 from ..modules import dereplicate as _dereplicate
+from ..modules import group_samples as _group_samples
 
 if sys.version_info >= (3, 11):
     import tomllib as _toml
@@ -77,6 +79,7 @@ else:  # pragma: no cover - exercised on <3.11
 #: Steps in pipeline order. Each is a module name; the driver knows how to wire each one.
 ALL_STEPS: Tuple[str, ...] = (
     "read_qc",
+    "group_samples",
     "assembly",
     "kraken2",
     "coverage",
@@ -90,9 +93,10 @@ ALL_STEPS: Tuple[str, ...] = (
     "blobology",
 )
 
-#: Steps that apply only when each sample is assembled separately: `coverage` builds one depth
-#: table across the assemblies and `dereplicate` merges the per-sample bin sets into one catalogue.
-COHORT_ONLY_STEPS = frozenset({"coverage", "dereplicate"})
+#: Steps that apply only when each sample is assembled separately: `group_samples` chooses which
+#: samples share an assembly, `coverage` builds one depth table across the assemblies and
+#: `dereplicate` merges the per-group bin sets into one catalogue.
+COHORT_ONLY_STEPS = frozenset({"group_samples", "coverage", "dereplicate"})
 
 #: What a cohort loses when each of those steps is left out of a pinned `steps` list.
 COHORT_ONLY_LOSSES: Dict[str, str] = {
@@ -111,11 +115,17 @@ DEFAULT_STEPS: Tuple[str, ...] = (
     "quant_bins",
 )
 
-#: Default cohort steps: the same path plus the two cohort-only stages. `reassemble_bins` is left
-#: out because it is the most expensive step and would run once per sample; add it to `steps` if
+#: Default cohort steps: the same path plus the three cohort-only stages. `reassemble_bins` is left
+#: out because it is the most expensive step and would run once per group; add it to `steps` if
 #: wanted.
+#:
+#: `group_samples` is on by default because the measurement says so: on 50 gut metagenomes its
+#: grouping recovered 89 dereplicated clean high-quality MAGs against 22 for one-assembly-per-sample,
+#: for 19.3 GB of peak assembly memory against 1.8 GB. `--no-grouping` restores one assembly per
+#: sample.
 COHORT_STEPS: Tuple[str, ...] = (
     "read_qc",
+    "group_samples",
     "assembly",
     "coverage",
     "binning",
@@ -137,7 +147,12 @@ DEFAULT_BINNERS: Tuple[str, ...] = tuple(
 
 #: Modules that accept -m/--memory in GB. The driver divides its budget between concurrent
 #: steps and passes each one its share.
-MEMORY_MODULES = frozenset({"assembly", "binning", "bin_refinement", "reassemble_bins"})
+#:
+#: `group_samples` is here because -m is what sizes its groups: it converts the memory grant into
+#: the k-mer ceiling the largest group may hold, so `cohort -m 32` plans assemblies for 32 GB.
+MEMORY_MODULES = frozenset(
+    {"assembly", "binning", "bin_refinement", "reassemble_bins", "group_samples"}
+)
 
 #: Per-sample steps; everything else operates on the study as a whole.
 PER_SAMPLE_STEPS = frozenset({"read_qc"})
@@ -189,6 +204,10 @@ class Study:
     coassemble: bool = True
     steps: Tuple[str, ...] = DEFAULT_STEPS
     module_options: Dict[str, List[str]] = field(default_factory=dict)
+    #: sample name -> co-assembly group label. Empty means one assembly per sample. Filled either
+    #: from a `group = ` key per `[[samples]]` in the sheet or by the `group_samples` module, which
+    #: the driver runs before planning because the planner is static (see `plan_steps`).
+    groups: Dict[str, str] = field(default_factory=dict)
     #: True when the sheet set `coassemble` either way, as opposed to taking the default.
     coassemble_chosen: bool = False
     #: True when the sheet named the steps. The default depends on the assembly mode, which can
@@ -286,6 +305,7 @@ def load_sheet(path: str) -> Study:
         raise ValueError("%s defines no samples. See `metawrap2 run --example`." % path)
 
     samples: List[Sample] = []
+    groups: Dict[str, str] = {}
     seen = set()
     for i, entry in enumerate(raw_samples, start=1):
         if not isinstance(entry, dict):
@@ -309,6 +329,27 @@ def load_sheet(path: str) -> Study:
             raise ValueError("%s uses the sample name %r more than once" % (path, name))
         seen.add(name)
         samples.append(Sample(name=name, r1=r1, r2=r2, layout=layout))
+        group = entry.get("group")
+        if group is not None:
+            if not str(group).strip():
+                raise ValueError("sample %d in %s has an empty 'group'" % (i, path))
+            groups[name] = str(group).strip()
+
+    # A sheet that groups some samples and not others would leave the rest in no assembly at all,
+    # so it is an error rather than a partial grouping.
+    if groups and len(groups) != len(samples):
+        ungrouped = [s.name for s in samples if s.name not in groups]
+        raise ValueError(
+            "%s gives a 'group' for %d of its %d samples; %s %s none. Every sample needs a group, "
+            "or none of them do (then `cohort` chooses the groups)."
+            % (
+                path,
+                len(groups),
+                len(samples),
+                ", ".join(ungrouped[:5]),
+                "has" if len(ungrouped) == 1 else "have",
+            )
+        )
 
     settings = data.get("settings") or {}
     chosen = bool(settings.get("steps"))
@@ -332,6 +373,7 @@ def load_sheet(path: str) -> Study:
         steps=steps,
         module_options=module_options,
         steps_chosen=chosen,
+        groups=groups,
     )
     resolve_steps(study, mode_final=False)
     return study
@@ -387,6 +429,10 @@ r2 = "RAW_READS/ERR011348_2.fastq.gz"
 # name = "SRR999"
 # r1 = "RAW_READS/SRR999.fastq.gz"
 # layout = "single"
+
+# `metawrap2 cohort` chooses which samples are co-assembled together (`group_samples`). To decide
+# that yourself instead, give every sample a `group` key and the step does not run:
+#   group = "G1"
 """
 
 
@@ -447,6 +493,32 @@ class Layout:
 
     def sample_assembly(self, sample: str) -> str:
         return os.path.join(self.sample_assembly_dir(sample), "final_assembly.fasta")
+
+    def group_assembly_dir(self, group: str) -> str:
+        """Where one co-assembly group's assembly goes.
+
+        The same place a single sample's assembly goes, because a group of one is a sample: a
+        cohort without grouping keeps the directory names it has today.
+        """
+        return self._p("ASSEMBLY", group)
+
+    def group_assembly(self, group: str) -> str:
+        return os.path.join(self.group_assembly_dir(group), "final_assembly.fasta")
+
+    def group_pair(self, group: str) -> Tuple[str, str]:
+        """The concatenated reads of a multi-sample group, built by `_before_group`."""
+        return (
+            os.path.join(self.clean_reads, "GROUP_%s_1.fastq" % group),
+            os.path.join(self.clean_reads, "GROUP_%s_2.fastq" % group),
+        )
+
+    @property
+    def grouping_dir(self) -> str:
+        return self._p("SAMPLE_GROUPS")
+
+    @property
+    def groups_table(self) -> str:
+        return os.path.join(self.grouping_dir, _group_samples.GROUPS_TABLE)
 
     @property
     def coverage_dir(self) -> str:
@@ -553,7 +625,14 @@ class Layout:
 
     #: Top-level entries the driver writes itself, excluded from the end-of-run audit of
     #: undeclared outputs.
-    DRIVER_OWNED = ("LOGS", "CLEAN_READS", "manifest.json", "run_config.json", "provenance.txt")
+    DRIVER_OWNED = (
+        "LOGS",
+        "CLEAN_READS",
+        "SAMPLE_GROUPS",
+        "manifest.json",
+        "run_config.json",
+        "provenance.txt",
+    )
 
 
 # --- steps -------------------------------------------------------------------------------
@@ -749,10 +828,42 @@ def clean_reads_for(layout: Layout, study: Study, sample: Sample, ran_read_qc: b
     return list(layout.clean_pair(sample.name))
 
 
+def assembly_groups(study: Study) -> List[Tuple[str, List[Sample]]]:
+    """The co-assembly groups, as ``(label, samples)`` in label order.
+
+    With no grouping every sample is its own group, labelled with its own name, so the plan is the
+    one a cohort has today. With grouping, a label names several samples whose reads are
+    concatenated before assembly.
+    """
+    if not study.groups:
+        return [(sample.name, [sample]) for sample in study.samples]
+    members: Dict[str, List[Sample]] = {}
+    for sample in study.samples:
+        members.setdefault(study.groups[sample.name], []).append(sample)
+    return [(label, members[label]) for label in sorted(members)]
+
+
+def group_reads_for(
+    layout: Layout, study: Study, group: str, samples: Sequence[Sample], ran_read_qc: bool
+) -> List[str]:
+    """The reads a group's assembly is given.
+
+    A group of one is assembled from that sample's own reads, with nothing copied. A larger group
+    reads the concatenation `_before_group` builds, which is the same arrangement the co-assembly
+    path uses for ALL_READS.
+    """
+    if len(samples) == 1:
+        return clean_reads_for(layout, study, samples[0], ran_read_qc)
+    per_sample = [clean_reads_for(layout, study, s, ran_read_qc) for s in samples]
+    pair = layout.group_pair(group)
+    return list(pair) if all(len(reads) > 1 for reads in per_sample) else [pair[0]]
+
+
 def plan_steps(study: Study, layout: Layout) -> List[Step]:
     """Turn a study into the ordered list of module invocations to make.
 
-    It touches no files, so ``--dry-run`` shows the plan a real run would execute.
+    It touches no files, so ``--dry-run`` shows the plan a real run would execute. Group membership
+    is therefore decided before planning, by `compute_groups` in :func:`main`.
     """
     steps: List[Step] = []
     ran_read_qc = "read_qc" in study.steps
@@ -798,24 +909,20 @@ def plan_steps(study: Study, layout: Layout) -> List[Step]:
                 )
             )
         else:
-            for sample in study.samples:
-                reads = clean_reads_for(layout, study, sample, ran_read_qc)
+            for group, members in assembly_groups(study):
+                reads = group_reads_for(layout, study, group, members, ran_read_qc)
                 argv = ["-1", reads[0]]
                 if len(reads) > 1:
                     argv += ["-2", reads[1]]
-                argv += ["-o", layout.sample_assembly_dir(sample.name)]
+                argv += ["-o", layout.group_assembly_dir(group)]
                 steps.append(
                     Step(
-                        name="assembly:%s" % sample.name,
+                        name="assembly:%s" % group,
                         module="assembly",
                         argv=argv + study.extra("assembly"),
                         parallel_group="assembly",
                         inputs=reads,
-                        outputs=[
-                            os.path.join(
-                                layout.sample_assembly_dir(sample.name), "final_assembly.fasta"
-                            )
-                        ],
+                        outputs=[layout.group_assembly(group)],
                     )
                 )
 
@@ -1003,31 +1110,41 @@ def _cohort_steps(
     comp: int,
     cont: int,
 ) -> List[Step]:
-    """Plan the steps after assembly when each sample is assembled separately.
+    """Plan the steps after assembly when the samples are not all co-assembled together.
 
-    One coverage pass across all assemblies, per-sample binning on that depth table, per-sample
+    One coverage pass across all assemblies, per-assembly binning on that depth table, per-assembly
     refinement, then one dereplication into a catalogue used by quantification and annotation.
 
-    Each per-sample stage is a parallel group, so samples run through a stage together and the
+    Everything after assembly is keyed by co-assembly group, not by sample. Without grouping each
+    group is one sample and the plan is unchanged, which is why the per-group paths come from the
+    same ``Layout.sample_*`` methods: a group of one is a sample, under the sample's own name.
+    Coverage is the exception, and stays per sample: its columns are samples, so every sample's
+    reads are mapped against the catalogue of group assemblies.
+
+    Each per-group stage is a parallel group, so groups run through a stage together and the
     driver divides the thread budget between them.
     """
     steps: List[Step] = []
-    samples = [s.name for s in study.samples]
-    reads_of = {s.name: clean_reads_for(layout, study, s, ran_read_qc) for s in study.samples}
+    grouped = assembly_groups(study)
+    groups = [label for label, _members in grouped]
+    reads_of = {
+        label: group_reads_for(layout, study, label, members, ran_read_qc)
+        for label, members in grouped
+    }
 
     if "kraken2" in study.steps:
-        for sample in samples:
+        for group in groups:
             steps.append(
                 Step(
-                    name="kraken2:%s" % sample,
+                    name="kraken2:%s" % group,
                     module="kraken2",
-                    argv=["-o", layout.sample_kraken_dir(sample)]
+                    argv=["-o", layout.sample_kraken_dir(group)]
                     + study.extra("kraken2")
-                    + reads_of[sample]
-                    + [layout.sample_assembly(sample)],
+                    + reads_of[group]
+                    + [layout.group_assembly(group)],
                     parallel_group="kraken2",
-                    inputs=reads_of[sample] + [layout.sample_assembly(sample)],
-                    outputs=[os.path.join(layout.sample_kraken_dir(sample), "kronagram.html")],
+                    inputs=reads_of[group] + [layout.group_assembly(group)],
+                    outputs=[os.path.join(layout.sample_kraken_dir(group), "kronagram.html")],
                 )
             )
 
@@ -1040,10 +1157,10 @@ def _cohort_steps(
     needs_bams = [b for b in selected_binners(binning_opts) if b in _binning.BAM_BINNERS]
     if cohort_coverage:
         argv: List[str] = []
-        for sample in samples:
-            argv += ["-a", "%s=%s" % (sample, layout.sample_assembly(sample))]
+        for group in groups:
+            argv += ["-a", "%s=%s" % (group, layout.group_assembly(group))]
         argv += ["-o", layout.coverage_dir]
-        outputs = [layout.coverage_depth(s) for s in samples]
+        outputs = [layout.coverage_depth(g) for g in groups]
         if needs_bams and "binning" in study.steps:
             argv += ["--split-bams"]
             comm(
@@ -1059,79 +1176,79 @@ def _cohort_steps(
                 name="coverage",
                 module="coverage",
                 argv=argv + study.extra("coverage") + all_reads,
-                inputs=[layout.sample_assembly(s) for s in samples] + all_reads,
+                inputs=[layout.group_assembly(g) for g in groups] + all_reads,
                 outputs=outputs,
             )
         )
 
     if "binning" in study.steps:
-        for sample in samples:
-            argv = ["-a", layout.sample_assembly(sample), "-o", layout.sample_binning_dir(sample)]
+        for group in groups:
+            argv = ["-a", layout.group_assembly(group), "-o", layout.sample_binning_dir(group)]
             if cohort_coverage:
-                # This sample's contigs with every sample's depths; no alignment in this step.
-                argv += ["--depth", layout.coverage_depth(sample)]
-                inputs = [layout.sample_assembly(sample), layout.coverage_depth(sample)]
+                # This assembly's contigs with every sample's depths; no alignment in this step.
+                argv += ["--depth", layout.coverage_depth(group)]
+                inputs = [layout.group_assembly(group), layout.coverage_depth(group)]
                 if needs_bams:
                     # BAMs for the binners that need alignments; the table still serves metaBAT2
                     # and MaxBin2.
-                    argv += ["--bams", layout.coverage_bams(sample)]
+                    argv += ["--bams", layout.coverage_bams(group)]
             else:
-                # Without the coverage stage, binning uses single-sample coverage.
-                argv += reads_of[sample]
-                inputs = [layout.sample_assembly(sample)] + reads_of[sample]
+                # Without the coverage stage, binning uses this group's own coverage.
+                argv += reads_of[group]
+                inputs = [layout.group_assembly(group)] + reads_of[group]
             steps.append(
                 Step(
-                    name="binning:%s" % sample,
+                    name="binning:%s" % group,
                     module="binning",
                     argv=argv + binning_opts,
                     parallel_group="binning",
                     inputs=inputs,
                     outputs=[
-                        layout.sample_binner_bins(sample, b) for b in selected_binners(binning_opts)
+                        layout.sample_binner_bins(group, b) for b in selected_binners(binning_opts)
                     ],
                 )
             )
 
     if "bin_refinement" in study.steps:
         selected = selected_binners(binning_opts)
-        for sample in samples:
-            argv = ["-o", layout.sample_refinement_dir(sample)]
+        for group in groups:
+            argv = ["-o", layout.sample_refinement_dir(group)]
             for binner in selected:
-                argv += ["-b", layout.sample_binner_bins(sample, binner)]
+                argv += ["-b", layout.sample_binner_bins(group, binner)]
             steps.append(
                 Step(
-                    name="bin_refinement:%s" % sample,
+                    name="bin_refinement:%s" % group,
                     module="bin_refinement",
                     argv=argv + study.extra("bin_refinement"),
                     parallel_group="bin_refinement",
-                    inputs=[layout.sample_binner_bins(sample, b) for b in selected],
-                    outputs=[layout.sample_refined_bins(sample, comp, cont)],
+                    inputs=[layout.sample_binner_bins(group, b) for b in selected],
+                    outputs=[layout.sample_refined_bins(group, comp, cont)],
                 )
             )
 
     if "reassemble_bins" in study.steps:
-        for sample in samples:
+        for group in groups:
             bins = (
-                layout.sample_refined_bins(sample, comp, cont)
+                layout.sample_refined_bins(group, comp, cont)
                 if "bin_refinement" in study.steps
-                else layout.sample_binner_bins(sample, selected_binners(binning_opts)[0])
+                else layout.sample_binner_bins(group, selected_binners(binning_opts)[0])
             )
-            reads = reads_of[sample]
-            argv = ["-b", bins, "-o", layout.sample_reassembly_dir(sample), "-1", reads[0]]
+            reads = reads_of[group]
+            argv = ["-b", bins, "-o", layout.sample_reassembly_dir(group), "-1", reads[0]]
             if len(reads) > 1:
                 argv += ["-2", reads[1]]
             steps.append(
                 Step(
-                    name="reassemble_bins:%s" % sample,
+                    name="reassemble_bins:%s" % group,
                     module="reassemble_bins",
                     argv=argv + study.extra("reassemble_bins"),
                     parallel_group="reassemble_bins",
                     inputs=[bins] + reads,
-                    outputs=[layout.sample_reassembled_bins(sample)],
+                    outputs=[layout.sample_reassembled_bins(group)],
                 )
             )
 
-    per_sample_bins = [_sample_final_bins(study, layout, s, binning_opts) for s in samples]
+    per_sample_bins = [_sample_final_bins(study, layout, g, binning_opts) for g in groups]
     catalogue = layout.catalogue_genomes
     if "dereplicate" in study.steps:
         argv = []
@@ -1168,24 +1285,24 @@ def _cohort_steps(
     steps += _bin_annotation_steps(study, layout, final_bins)
 
     if "blobology" in study.steps:
-        for sample, bins in zip(samples, per_sample_bins):
+        for group, bins in zip(groups, per_sample_bins):
             steps.append(
                 Step(
-                    name="blobology:%s" % sample,
+                    name="blobology:%s" % group,
                     module="blobology",
                     argv=[
                         "-a",
-                        layout.sample_assembly(sample),
+                        layout.group_assembly(group),
                         "-o",
-                        layout.sample_blobology_dir(sample),
+                        layout.sample_blobology_dir(group),
                         "--bins",
                         bins,
                     ]
                     + study.extra("blobology")
-                    + reads_of[sample],
+                    + reads_of[group],
                     parallel_group="blobology",
-                    inputs=[layout.sample_assembly(sample), bins] + reads_of[sample],
-                    outputs=[os.path.join(layout.sample_blobology_dir(sample), "blobplot_figures")],
+                    inputs=[layout.group_assembly(group), bins] + reads_of[group],
+                    outputs=[os.path.join(layout.sample_blobology_dir(group), "blobplot_figures")],
                 )
             )
     return steps
@@ -1284,6 +1401,9 @@ def strategy_record(study: Study) -> Dict[str, Any]:
         "strategy": CO_ASSEMBLY if study.coassemble else PER_SAMPLE,
         "samples": len(study.samples),
         "dereplicated": "dereplicate" in study.steps,
+        # Genome counts are not comparable across group counts either: two samples pooled recover
+        # organisms neither recovers alone, so the number of assemblies belongs in the record.
+        "assemblies": 1 if study.coassemble else len(assembly_groups(study)),
     }
 
 
@@ -1442,6 +1562,39 @@ def concatenate_for_coassembly(layout: Layout, study: Study, dry_run: bool) -> N
                     import shutil
 
                     shutil.copyfileobj(fh, out, length=1024 * 1024)
+
+
+def concatenate_for_groups(layout: Layout, study: Study, dry_run: bool) -> None:
+    """Build the GROUP_<label>_{1,2}.fastq files each multi-sample co-assembly reads.
+
+    The per-group form of :func:`concatenate_for_coassembly`, with the same freshness check, so a
+    --resume does not rewrite reads that are already current. A group of one sample is assembled
+    from its own reads and nothing is written for it.
+    """
+    ran_read_qc = "read_qc" in study.steps
+    for group, members in assembly_groups(study):
+        if len(members) == 1:
+            continue
+        per_sample = [clean_reads_for(layout, study, s, ran_read_qc) for s in members]
+        pair = layout.group_pair(group)
+        for index in range(1 if any(len(r) == 1 for r in per_sample) else 2):
+            dest = pair[index]
+            sources = [reads[index] for reads in per_sample if index < len(reads)]
+            if dry_run:
+                comm("(dry run) would concatenate %d file(s) into %s" % (len(sources), dest))
+                continue
+            if _is_current(dest, sources):
+                comm("%s is already up to date" % dest)
+                continue
+            comm("concatenating %d file(s) into %s" % (len(sources), dest))
+            os.makedirs(os.path.dirname(dest), exist_ok=True)
+            with open(dest, "wb") as out:
+                for src in sources:
+                    with open(src, "rb") as fh:
+                        # copyfileobj streams, so the reads are not held in memory
+                        import shutil
+
+                        shutil.copyfileobj(fh, out, length=1024 * 1024)
 
 
 def _is_current(dest: str, sources: List[str]) -> bool:
@@ -2097,6 +2250,9 @@ def _before_group(step: Step, layout: Layout, study: Study, dry_run: bool) -> No
     if step.module == "assembly" and study.coassemble:
         announcement("CONCATENATING READS FOR THE CO-ASSEMBLY")
         concatenate_for_coassembly(layout, study, dry_run)
+    if step.module == "assembly" and not study.coassemble and study.groups:
+        announcement("CONCATENATING EACH GROUP'S READS")
+        concatenate_for_groups(layout, study, dry_run)
 
 
 def _after_group(step: Step, layout: Layout, study: Study, dry_run: bool) -> None:
@@ -2106,6 +2262,156 @@ def _after_group(step: Step, layout: Layout, study: Study, dry_run: bool) -> Non
         collect_clean_reads(layout, study, dry_run)
     if step.module == "read_qc" and study.coassemble:
         concatenate_for_coassembly(layout, study, dry_run)
+    if step.module == "read_qc" and not study.coassemble and study.groups:
+        concatenate_for_groups(layout, study, dry_run)
+
+
+def grouping_reads(layout: Layout, study: Study) -> Tuple[List[str], bool]:
+    """The reads `group_samples` sketches, and whether they are the QC'd ones.
+
+    The measured results sketched QC'd reads, and this step has to run before the plan is built -
+    so before read_qc, on the first pass. The QC'd reads are used when they are already there (a
+    --resume, or a study whose read_qc ran in an earlier command) and the raw reads otherwise.
+    """
+    if "read_qc" in study.steps:
+        clean = [
+            path
+            for sample in study.samples
+            for path in clean_reads_for(layout, study, sample, True)
+        ]
+        if clean and all(os.path.isfile(path) for path in clean):
+            return clean, True
+    return [path for sample in study.samples for path in sample.files], False
+
+
+def _grouping_layout_flags(study: Study) -> Optional[List[str]]:
+    """``--single-end``/``--interleaved`` for the cohort, or None if its samples disagree.
+
+    `group_samples` sketches every sample in one call, so one layout has to cover the cohort.
+    """
+    layouts = {sample.layout for sample in study.samples}
+    if len(layouts) > 1:
+        return None
+    # Sample.layout_flags is the one place a layout becomes a flag; every other step uses it too.
+    return study.samples[0].layout_flags()
+
+
+def compute_groups(
+    study: Study,
+    layout: Layout,
+    threads: int,
+    memory_gb: int,
+    config: Optional[str],
+    global_flags: Sequence[str],
+    dry_run: bool,
+    grouper: Optional[str] = None,
+) -> None:
+    """Decide which samples share an assembly, before :func:`plan_steps` is called.
+
+    `plan_steps` is static and touches no files, so a step whose *output* decides later steps'
+    argv cannot be a planned step. Grouping is therefore run here, eagerly, as its own
+    ``metawrap2 group_samples`` process - the same process a user runs by hand, with the same
+    logging, provenance and checkpoints - and its ``groups.tsv`` is read back into *study*.
+
+    Does nothing when the study co-assembles everything (there is one group by definition), when
+    `group_samples` is not in the steps (``--no-grouping``), or when the sheet already gave every
+    sample a ``group``.
+    """
+    if study.coassemble or "group_samples" not in study.steps:
+        return
+    if study.groups:
+        comm(
+            "the sheet groups the samples itself: %d group(s) over %d sample(s); not running "
+            "group_samples" % (len(set(study.groups.values())), len(study.groups))
+        )
+        return
+    if grouper == "none":
+        # `--grouper none` means "use the groups I gave you", and the sheet gave none.
+        error(
+            "--grouper none takes the groups from the sheet, and no `[[samples]]` entry has a "
+            "`group = ` key. Add one per sample, choose another --grouper, or pass --no-grouping "
+            "to assemble each sample on its own."
+        )
+
+    flags = _grouping_layout_flags(study)
+    if flags is None:
+        warning(
+            "this cohort mixes paired, single-end and/or interleaved samples, and group_samples "
+            "sketches them all in one call, so it cannot run. Assembling one sample at a time. "
+            "Give each `[[samples]]` entry a `group = ` key to group them yourself."
+        )
+        return
+
+    reads, qced = grouping_reads(layout, study)
+    comm("sketching the %s reads of %d sample(s)" % ("QC'd" if qced else "raw", len(study.samples)))
+    if not qced:
+        # Not a warning: on a first run there is nothing else to sketch, because the groups decide
+        # the assembly steps' argv and so must be known before the plan exists. Adapters and host
+        # reads add noise to the distance; the measured arms sketched QC'd reads.
+        comm(
+            "read_qc has not run in this directory yet, so the raw reads are sketched. The "
+            "measured arms sketched QC'd reads: to do the same, run `--steps read_qc` first and "
+            "then the full command with --resume, which sketches CLEAN_READS."
+        )
+    argv = ["-o", layout.grouping_dir]
+    if grouper:
+        argv += ["--grouper", grouper]
+    argv += flags + study.extra("group_samples") + reads
+    step = Step(
+        name="group_samples",
+        module="group_samples",
+        argv=argv,
+        inputs=list(reads),
+        outputs=[layout.groups_table],
+    )
+    announcement("CHOOSING WHICH SAMPLES ARE CO-ASSEMBLED TOGETHER")
+    _step, status, log_path = run_step(
+        step,
+        layout,
+        threads,
+        config,
+        global_flags,
+        dry_run,
+        memory_gb=memory_gb,
+    )
+    if dry_run:
+        comm(
+            "(dry run) the groups are chosen when this runs for real, so the plan below shows "
+            "one assembly per sample. The real plan has one assembly per group."
+        )
+        return
+    if status != COMPLETED:
+        error(
+            "group_samples %s; its log is %s.\nFix the cause and re-run with --resume, or pass "
+            "--no-grouping to assemble each sample on its own." % (status, log_path)
+        )
+    adopt_groups(study, layout)
+
+
+def adopt_groups(study: Study, layout: Layout) -> None:
+    """Read ``SAMPLE_GROUPS/groups.tsv`` into *study*, and say what it holds."""
+    try:
+        labels = _grouping.read_groups(layout.groups_table)
+    except (OSError, ValueError) as exc:
+        error("could not read the groups in %s: %s" % (layout.groups_table, exc))
+    missing = [sample.name for sample in study.samples if sample.name not in labels]
+    if missing:
+        error(
+            "%s has no group for %s. Every sample must be assembled exactly once; re-run "
+            "group_samples, or pass --no-grouping." % (layout.groups_table, ", ".join(missing[:5]))
+        )
+    study.groups = {sample.name: labels[sample.name] for sample in study.samples}
+    sizes: Dict[str, int] = {}
+    for label in study.groups.values():
+        sizes[label] = sizes.get(label, 0) + 1
+    comm(
+        "%d group(s) of %s sample(s); membership in %s"
+        % (
+            len(sizes),
+            "/".join(str(sizes[label]) for label in sorted(sizes)),
+            layout.groups_table,
+        )
+    )
 
 
 def preflight_databases(steps: Sequence[Step], settings, dry_run: bool) -> None:
@@ -2185,6 +2491,21 @@ def main(argv: List[str], prog: str = "metawrap2 run", cohort: bool = False) -> 
             if cohort
             else "assemble each sample separately instead of co-assembling"
         ),
+    )
+    ap.add_argument(
+        "--grouper",
+        choices=_group_samples.GROUPERS,
+        default=None,
+        help="how `group_samples` chooses the co-assembly groups (default %s; see `metawrap2 "
+        "group_samples -h`). Pass group_samples' other flags, such as --max-group-kmers, under "
+        "[modules] in the sheet. Not submitted by --executor slurm: run `metawrap2 group_samples` "
+        "as its own job first, or group in the sheet" % _group_samples.DEFAULT_GROUPER,
+    )
+    ap.add_argument(
+        "--no-grouping",
+        action="store_true",
+        help="assemble each sample on its own instead of grouping samples into co-assemblies "
+        "(drops the group_samples step)",
     )
     ap.add_argument(
         "--dry-run",
@@ -2273,6 +2594,10 @@ def main(argv: List[str], prog: str = "metawrap2 run", cohort: bool = False) -> 
         warn_if_cohort_steps_pinned(study)
     if args.skip:
         study.steps = tuple(s for s in study.steps if s not in args.skip)
+    if args.no_grouping:
+        if args.grouper:
+            error("give --grouper or --no-grouping, not both.")
+        study.steps = tuple(s for s in study.steps if s != "group_samples")
     if not study.steps:
         error("no steps left to run.")
 
@@ -2319,6 +2644,17 @@ def main(argv: List[str], prog: str = "metawrap2 run", cohort: bool = False) -> 
     if not dry_run:
         os.makedirs(layout.root, exist_ok=True)
     global_flags = study_global_flags(force, resume, dry_run)
+    # Before the plan, because the plan is static and the groups decide the assembly steps' argv.
+    compute_groups(
+        study,
+        layout,
+        threads,
+        memory_gb,
+        args.config,
+        global_flags,
+        dry_run,
+        grouper=args.grouper,
+    )
     steps = plan_steps(study, layout)
     announce_study(
         study,
@@ -2379,6 +2715,11 @@ def announce_study(study: Study, layout: Layout, steps: Sequence[Step], resource
     comm("samples: %s" % ", ".join(s.name for s in study.samples))
     comm("steps: %s" % " -> ".join(study.steps))
     comm("%s assembly; %s" % ("co-" if study.coassemble else "per-sample", resources))
+    if study.groups:
+        comm(
+            "co-assembly groups: %d over %d sample(s)"
+            % (len(assembly_groups(study)), len(study.samples))
+        )
     comm("output: %s" % layout.root)
     strategy = strategy_record(study)
     comm(
@@ -2468,6 +2809,19 @@ def _main_slurm(
     config = find_config(args.config)
     config = os.path.abspath(config) if config else None
     global_flags = study_global_flags(force, resume, dry_run)
+    # Grouping is not submitted as a job: it is the one stage the driver runs itself, and
+    # sketching a cohort on a login node is not acceptable. An existing table is honoured, so the
+    # two-command form works.
+    if not study.coassemble and "group_samples" in study.steps and not study.groups:
+        if os.path.isfile(layout.groups_table):
+            adopt_groups(study, layout)
+        else:
+            warning(
+                "--executor slurm does not submit the grouping step. Either run `metawrap2 "
+                "group_samples -o %s <reads>` as its own job first, or give each `[[samples]]` "
+                "entry a `group = ` key. Assembling one sample at a time for now."
+                % layout.grouping_dir
+            )
     steps = plan_steps(study, layout)
     announce_study(study, layout, steps, "Slurm executor, up to %d job(s) at a time" % args.jobs)
     state = StepState(layout, resume=resume, strict_fingerprints=args.strict_fingerprints)

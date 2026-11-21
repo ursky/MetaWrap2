@@ -14,6 +14,7 @@ from typing import List, Optional
 from . import __version__
 from .command import EnvManagerMissing, ToolError
 from .config import ConfigError
+from .utils import TableValueError
 
 # module name -> (import path, one-line description shown in help)
 MODULES = {
@@ -28,6 +29,10 @@ MODULES = {
     "coverage": (
         "metawrap2.modules.coverage",
         "One cross-sample depth table for a cohort, split per assembly",
+    ),
+    "group_samples": (
+        "metawrap2.modules.group_samples",
+        "Choose which samples of a cohort are co-assembled together",
     ),
     "bin_refinement": (
         "metawrap2.modules.bin_refinement",
@@ -459,6 +464,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         # traceback.
         print("\n%s\n" % exc, file=sys.stderr)
         return 2
+    except TableValueError as exc:
+        # A table holds a value that cannot be read as a verdict. The message names the file, the
+        # column and the row, so it is printed without a traceback.
+        print("\n%s\n" % exc, file=sys.stderr)
+        return 1
     except ToolError as exc:
         # A wrapped tool exiting non-zero is an expected failure; its own output says why.
         from . import command

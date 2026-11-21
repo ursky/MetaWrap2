@@ -10,6 +10,7 @@ finishes. bin_refinement is the module under test; the marker is written by the 
 from __future__ import annotations
 
 import os
+import signal
 
 import pytest
 import test_consolidator as helpers
@@ -89,6 +90,41 @@ def test_a_disk_stop_is_reported_and_a_resume_removes_the_marker(
     assert cli.main(["--resume"] + argv) == 0
     assert not os.path.exists(os.path.join(out, MARKER))
     assert os.path.isdir(os.path.join(out, "metawrap_50_10_bins"))
+
+
+def test_a_signal_leaves_the_marker_with_the_step_and_the_signal(
+    tmp_path, monkeypatch, fake_checkm
+):
+    """A scheduler's SIGTERM unwinds like Ctrl-C, so the marker is rewritten with the reason."""
+
+    def stopped_by_sigterm(bins_dir, **kwargs):
+        os.kill(os.getpid(), signal.SIGTERM)
+
+    monkeypatch.setattr(checkm, "run_checkm", stopped_by_sigterm)
+    argv, out = _argv(tmp_path, ["-c", "50"])
+    assert cli.main(argv) == 128 + int(signal.SIGTERM)
+    text = _marker(out)
+    assert "stopped before finishing (interrupted)" in text
+    assert "Step: checkm" in text
+    assert "Reason: stopped by SIGTERM" in text
+    assert not os.path.exists(os.path.join(out, "metawrap_50_10_bins"))
+
+
+def test_the_output_tree_of_a_finished_run_does_not_contradict_the_marker(tmp_path, fake_checkm):
+    """What is left on disk agrees with the marker, so a checker needs only the marker.
+
+    The working bin sets are moved under work_files when the run finishes, so their absence from
+    the output root is not an abort signature. Binning_refiner's ``Refined_*`` directory exists
+    only while it is being written.
+    """
+    argv, out = _argv(tmp_path, ["-c", "50"])
+    assert cli.main(argv) == 0
+    assert not os.path.exists(os.path.join(out, MARKER))
+    assert os.path.isdir(os.path.join(out, "metawrap_50_10_bins"))
+    assert not [name for name in os.listdir(out) if name.startswith("Refined_")]
+    work = os.path.join(out, "work_files")
+    assert [name for name in os.listdir(work) if name.startswith("bins")]
+    assert not [name for name in os.listdir(out) if name.startswith("bins")]
 
 
 def test_the_marker_alone_does_not_count_as_an_earlier_run(tmp_path):

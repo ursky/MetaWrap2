@@ -62,7 +62,7 @@ from ..modules._common import (
     threads_arg,
     warning,
 )
-from ..utils import strip_trailing_slash
+from ..utils import FLAG_BLANK, FLAG_NO, FLAG_YES, strip_trailing_slash
 
 # ─── CONSTANTS ───────────────────────────────────────────────────────────────────────────
 #: The two columns :func:`metawrap2.gunc.annotate_stats` appends, in its order. Imported from
@@ -304,7 +304,9 @@ def summarise_table(
     The counts come from the file, so they can be checked against the table. Completeness and
     contamination are read with :func:`metawrap2.benchmark.scoring.bin_quality`, which drops rows
     it cannot parse; the other columns with :func:`metawrap2.magtable.read_stats`, which treats a
-    blank cell as not measured.
+    blank cell as not measured and normalises the ``gunc_pass`` column to ``yes``/``no``. A table
+    from another tool can spell that column ``True``/``False``; counted literally it would make
+    every genome unassessed and report 0 clean genomes for a sound bin set.
 
     ``clean_near_complete`` counts genomes that are near-complete and not called chimeric, decided
     from each genome's own row.
@@ -314,9 +316,10 @@ def summarise_table(
         return Scored(name, source, stats, 0, 0, quality_counts([]), None, None, None)
     rows = _magtable.read_stats(stats)
     quality = bin_quality(stats)
+    gunc_column = _magtable.FLAG_COLUMNS[0]
 
     def passed_gunc(genome: str) -> str:
-        return (rows.get(genome, {}).get("gunc_pass", "") or "").strip().lower()
+        return rows.get(genome, {}).get(gunc_column, FLAG_BLANK)
 
     # Same count as bin_refinement (bounds inclusive).
     passing = len(_refinement_module.good_bins(stats, completeness, contamination))
@@ -325,9 +328,9 @@ def summarise_table(
         for genome, complete, contaminated in quality
         if complete >= NEAR_COMPLETE_COMPLETENESS and contaminated <= NEAR_COMPLETE_CONTAMINATION
     ]
-    gunc_scored = sum(1 for genome in rows if passed_gunc(genome) in ("yes", "no"))
-    gunc_pass = sum(1 for genome in rows if passed_gunc(genome) == "yes")
-    clean = sum(1 for genome in near_complete if passed_gunc(genome) == "yes")
+    gunc_scored = sum(1 for genome in rows if passed_gunc(genome) in (FLAG_YES, FLAG_NO))
+    gunc_pass = sum(1 for genome in rows if passed_gunc(genome) == FLAG_YES)
+    clean = sum(1 for genome in near_complete if passed_gunc(genome) == FLAG_YES)
     tiers = quality_counts(quality)
     return Scored(
         name=name,

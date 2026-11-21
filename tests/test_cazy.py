@@ -14,7 +14,10 @@ from __future__ import annotations
 
 import os
 
+import pytest
+
 from metawrap2 import cazy
+from metawrap2.utils import TableValueError
 
 FIXTURES = os.path.join(os.path.dirname(__file__), "fixtures", "cazy")
 OVERVIEW = os.path.join(FIXTURES, "overview.tsv")
@@ -64,3 +67,27 @@ def test_a_gene_with_no_ec_on_either_domain_has_no_ec():
     assert calls["k141_10594_length_49463_cov_14.0000_27"].ec == ""
     assert calls["k141_10594_length_49463_cov_14.0000_17"].ec == "3.2.1.-:2"
     assert sum(1 for c in calls.values() if c.ec) == 4
+
+
+def test_a_missing_tool_count_column_is_refused(tmp_path):
+    """The tool count decides whether a call is confident, so its column is required.
+
+    Absent, every call in a genome would read as 0 tools and none as confident.
+    """
+    overview = tmp_path / "overview.tsv"
+    header = "\t".join([cazy.OVERVIEW_COLUMNS["gene"], cazy.OVERVIEW_COLUMNS["hmm"]])
+    overview.write_text(header + "\ngene_1\tGH5\n")
+    with pytest.raises(KeyError):
+        cazy.parse_overview(str(overview), "genome")
+
+
+def test_a_tool_count_that_is_not_a_number_is_refused(tmp_path):
+    columns = [
+        cazy.OVERVIEW_COLUMNS["gene"],
+        cazy.OVERVIEW_COLUMNS["hmm"],
+        cazy.OVERVIEW_COLUMNS["tools"],
+    ]
+    overview = tmp_path / "overview.tsv"
+    overview.write_text("\t".join(columns) + "\ngene_1\tGH5\tthree\n")
+    with pytest.raises(TableValueError):
+        cazy.parse_overview(str(overview), "genome")

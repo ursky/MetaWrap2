@@ -1,11 +1,14 @@
-"""Tests for binning --comebin: the command, the input filter, and the adopted bins.
+"""Tests for binning --comebin: the command, the input filter, the adopted bins and the CPU note.
 
 COMEBin seeds nothing unless asked, and its device default is ``cuda`` (SemiBin2 uses ``auto``),
 so it fails on a machine without a GPU. Both are set explicitly. ``run_comebin.sh`` does not
-forward ``--contig_len``, so ``-l`` is applied by filtering the input.
+forward ``--contig_len``, so ``-l`` is applied by filtering the input. A CPU run costs far more
+per training epoch than a GPU run, so it is warned about before the first epoch.
 """
 
 import os
+
+from _banner import unbanner
 
 from metawrap2.modules import binning
 
@@ -56,3 +59,39 @@ def test_the_command_pins_a_seed_and_the_cpu(tmp_path, monkeypatch):
     assert cmd.startswith("run_comebin.sh ")
     # It globs *.bam from a directory, like VAMB, so work_files is passed as a whole.
     assert "-p %s" % work in cmd
+
+
+# ── the cost of training on a CPU ────────────────────────────────────────────────────────────
+
+
+def _run(tmp_path, monkeypatch, device):
+    """Run COMEBin on *device* with the GPU preflight and the real tool out of the way."""
+    work = _work(tmp_path)
+    _capture(monkeypatch, work)
+    # The preflight reads the GPUs of the machine running the tests; test_gpu_preflight.py covers
+    # it. resolve_device would probe torch in an env that is not installed here.
+    monkeypatch.setattr(binning, "gpu_preflight", lambda args, device: None)
+    monkeypatch.setattr(binning, "resolve_device", lambda asked, env: device)
+    binning._run_comebin(_Args(str(tmp_path / "out"), device=device), "e", str(work), "asm.fa")
+
+
+def test_a_cpu_run_is_told_what_it_costs_and_how_to_avoid_it(tmp_path, monkeypatch, capsys):
+    _run(tmp_path, monkeypatch, "cpu")
+    printed = unbanner(capsys.readouterr().out)
+    assert "%dx more per epoch" % binning.COMEBIN_CPU_EPOCH_FACTOR in printed
+    # The three ways out are named.
+    assert "--device cuda" in printed and "--device auto" in printed
+    assert "--preset default" in printed
+
+
+def test_a_gpu_run_is_not_warned(tmp_path, monkeypatch, capsys):
+    _run(tmp_path, monkeypatch, "cuda")
+    assert "more per epoch" not in unbanner(capsys.readouterr().out)
+
+
+def test_device_auto_is_warned_only_when_it_resolves_to_the_cpu(tmp_path, monkeypatch, capsys):
+    """``--device auto`` is resolved first, so the note follows the device it resolved to."""
+    _run(tmp_path / "with_a_gpu", monkeypatch, "cuda:1")  # auto found a GPU
+    assert "more per epoch" not in unbanner(capsys.readouterr().out)
+    _run(tmp_path / "without_one", monkeypatch, "cpu")  # auto found none
+    assert "more per epoch" in unbanner(capsys.readouterr().out)

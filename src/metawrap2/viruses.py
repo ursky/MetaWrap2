@@ -29,6 +29,7 @@ from enum import Enum
 from typing import TYPE_CHECKING, Dict, Iterable, Iterator, List, Mapping, Optional, Sequence, Tuple
 
 from .io.seqio import iter_fasta
+from .utils import FLAG_YES, flag_text, parse_flag
 
 if TYPE_CHECKING:  # imported locally at runtime; see build_votus
     from .modules.dereplicate import Edge
@@ -196,14 +197,26 @@ def parse_genomad(path: str) -> Dict[str, Dict[str, str]]:
 
 
 def parse_checkv(path: str) -> Dict[str, Dict[str, str]]:
-    """CheckV's ``quality_summary.tsv``, keyed by ``contig_id``."""
+    """CheckV's ``quality_summary.tsv``, keyed by ``contig_id``.
+
+    The ``provirus`` cell is normalised to ``yes``/``no`` (CheckV writes ``Yes``/``No``), so
+    :func:`merge` reads one spelling and a cell it cannot read stops the parse instead of becoming
+    a "not a provirus".
+    """
     rows: Dict[str, Dict[str, str]] = {}
     with open(path) as fh:
         reader = csv.DictReader(fh, delimiter="\t")
         if reader.fieldnames and "contig_id" not in reader.fieldnames:
             raise KeyError("%s is not a CheckV quality summary (no contig_id column)" % path)
         for row in reader:
-            rows[row["contig_id"]] = row
+            name = row["contig_id"]
+            if "provirus" in row:
+                row["provirus"] = flag_text(
+                    parse_flag(
+                        row["provirus"], path=path, column="provirus", row="sequence %s" % name
+                    )
+                )
+            rows[name] = row
     return rows
 
 
@@ -243,9 +256,10 @@ def merge(
                 completeness_confidence=parse_confidence(crow.get("completeness_method", "")),
                 contamination=_as_float(crow.get("contamination", "")),
                 is_complete_genome=checkv_quality == "complete",
-                # CheckV writes "Yes"/"No" here. geNomad's topology (terminal repeats) is a
-                # different field; using it marked every linear contig a provirus.
-                provirus=provirus == "yes",
+                # CheckV writes "Yes"/"No" here, normalised by parse_checkv. geNomad's topology
+                # (terminal repeats) is a different field; using it marked every linear contig a
+                # provirus.
+                provirus=provirus == FLAG_YES,
                 trimmed_length=_as_int(crow.get("proviral_length", ""), 0) or None,
                 checkv_tier=CHECKV_TIERS.get(checkv_quality),
             )
@@ -359,7 +373,15 @@ def read_crispr_arrays(outdir: str, host: str) -> List[CrisprArray]:
                     start=int(float(row.get("Start") or 0)),
                     end=int(float(row.get("End") or 0)),
                     repeats=int(float(row.get("N_repeats") or 0)),
-                    trusted=str(row.get("Trusted", "")).strip().lower() == "true",
+                    # cctyper writes True/False. An unreadable cell stops the parse: read as
+                    # untrusted it would drop the array and its spacers from the host links.
+                    trusted=parse_flag(
+                        row.get("Trusted", ""),
+                        path=path,
+                        column="Trusted",
+                        row="array %s" % (row.get("CRISPR", "") or "?"),
+                    )
+                    is True,
                     subtype=row.get("Subtype", ""),
                     subtype_probability=float(probability) if probability else None,
                 )

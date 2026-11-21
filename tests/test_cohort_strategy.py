@@ -41,6 +41,9 @@ def _recorded(tmp_path, monkeypatch, coassemble: bool, command=driver.main, *ext
     monkeypatch.setattr(driver, "execute", lambda *args, **kwargs: 0)
     # No databases are installed here; tests/test_database_preflight.py covers the check.
     monkeypatch.setattr(driver, "preflight_databases", lambda *args: None)
+    # Grouping runs sourmash, which this suite does not have; tests/test_cohort_grouping.py
+    # covers what it records.
+    monkeypatch.setattr(driver, "compute_groups", lambda *args, **kwargs: None)
     out = tmp_path / "study"
     assert command([_sheet(tmp_path, coassemble), "-o", str(out), *extra]) == 0
     manifest = out / driver._STATE_DIR / MANIFEST_NAME
@@ -51,7 +54,12 @@ def test_a_co_assembly_run_records_co_assembly(tmp_path, monkeypatch, capsys):
     """`metawrap2 run` records co-assembly, and `metawrap2 status --json` reads it back."""
     record, out = _recorded(tmp_path, monkeypatch, coassemble=True)
     # One assembly and one bin set, so there is nothing to dereplicate.
-    assert record == {"strategy": driver.CO_ASSEMBLY, "samples": 2, "dereplicated": False}
+    assert record == {
+        "strategy": driver.CO_ASSEMBLY,
+        "samples": 2,
+        "dereplicated": False,
+        "assemblies": 1,
+    }
 
     capsys.readouterr()
     assert status_cmd.main([out, "--json"]) == 0
@@ -65,7 +73,13 @@ def test_a_per_sample_cohort_records_per_sample(tmp_path, monkeypatch):
     the command name.
     """
     record, _out = _recorded(tmp_path, monkeypatch, coassemble=False, command=cohort_cmd.main)
-    assert record == {"strategy": driver.PER_SAMPLE, "samples": 2, "dereplicated": True}
+    # Two assemblies: one per sample, because this study is not grouped.
+    assert record == {
+        "strategy": driver.PER_SAMPLE,
+        "samples": 2,
+        "dereplicated": True,
+        "assemblies": 2,
+    }
 
 
 def test_the_strategy_is_recorded_even_when_dereplication_was_skipped(tmp_path, monkeypatch):
@@ -75,7 +89,12 @@ def test_the_strategy_is_recorded_even_when_dereplication_was_skipped(tmp_path, 
     a co-assembly's or a dereplicated cohort's.
     """
     record, out = _recorded(tmp_path, monkeypatch, False, driver.main, "--skip", "dereplicate")
-    assert record == {"strategy": driver.PER_SAMPLE, "samples": 2, "dereplicated": False}
+    assert record == {
+        "strategy": driver.PER_SAMPLE,
+        "samples": 2,
+        "dereplicated": False,
+        "assemblies": 2,
+    }
     # Recorded before any step ran, so an interrupted study is also labelled.
     with open(os.path.join(out, driver._STATE_DIR, MANIFEST_NAME)) as fh:
         assert json.load(fh)["steps"] == {}

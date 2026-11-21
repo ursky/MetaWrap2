@@ -11,6 +11,7 @@ import os
 import pytest
 
 from metawrap2 import pangenome as pan
+from metawrap2.utils import TableValueError
 
 FIXTURES = os.path.join(os.path.dirname(__file__), "fixtures", "pangenome")
 
@@ -49,3 +50,31 @@ def test_a_low_persistent_share_is_evidence_about_the_cluster():
     assert shares[pan.PERSISTENT] == pytest.approx(20.5, abs=0.5)
     assert pan.suspect_groups([summary]) == [summary]
     assert "Check the grouping, starting with" in pan.SUSPECT_CLUSTER_CAVEAT
+
+
+# ── the representative column ────────────────────────────────────────────────────────────────
+
+
+def test_the_representative_column_accepts_a_spelling_and_refuses_a_token(tmp_path):
+    """A cluster's representative is the genome its pangenome is built around.
+
+    `dereplicate` writes yes/no; another spelling of the same verdict is read, and a cell that is
+    neither stops the read rather than leaving the cluster without a representative.
+    """
+    clusters = pan.read_clusters(os.path.join(FIXTURES, "clusters.tsv"))
+    assert [name for name, representative in clusters["cluster_0001"] if representative] == [
+        "metawrap_50_10_bins__bin_010_3"
+    ]
+
+    header = "cluster\tgenome\trepresentative\n"
+    retyped = tmp_path / "retyped.tsv"
+    retyped.write_text(header + "cluster_0001\tbin_001\tTrue\ncluster_0001\tbin_002\tFalse\n")
+    assert pan.read_clusters(str(retyped))["cluster_0001"] == [
+        ("bin_001", True),
+        ("bin_002", False),
+    ]
+
+    unreadable = tmp_path / "unreadable.tsv"
+    unreadable.write_text(header + "cluster_0001\tbin_001\tmaybe\n")
+    with pytest.raises(TableValueError):
+        pan.read_clusters(str(unreadable))

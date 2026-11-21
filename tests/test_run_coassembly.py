@@ -4,6 +4,8 @@ def test_a_coassembly_without_read_qc_still_gets_its_concatenated_reads(tmp_path
     Previously it was built only after read_qc, so a study that skipped QC (as benchmark arms that
     hold QC constant do) failed with "does not exist". `clean_reads_for` picks the raw reads then.
     """
+    from typing import ClassVar
+
     from metawrap2.commands import run as run_cmd
 
     calls = []
@@ -15,6 +17,8 @@ def test_a_coassembly_without_read_qc_still_gets_its_concatenated_reads(tmp_path
     class _Study:
         coassemble = True
         steps = ("assembly", "binning")
+        # No co-assembly grouping; see tests/test_cohort_grouping.py.
+        groups: ClassVar[dict] = {}
 
     class _Step:
         module = "assembly"

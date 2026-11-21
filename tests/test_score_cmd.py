@@ -22,6 +22,7 @@ from metawrap2 import gunc as gunc_mod
 from metawrap2.commands import score_cmd
 from metawrap2.constants import BIN_EXTENSION
 from metawrap2.modules import _common, bin_refinement
+from metawrap2.utils import TableValueError
 
 #: Stand-in scores per genome: completeness, contamination, GUNC clade separation score, GUNC
 #: pass. One genome each: clean near-complete, chimeric near-complete, between 70/10 and 90/5, and
@@ -514,6 +515,46 @@ def test_clean_near_complete_is_counted_per_genome(tmp_path, monkeypatch):
     assert result.tiers[score_cmd.NEAR_COMPLETE_TIER] == 2
     assert (result.gunc_pass, result.gunc_scored) == (3, 4)
     assert result.clean_near_complete == 1
+
+
+def _respell_gunc_pass(stats: str, spelling: Dict[str, str]) -> None:
+    """Rewrite the gunc_pass column of *stats*, mapping each verdict through *spelling*."""
+    with open(stats) as fh:
+        rows = [line.rstrip("\n").split("\t") for line in fh if line.strip()]
+    at = rows[0].index("gunc_pass")
+    for row in rows[1:]:
+        row[at] = spelling.get(row[at], row[at])
+    with open(stats, "w") as fh:
+        fh.writelines("\t".join(row) + "\n" for row in rows)
+
+
+def test_a_true_false_gunc_column_counts_the_same_as_yes_no(tmp_path, monkeypatch):
+    """A table whose gunc_pass says True/False gives the same counts as one saying yes/no.
+
+    Counting only the literal yes/no left every genome unassessed, so a sound bin set was reported
+    with 0 clean genomes.
+    """
+    bins = _bin_set(tmp_path / "bins")
+    scored, _calls = _score(tmp_path, monkeypatch, bins)
+    stats = os.path.join(scored, "bins.stats.tsv")
+    _respell_gunc_pass(stats, {"yes": "True", "no": "False"})
+    result = score_cmd.summarise_table(
+        "bins", bins, stats, completeness=70.0, contamination=10.0, with_gunc=True
+    )
+    assert (result.gunc_pass, result.gunc_scored) == (3, 4)
+    assert result.clean_near_complete == 1
+
+
+def test_an_unreadable_gunc_pass_stops_the_count(tmp_path, monkeypatch):
+    """An unrecognised verdict is refused rather than counted as a chimera."""
+    bins = _bin_set(tmp_path / "bins")
+    scored, _calls = _score(tmp_path, monkeypatch, bins)
+    stats = os.path.join(scored, "bins.stats.tsv")
+    _respell_gunc_pass(stats, {"no": "chimeric"})
+    with pytest.raises(TableValueError):
+        score_cmd.summarise_table(
+            "bins", bins, stats, completeness=70.0, contamination=10.0, with_gunc=True
+        )
 
 
 def test_the_thresholds_the_counts_use_are_the_ones_asked_for(tmp_path, monkeypatch, capsys):

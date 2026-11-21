@@ -32,19 +32,46 @@ metawrap2 cohort samples.toml -o study/ -t 32 -j 4   # assemble and bin each sam
 
 | | `run` | `cohort` |
 |---|---|---|
-| Assembly | one, from all the reads | one per sample |
-| Binning | once, on the co-assembly | once per sample, from one cohort-wide alignment (a depth-table slice and per-assembly BAMs) |
+| Assembly | one, from all the reads | one per co-assembly group (`--no-grouping`: one per sample) |
+| Binning | once, on the co-assembly | once per group, from one cohort-wide alignment (a depth-table slice and per-assembly BAMs) |
 | Result | one bin set | one non-redundant genome catalogue (`MAG_CATALOGUE/`) |
-| Steps by default | read_qc, assembly, binning, bin_refinement, reassemble_bins, quant_bins | the same, plus `coverage` and `dereplicate`, minus `reassemble_bins` |
+| Steps by default | read_qc, assembly, binning, bin_refinement, reassemble_bins, quant_bins | the same, plus `group_samples`, `coverage` and `dereplicate`, minus `reassemble_bins` |
 
+- `group_samples` chooses which samples share an assembly, before the plan is built, and writes
+  `SAMPLE_GROUPS/groups.tsv`. On 50 gut metagenomes its grouping recovered 89 dereplicated clean
+  high-quality MAGs at 19.3 GB of peak assembly memory, against 22 at 1.8 GB for one assembly per
+  sample, for the same CPU-hours. That is one cohort, and the method was developed on it: its 50
+  runs come from 18 donors, so grouping by similarity partly means grouping by donor, and the
+  held-out cohort has not reported yet. `--grouper {anneal,linkage,budget,none}` picks how, and
+  `--no-grouping` goes back to one assembly per sample. The memory ceiling and the other flags are
+  passed under `[modules]`:
+
+  ```toml
+  [modules]
+  group_samples = "--max-group-kmers 700e6"
+  ```
+
+  Each group's reads are concatenated into `CLEAN_READS/GROUP_<label>_{1,2}.fastq` before its
+  assembly; a group of one sample is assembled from its own reads. Everything after assembly is
+  keyed by group, including one `dereplicate -b` per group. To group the samples yourself, give
+  each `[[samples]]` entry a `group = "G1"` key, and the module does not run. See
+  [Modules](modules.md#group_samples) and
+  [Benchmarks](benchmarks.md#4-co-assembly-grouping-for-cohorts).
+- Grouping runs before `read_qc` on a first pass, because the groups decide the assembly steps'
+  arguments and the planner builds them all at once; it sketches the raw reads then and says so.
+  For the arrangement the numbers above were measured in, run `--steps read_qc` first and then the
+  full command with `--resume`, which sketches `CLEAN_READS`. `--executor slurm` does not submit
+  the grouping step: run `metawrap2 group_samples` as its own job first, or group in the sheet. A
+  cohort whose samples are not all paired, all single-end or all interleaved is not grouped either,
+  since the samples are sketched in one call; that run warns and assembles one sample at a time.
 - `coverage` maps each sample's reads once against all samples' contigs and splits the depth table
   per assembly (N alignments instead of N² per study). `--coverage fairy` estimates the table from
   k-mer sketches in minutes, resolving nothing below ~95% ANI; alignment is the default (see
   [Modules](modules.md#coverage) and [Benchmarks](benchmarks.md#1-cohort-support)).
-- `dereplicate` collapses per-sample bin sets into one genome per organism, so each organism is
+- `dereplicate` collapses the per-group bin sets into one genome per organism, so each organism is
   counted once and `quant_bins` does not split its reads between copies. In a cohort,
   `quant_bins` runs on the catalogue with no `-a`.
-- `reassemble_bins` is off by default in a cohort because it would run once per sample. Add it to
+- `reassemble_bins` is off by default in a cohort because it would run once per group. Add it to
   `steps` (or `--steps`) to include it.
 - In `run`, `coverage` and `dereplicate` are dropped with a message.
 - Under `metawrap2 cohort`, `coassemble = true` in a sheet is overridden with a warning naming `run`.
@@ -97,6 +124,10 @@ time = "72:00:00"
 - A binning step on `--device cuda` (the default under `--preset deep`) requests `gres=gpu:1`
   unless `gres` or `gpus` is set for it. Slurm picks the card, so name no card (`cuda:N`) in the
   sheet.
+- `group_samples` is not submitted, because the driver runs the grouping before it plans and
+  sketching a cohort on a login node is not acceptable. A `cohort` run says so and assembles one
+  sample at a time. Run `metawrap2 group_samples -o <study>/SAMPLE_GROUPS <reads>` as its own job
+  first, which the driver then adopts, or give each `[[samples]]` entry a `group = ` key.
 - Each job's output goes to `LOGS/<step>.log`, after the step's command and its sbatch command. The
   batch scripts are in `.metawrap2/run_steps/slurm/`. The job runs with the driver's environment
   (`--export=ALL`) in the directory the driver was started from, and each step is given the
@@ -383,6 +414,18 @@ metawrap2 status study/ --step binning     # inputs, outputs, command, and measu
 metawrap2 status study/ --audit            # is every recorded output still there and non-empty?
 ```
 
+### Telling a finished run from an unfinished one
+
+A `bin_refinement` run has finished only if there is no `RUN_INCOMPLETE` file in its output
+directory. While it runs, and after it fails or is signalled, that file is present and names the
+step and the reason. Key on that file alone: the working `bins*` directories move into
+`work_files/` on success, and Binning_refiner's `Refined_*` directory exists only while it is being
+written, so neither of them tells you whether the run finished.
+
+For a whole `run` study, per-step status is in `<study>/.metawrap2/run_steps/manifest.json`, or
+`metawrap2 status <study>`. A `--dry-run` writes no marker and is identified by `"dry_run": true` in
+`run_config.json`.
+
 ### Comparing two runs
 
 ```
@@ -469,6 +512,33 @@ For a variant with several binners, ranked metrics come from:
 3. otherwise per-set numbers are recorded under `metric__<bin set>`, and `score` lists which
    variants it did not rank and why (summing overlapping sets would count a genome more than once).
 
+## Yes/no columns in tables
+
+`gunc_pass` in a `.stats.tsv`, `provirus` in CheckV's quality summary, `Trusted` in cctyper's
+`crisprs_all.tab` and `representative` in a `dereplicate` cluster table are read through one
+vocabulary, so a table another tool or a script wrote is counted like one MetaWrap2 wrote:
+
+| Cell | Read as |
+|---|---|
+| `yes`, `y`, `true`, `t`, `pass`, `passed`, `1` | yes |
+| `no`, `n`, `false`, `f`, `fail`, `failed`, `0` | no |
+| empty, `na`, `n/a`, `nan`, `none`, `-` | not assessed |
+
+`fits_ceiling` in a `group_samples` `grouping_stats.tsv` is written in the same vocabulary and is
+not read back by anything: it says whether that group's co-assembly fits the memory ceiling, and is
+blank when the run had no ceiling.
+
+Case is ignored. MetaWrap2 writes `yes` and `no`, and an empty cell for a row that was not
+assessed, which is what GUNC gives a bin with too little reference representation to place. Any
+other value stops the read with the file, the column, the bin and the value in the message, and the
+command exits 1. A value read as a failure understates the set and one read as a pass overstates
+it, so neither is a safe guess: counted literally, a table spelling `gunc_pass` as `True`/`False`
+gives 0 clean genomes for a sound bin set.
+
+dbCAN's overview table needs its `#ofTools` column as well as `Gene ID`. Without it every CAZyme
+call reads as supported by zero tools, so a genome's calls would all be reported as unconfident; a
+`#ofTools` cell that is not a whole number stops the read the same way.
+
 ## Bin file names
 
 Bins are named `bin_001.fasta` for every binner, from 1, zero-padded. Numbers are per binner:
@@ -479,8 +549,8 @@ Bins are named `bin_001.fasta` for every binner, from 1, zero-padded. Numbers ar
 
 * `binning --device {cpu,cuda,cuda:N,auto}` sets where SemiBin2, VAMB and COMEBin train. The default
   `cpu` gives the same result on any host; `auto` uses a GPU if torch sees one; `--preset deep`
-  defaults to `cuda`. VAMB costs 4.9 CPU-hours on a GPU against 66.9 on the CPU, and COMEBin does not
-  finish on a CPU.
+  defaults to `cuda`. VAMB costs 4.9 CPU-hours on a GPU against 66.9 on the CPU, and COMEBin trains
+  about 33x faster per epoch on a GPU ([Benchmarks](benchmarks.md#3-end-to-end-pipelines)).
 * Before each GPU step the card is checked and described in one line:
 
   ```

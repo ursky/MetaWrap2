@@ -45,6 +45,9 @@ MODULE_ENVS: Dict[str, str] = {
     "coverage": "metawrap2-bins",
     "dereplicate": "metawrap2-bins",
     "quant_bins": "metawrap2-bins",
+    # Read sketching for co-assembly grouping. Its own env: sourmash is not in any other one, and
+    # the multithreaded manysketch/pairwise it needs come from a plugin (see envs/sketch.yaml).
+    "group_samples": "metawrap2-sketch",
     # Bin consolidation and the CheckM1 scorer (--checkm1): CheckM1, GUNC, DAS Tool. GUNC runs by
     # default. The default scorer, CheckM2, is in metawrap2-checkm2 (OPTIONAL_ENVS).
     "bin_refinement": "metawrap2-binqc",
@@ -178,6 +181,10 @@ MODULE_TOOLS: Dict[str, List[str]] = {
     "reassemble_bins": ["spades.py", "bwa", "samtools", "minimap2"],
     "quant_bins": ["sylph", "salmon", "coverm"],
     "dereplicate": ["skani"],
+    # The branchwater plugin's manysketch and pairwise are run as `sourmash scripts <name>`, so
+    # the only executable to probe is sourmash itself; a missing plugin fails the sketch step with
+    # sourmash's own "unknown command" message.
+    "group_samples": ["sourmash"],
     "classify_bins": ["blastn", "taxator", "binner", "taxknife"],
     "annotate_bins": ["prokka", "bakta"],
     # Gene calling uses Pyrodigal in-process, so only the optional paths need tools: bakta

@@ -460,6 +460,66 @@ is a coherent split rather than noise - Pearson is dominated by the abundant bin
 every bin alike, so a method slightly noisy on low-coverage bins reads well on one and badly on the \
 other. Worth having for magnitudes when the table is already on disk; not a candidate for the default."""
 
+# --------------------------------------------------------------------------------------------
+# Which samples of a cohort get co-assembled together. The arms are the groupers `group_samples`
+# exposes, run on the same reads with the same memory grant, so they differ only in how the
+# partition is chosen.
+#
+# Truth-free metrics, and the reason is a cost: there is no gold-standard grouping for a real
+# cohort, and scoring arms on MAG counts means assembling, binning and dereplicating each one -
+# 38 to 51 CPU-hours per arm on 50 gut metagenomes. So each arm is scored on the objective it
+# chose by, `union_assemblable_kmers`, which was measured against dereplicated clean
+# high-quality MAG counts at r = +0.972 (Spearman +0.771) over six arms on that cohort, with
+# `max_group_kmers` beside it as the memory cost and `grouping_groups` to show the shape of the
+# answer. The MAG counts behind the default are in the notes below, not in this file's metrics.
+[sample_grouping]
+module = "group_samples"
+question = "Which grouper chooses the co-assembly groups that recover the most genomes per GB?"
+metrics = ["union_assemblable_kmers", "max_group_kmers", "grouping_groups", "grouping_redundancy"]
+# No common_args and no -k on the default arm: its flags have to be a no-op, since `default = true`
+# marks the configuration MetaWrap2 ships, and the shipped configuration takes its group count from
+# the memory ceiling (`-m`, which the runner passes to every arm alike). The `linkage` arm needs a
+# -k because a linkage cut is defined by its group count. `grouping_groups` records what each arm
+# chose, so a difference in group count is in the results table rather than hidden in the flags.
+
+[[sample_grouping.variants]]
+name = "anneal"
+args = ["--grouper", "anneal"]
+default = true
+note = """The shipped default. Measured on 50 gut metagenomes (MEGAHIT, metaBAT2, CheckM2 + GUNC \
+joined per bin, one dereplication pass per arm at 95% ANI): 89 dereplicated clean high-quality \
+MAGs at a measured 19.3 GB peak RSS for the largest group's assembly, against 82 at 28.1 GB for \
+MAGNETO's best arm and 73 at 17.5 GB for MAGNETO at the same k. More genomes for 69% of the \
+memory, and +22% at matched k; 45 clean near-complete MAGs against 30 and 34.
+
+It runs annealing and plain hill climbing from the same seed and keeps whichever scores higher on \
+the objective, because annealing is not a free upgrade: it beat hill climbing from all six gut \
+seeds, and lost on the designed 20-sample cohort, 135 planted genomes against 175 from the same \
+random seed. Both searches cost seconds to a minute next to the assemblies they plan.
+
+The measured arm above was run at k=5. This arm takes no -k, because it is the shipped \
+configuration and its group count follows from the memory grant; compare its `grouping_groups` \
+with the `linkage` arm's 5 before reading the two unions against each other."""
+
+[[sample_grouping.variants]]
+name = "linkage_k5"
+args = ["--grouper", "linkage", "-k", "5"]
+note = """Ward linkage on the sketch distance, cut at k: MAGNETO's shape of answer on \
+reference-free abundance sketches. Deterministic and seconds rather than minutes, which is why it \
+is documented as the choice when reproducibility matters more than the last few genomes. It \
+recovered 82 dereplicated clean high-quality MAGs at k=2 (29.8 GB) and 67 at k=10 (8.4 GB) on the \
+gut cohort, against the annealed arm's 89 at 19.3 GB."""
+
+[[sample_grouping.variants]]
+name = "budget"
+args = ["--grouper", "budget"]
+note = """Top-down division: start from the whole cohort, which is the quality ceiling, and split \
+only what breaches the memory ceiling, so the group count follows from the budget instead of being \
+chosen. It is run without -k for that reason, and `grouping_groups` records how many groups the \
+ceiling implied. Kept as an arm because the memory ceiling, not k, is what a user actually has: \
+over 25 measured co-assemblies of the gut cohort, peak RSS correlated with input reads at r = 0.985 \
+and with sample count at only 0.924."""
+
 # ============================================================================================
 # EXAMPLE ONLY, commented out so no run picks it up. It shows an external arm: a variant that
 # runs another pipeline instead of MetaWrap2 under different flags.

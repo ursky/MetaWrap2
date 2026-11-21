@@ -16,6 +16,7 @@ The scorers parse the output of CheckM2, GUNC and AMBER and do not reimplement t
 from __future__ import annotations
 
 import csv
+import json
 import os
 from dataclasses import dataclass
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
@@ -67,6 +68,11 @@ UNITS = {
     "bases_kept": "bp",
     "q30_bases_kept": "bp",
     "abundance_missing_bins": "bins",
+    # `group_samples`: the objective, the memory proxy it is capped by, and the shape of the answer.
+    "union_assemblable_kmers": "kmers",
+    "max_group_kmers": "kmers",
+    "grouping_groups": "groups",
+    "grouping_redundancy": "ratio",
 }
 
 #: Units whose metrics are averaged across samples instead of summed (fractions and indexes are
@@ -368,6 +374,28 @@ def assembly_stats(path: str) -> Dict[str, float]:
         "assembly_n50": float(n50),
         "assembly_contigs": float(len(lengths)),
     }
+
+
+def grouping_metrics(path: str) -> Dict[str, float]:
+    """What a `group_samples` run chose, from its ``grouping.json``.
+
+    Truth-free, and that is the point: a grouping comparison on a real cohort cannot be scored
+    against a gold standard, and assembling every arm costs a day per arm. The objective itself
+    stands in, having been measured against dereplicated clean high-quality MAG counts at
+    r = +0.972 over six arms on 50 gut metagenomes (see metawrap2.grouping). ``max_group_kmers``
+    is reported beside it as the cost, because it is what peak assembler memory tracks.
+    """
+    with open(path) as fh:
+        record = json.load(fh)
+    if not isinstance(record, dict) or "union_assemblable_kmers" not in record:
+        raise ValueError("%s is not a group_samples grouping.json" % path)
+    out = {
+        "union_assemblable_kmers": float(record["union_assemblable_kmers"]),
+        "max_group_kmers": float(record.get("max_group_kmers", 0.0)),
+        "grouping_groups": float(record.get("groups", 0.0)),
+        "grouping_redundancy": float(record.get("redundancy", 0.0)),
+    }
+    return out
 
 
 def read_stats(path: str) -> Dict[str, float]:

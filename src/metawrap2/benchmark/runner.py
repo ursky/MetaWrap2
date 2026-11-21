@@ -51,6 +51,7 @@ SUPPORTED_MODULES = {
     "read_qc": "reads, one sample at a time",
     "assembly": "reads",
     "binning": "reads + an assembly (the gold standard one by default)",
+    "group_samples": "reads, every sample at once",
     "bin_refinement": "bin sets from a previous binning run (--bins-from)",
     "quant_bins": "reads + one set of bins from a previous run (--bins-from)",
 }
@@ -713,6 +714,12 @@ def build_argv(
         argv += ["-1", r1, "-2", r2]
     elif comparison.module == "binning":
         argv += ["-a", str(inputs.assembly)]
+        argv += inputs.read_files
+    elif comparison.module == "group_samples":
+        # Every sample in one invocation: the grouping is a property of the cohort, and an arm
+        # given a subset would answer a different question. -m decides the k-mer ceiling the
+        # groupers work to, so it is passed like an assembler's.
+        argv += ["-m", str(memory_gb)]
         argv += inputs.read_files
     elif comparison.module == "quant_bins":
         # No -a: every quantifier under comparison works against the bins, so all use the same

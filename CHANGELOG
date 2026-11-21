@@ -1,3 +1,184 @@
+MetaWrap2 v=2.1.7
+	Co-assembly grouping for cohorts, a binning preset that runs every binner, a comparison with four
+		other end-to-end metagenomics pipelines on six datasets, a correction to the claim that
+		COMEBin cannot run on CPU, one vocabulary for the yes/no columns MetaWrap2 reads, and a CI
+		test fix.
+	New - binning --preset exhaustive: every binner
+		metaBAT2, MaxBin2, CONCOCT, SemiBin2, VAMB and COMEBin into one bin_refinement call, and like
+			deep it defaults to --device cuda.
+		No benchmark recommends it, and the help text and the docs say so: MaxBin2 costs 24.5
+			CPU-hours against metaBAT2's 1.5 and only 37.7% of all the bins in its own set pass GUNC,
+			CONCOCT costs 238, and the consolidator comparison found that more input bin sets do not
+			by themselves yield more genomes. It is there because bin_refinement takes any number of
+			bin sets, and for one difficult sample or to see what each binner contributes.
+		--preset {default,deep,exhaustive} is the advertised list; fast, very-fast, gpu and slow
+			still resolve as before.
+	New - group_samples: which samples of a cohort get co-assembled together
+		Maximises the union of assemblable k-mers across groups - distinct k-mers that some group pools
+			to at least t_pool (10x), counted once cohort-wide - from abundance-tracking FracMinHash
+			sketches of the reads (`sourmash manysketch -p dna,k=21,scaled=1000,abund` plus the
+			branchwater plugin's pairwise). No reference database and no assembly.
+		Four groupers behind --grouper: anneal (default), linkage (Ward on the sketch distance cut at
+			-k, deterministic and seconds instead of minutes), budget (top-down division to a memory
+			ceiling, group count following from the budget) and none (honours a partition the user gives
+			with --groups-from, or a `group = ` key per [[samples]] in a sheet).
+		The control is --max-group-kmers, a memory ceiling: peak assembler memory tracks distinct
+			k-mers, which over 25 measured co-assemblies correlated with input reads at r = 0.985 and
+			with sample count at only 0.924. Unset, it is derived from -m at 32.6 M k-mers per GB, the
+			lower of two measured points (693.9 M k-mers at 17.53 GB, 970 M at 29.8 GB). -k/--groups is a
+			convenience that also caps each group at ceil(n/k) samples.
+		--t-pool (10x) is the depth the objective counts to. --t-low (5x) is read only for the reported
+			rescued_kmers column and is not used by the objective, which counts what a group pools to
+			t_pool whoever could already assemble it.
+		Outputs groups.tsv (sample<TAB>group), grouping_stats.tsv (one row per group: its samples, Gbp,
+			distinct k-mers, assemblable and rescued k-mers, its contribution to the union, and whether
+			it fits the memory ceiling) and grouping.json (the objective, the grouper, every parameter
+			and the chosen group count). New conda env metawrap2-sketch: `metawrap2 install-env
+			group_samples`.
+		The default --grouper anneal runs simulated annealing and plain hill climbing from the same
+			seed and keeps whichever scores higher on the objective. Annealing beat hill climbing from
+			all six gut seeds and lost on the designed 20-sample cohort, 135 planted genomes against 175
+			from the same seed. Both cost seconds to a minute.
+		A seed partition already over the ceiling is repaired before the search runs. Without the
+			repair, a 970 M k-mer budget produced a partition with a reported peak of 1,020 M, because
+			the search checked candidate moves and never the starting point.
+		Benchmark: [sample_grouping] in benchmarks/configurations.toml, three arms on truth-free
+			metrics (union_assemblable_kmers, max_group_kmers, grouping_groups, grouping_redundancy).
+			The MAG counts behind the default are in docs/benchmarks.md section 4, with the caveats.
+		Three limitations, each reported by the module or the driver when it applies: on a first pass
+			under run/cohort the raw reads are sketched rather than the QC'd ones, because the groups
+			decide the assembly steps' arguments before read_qc runs; --executor slurm does not submit
+			the grouping step; and a cohort mixing paired, single-end and interleaved samples is not
+			grouped, since they are sketched in one call.
+	Changed - `cohort` groups the samples by default; --no-grouping restores one assembly per sample
+		Measured on 50 gut metagenomes (MEGAHIT, metaBAT2, CheckM2 + GUNC joined per bin, one
+			dereplication pass per arm at 95% ANI), the annealed grouping recovered 89 dereplicated
+			clean high-quality MAGs at a measured 19.3 GB peak RSS for the largest group's assembly,
+			against 22 MAGs at 1.8 GB for one assembly per sample - 4.0x the genomes. Against the
+			published alternative it recovers more for less memory: MAGNETO's best arm reached 82 at
+			28.1 GB and MAGNETO at the same k 73 at 17.5 GB. Assembly CPU-hours are flat across every
+			arm (38 to 57), because the total input is fixed however it is partitioned, so grouping
+			spends memory and not CPU. Ward on the same sketches reached 82 at k=2 and 67 at k=10, and a
+			random partition at k=5 50-52.
+		That measurement is an intermediate result on one cohort, which is also the cohort the method
+			was tuned on: its 50 runs come from 18 donors, so grouping by similarity partly means
+			grouping by donor, and the held-out cohort has not reported yet. The ranking also depends on
+			dereplication and inverts without it (a random partition at k=5 has 116 clean high-quality
+			bins against the annealed partition's 106, and 52 against 89 after one dereplication pass),
+			so a comparison read off raw bin counts, assembled base pairs or N50 reaches the opposite
+			conclusion. Two of MetaWrap2's own arms do not win, Bin Chicken could not be measured inside
+			its read-length range on this cohort, and MAGNETO's 73 at 17.5 GB leads by one MAG from 17.5
+			to 19.3 GB, which is inside the spread of three random seeds (50, 52, 50).
+		group_samples is in ALL_STEPS, COHORT_STEPS and COHORT_ONLY_STEPS, so `--skip group_samples`,
+			`--steps`, `--no-grouping` and a sheet's `steps` all switch it off, and `run`'s co-assembly
+			mode drops it with a message. Everything after assembly is keyed by group: assembly:<group>,
+			coverage -a <group>=<assembly>, binning, refinement and one dereplicate -b per group. With
+			grouping off, or when every group holds one sample, the plan and the directory names are
+			unchanged.
+		The driver runs the grouping before it plans, since the planner is static and the groups decide
+			the assembly steps' arguments. It sketches CLEAN_READS when read_qc has already run in the
+			output directory and the raw reads otherwise, and says which. --executor slurm does not
+			submit the grouping step: run group_samples as its own job first, or group in the sheet.
+		Each group's reads are concatenated into CLEAN_READS/GROUP_<label>_{1,2}.fastq before the
+			assembly stage, with the same freshness check as ALL_READS. A one-sample group is assembled
+			from its own reads, with nothing copied.
+		The study's strategy record gained an `assemblies` count, because a catalogue built from five
+			grouped assemblies is not comparable with one from fifty.
+	New - end-to-end pipeline comparison in docs/benchmarks.md (section 3) and the README
+		MetaWrap2 2.1.2, VEBA 2.5.3, nf-core/mag 5.5.0, Aviary 0.14.0 and metagenome-ATLAS 19.0.1 from
+			reads to a final bin set on six datasets: one deeply sequenced Hadza gut sample (ERR7745335),
+			a three-sample faecal-transplant series (PRJNA701961), CAMI3 toy and CAMI2 gastrointestinal,
+			oral and skin. Every arm assembled the same reads with MEGAHIT as one co-assembly, with fastp
+			and no host removal, and otherwise ran at its own defaults, so the bin sets reaching each
+			consolidator range from 2 (ATLAS) to 9 (Aviary). Every output bin set was rescored with one
+			CheckM2 1.1.0 + GUNC 1.1.1 pass, joined per bin.
+		Clean HQ MAGs (>=70% complete, <=10% contaminated, passes GUNC): MetaWrap2 230, 120, 126, 84, 90
+			and 75 on Hadza, the faecal-transplant series, CAMI3 toy, CAMI2 gastrointestinal, oral and
+			skin, against the best competitor's 226, 105, 111, 78, 84 and 60. MetaWrap2 is first on all
+			six. VEBA recovers more clean NC MAGs (>=90% / <=5%, passes GUNC) on four of six.
+		MetaWrap2 has the lowest share of bins failing GUNC on all six datasets, 4.2% to 11.8%, against
+			7.8% to 22.7% for VEBA, 13.5% to 21.5% for nf-core/mag, 20.8% to 40.2% for Aviary and 12.2%
+			to 38.6% for ATLAS. GUNC changes the counts: ATLAS reports 53 high-quality bins on the
+			faecal-transplant series where 35 survive GUNC.
+		AMBER on the four synthetic datasets, through a per-arm map built by aligning each assembly to
+			CAMI's gold standard, puts MetaWrap2 first on bins above >=70% / <=10% on all four (72, 72,
+			60, 90). nf-core/mag is 0.003 higher on purity on CAMI2 oral and ATLAS 0.027 higher on CAMI2
+			skin, both within one standard error. AMBER average completeness is not quotable: its
+			denominator pads each genome to CAMI's declared size.
+		Cost beside quality, never divided into it. MetaWrap2 used the most CPU (7,164 CPU-hours over
+			the six datasets, Hadza incomplete); on the three runs with a per-stage record binning is 90%
+			of the cost and almost all of that is COMEBin on CPU;
+			removing COMEBin brings CAMI2 skin from 2,180 to about 211 against VEBA's 197. nf-core/mag is
+			the most expensive per dataset, about 1,532 CPU-hours per 10-sample synthetic dataset.
+		The capability table is compiled from each pipeline's installed source. Eukaryotic binning is a
+			MetaWrap2 gap: VEBA and nf-core/mag can, MetaWrap2, Aviary and ATLAS cannot. Per-bin
+			reassembly is MetaWrap2's alone; ATLAS also filters chimeric bins with GUNC, and whether
+			nf-core/mag 5.5.0 does was not established. Annotation and taxonomy were not executed.
+		The MetaWrap2 arm ran 2.1.2, whose bin_refinement default is the metaWRAP 1 consolidation
+			method, now --mw1-refinement, so the counts are a floor for the current release. Other
+			caveats with the tables: nf-core/mag has five of six cells, Hadza's COMEBin model trained
+			200 epochs on a GPU while the other five stopped early near epoch 113, Hadza's MetaWrap2 and
+			Aviary cost cells are incomplete, ATLAS cannot co-assemble and was given one pooled sample,
+			and Aviary's own default assembler is metaSPAdes.
+	New - binning reports COMEBin's cost before it trains on a CPU
+		The message gives the measured ratio, about 33x more per training epoch than one GPU (about 0.95
+			hours per epoch against 102.5 seconds, over COMEBin's 200 epochs), the 4.7 GB peak GPU memory
+			of that run, and the ways out: --device cuda, --device auto on a machine with a GPU, or
+			--preset default, which bins with metaBAT2 and SemiBin2. It prints once, after the device is
+			resolved, so it also covers --device auto falling back to the CPU and --comebin named without
+			a preset. SemiBin2 and VAMB get no such message: their CPU runs cost hours.
+		binning --help gives the same ratio where it used to say COMEBin did not finish three CAMI2
+			samples in 280 CPU-hours. Both read the ratio from the two measured per-epoch costs, held in
+			one place, so the help text and the message cannot drift from them.
+	Fixed - a yes/no column written by another tool was counted literally
+		score and mag_table read gunc_pass as the exact words MetaWrap2 writes, so a stats table from
+			another pipeline spelling it True/False left every genome unassessed and a sound bin set
+			reported 0 clean genomes. Every yes/no cell MetaWrap2 reads now goes through one vocabulary
+			(yes/no, y/n, true/false, t/f, pass/fail, passed/failed, 1/0, in any case), with an empty
+			cell, na, n/a, nan, none or - meaning not assessed, as GUNC writes for a bin it cannot place.
+			MetaWrap2 writes yes and no. The vocabulary is in docs/usage.md.
+		The same reader covers CheckV's Yes/No provirus column in viruses, cctyper's Trusted column and
+			dereplicate's representative column in pangenome. A value in neither list stops the read,
+			names the file, the column, the bin and the value, and exits 1, instead of being counted as a
+			failure: read as a failure it understates the set, read as a pass it overstates it.
+	Fixed - dbCAN's overview table needs its #ofTools column
+		annotate checked only for Gene ID, so a table without the tool count read every CAZyme call as
+			supported by zero tools and reported a genome's calls as unconfident. Both columns are now
+			required, and a #ofTools cell that is not a whole number stops the read with the file, the
+			column and the gene named.
+	Fixed - the claim that COMEBin does not finish on CPU, in README.md, docs/benchmarks.md,
+		docs/hardware.md, docs/modules.md and docs/usage.md
+		It finishes, at about 33x the cost per training epoch: about 0.95 hours per epoch on CPU against
+			102.5 s on one GPU, where 200 epochs take 5.69 hours of training and 6.60 hours end to end
+			and peak at 4.7 GB of GPU memory. --preset deep still defaults to --device cuda.
+	New - planned features from the pipeline comparison, in PLANNED_FEATURES.md
+		Eukaryotic binning and QC (EukRep or metaeuk to split the assembly by domain, EukCC 2 or BUSCO
+			for completeness), the four other pipelines as registered external benchmark arms, and a
+			preset between default and deep for machines with no GPU.
+	New - how to tell a finished run from an unfinished one, in docs/usage.md
+		Anything that reads a bin_refinement output directory should key on the RUN_INCOMPLETE file
+			alone: the working bins* directories move into work_files/ on success and Binning_refiner's
+			Refined_* directory exists only while it is being written, so neither says whether the run
+			finished. Per-step status of a study is in <study>/.metawrap2/run_steps/manifest.json or
+			metawrap2 status <study>; a --dry-run writes no marker and is identified by "dry_run": true
+			in run_config.json.
+	Changed - the results sections of docs/benchmarks.md are renumbered
+		The pipeline comparison is section 3 and co-assembly grouping section 4; the former sections 3
+			to 9 are now 5 to 11. Links to those anchors in docs/ are updated.
+	Fixed - a test failed on CI for 2.1.6
+		test_a_mw1_run_cannot_be_resumed_with_the_default_and_the_reverse looked for a message in the
+			console output without removing the banner's borders and line breaks. The message contains the
+			run's directory, so where the banner breaks the line depends on the length of the temporary
+			path, and on the CI runners the phrase was split across two lines. The test now reads the
+			output through tests/_banner.py: unbanner(). MetaWrap2 itself was not affected.
+	Fixed - the real-samples figure counted CheckM2 quality tiers without GUNC
+		The table beside it counted clean MAGs, so the two disagreed (140 against 125 for deep on the 50
+			gut samples). The figure now counts clean MAGs, and the README shows the figures without the
+			tables. The >=90% / <=5% comparison on the three-sample series is now given as clean MAGs, 32
+			against 41.
+	Changed - figures over 512 KB are stored with a 256-colour palette at the same 300 dpi
+		functional_wheel_genome.png, functional_wheel_sample.png and the new e2e_pipelines_clean_hq.png.
+
 MetaWrap2 v=2.1.6
 	The Slurm executor (merged after the 2.1.5 tag), a new default consolidator for bin_refinement
 		(metaWRAP 1's method kept as --mw1-refinement), a consolidator benchmark of bin_refinement on six

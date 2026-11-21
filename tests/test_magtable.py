@@ -11,7 +11,10 @@ import shutil
 from collections import Counter
 from pathlib import Path
 
+import pytest
+
 from metawrap2 import magtable as M
+from metawrap2.utils import TableValueError
 
 FIXTURES = os.path.join(os.path.dirname(__file__), "fixtures", "report")
 #: Every module output directory in the fixture run. See fixtures/report/SOURCE.md.
@@ -167,6 +170,83 @@ def test_a_classified_but_unplaced_genome_is_blank_not_missing(tmp_path):
     table = _table(tmp_path)
     assert _by_genome(table)["bin_003"]["taxonomy"] == M.BLANK
     assert "taxonomy" not in table.absent  # the file was there; the cell was empty
+
+
+# ── the gunc_pass vocabulary ─────────────────────────────────────────────────────────────────
+
+
+def _scored_table(path, cells: dict) -> str:
+    """A ``.stats.tsv`` with the two GUNC columns appended, writing *cells* as gunc_pass verdicts.
+
+    Written the way another tool or a user's script would write it, which is why the cells are not
+    always ``yes``/``no``.
+    """
+    with open(path, "w") as fh:
+        fh.write(STATS_HEADER.rstrip("\n") + "\tgunc_css\tgunc_pass\n")
+        fh.writelines(
+            "%s\t95.0\t1.0\t0.40\tClostridiales\t40000\t2500000\t0.1000\t%s\n" % (name, cell)
+            for name, cell in cells.items()
+        )
+    return str(path)
+
+
+@pytest.mark.parametrize(
+    "cell", ["yes", "Yes", "YES", "y", "true", "True", "TRUE", "t", "pass", "PASS", "passed", "1"]
+)
+def test_every_accepted_spelling_of_a_pass_reads_as_yes(tmp_path, cell):
+    path = _scored_table(tmp_path / "bins.stats.tsv", {"bin_001": cell})
+    assert M.read_stats(path)["bin_001"]["gunc_pass"] == "yes"
+
+
+@pytest.mark.parametrize(
+    "cell", ["no", "No", "NO", "n", "false", "False", "FALSE", "f", "fail", "FAIL", "failed", "0"]
+)
+def test_every_accepted_spelling_of_a_failure_reads_as_no(tmp_path, cell):
+    path = _scored_table(tmp_path / "bins.stats.tsv", {"bin_001": cell})
+    assert M.read_stats(path)["bin_001"]["gunc_pass"] == "no"
+
+
+def test_one_table_may_mix_spellings(tmp_path):
+    """Rows merged from two sources can disagree on spelling and still count."""
+    path = _scored_table(
+        tmp_path / "bins.stats.tsv",
+        {"bin_001": "True", "bin_002": "no", "bin_003": "1", "bin_004": "FAIL"},
+    )
+    rows = M.read_stats(path)
+    assert [rows[name]["gunc_pass"] for name in sorted(rows)] == ["yes", "no", "yes", "no"]
+
+
+def test_a_cell_that_states_nothing_is_not_assessed_rather_than_failed(tmp_path):
+    """An empty cell, and the missing-value words, are neither a pass nor a fail."""
+    path = _scored_table(
+        tmp_path / "bins.stats.tsv", {"bin_001": "", "bin_002": "nan", "bin_003": "NA"}
+    )
+    rows = M.read_stats(path)
+    assert [rows[name]["gunc_pass"] for name in sorted(rows)] == [M.BLANK] * 3
+
+
+def test_an_unreadable_cell_is_refused_and_names_the_file_column_bin_and_token(tmp_path):
+    """A token outside the vocabulary stops the read; guessing it would move the counts."""
+    path = _scored_table(tmp_path / "bins.stats.tsv", {"bin_001": "yes", "bin_002": "chimeric"})
+    with pytest.raises(TableValueError) as refused:
+        M.read_stats(path)
+    message = str(refused.value)
+    assert "gunc_pass" in message
+    assert "chimeric" in message
+    assert "bin_002" in message
+    assert path in message
+
+
+def test_a_foreign_spelling_does_not_reach_the_mag_table(tmp_path):
+    """mag_table.tsv holds yes/no even when the stats table it read said True/False."""
+    directory = tmp_path / "study" / "BIN_REFINEMENT"
+    directory.mkdir(parents=True)
+    _scored_table(
+        directory / "metawrap_70_10_bins.stats.tsv", {"bin_001": "True", "bin_002": "False"}
+    )
+    rows = _by_genome(M.build(M.discover([str(tmp_path / "study")])))
+    assert rows["bin_001"]["gunc_pass"] == "yes"
+    assert rows["bin_002"]["gunc_pass"] == "no"
 
 
 # ── every input is optional ──────────────────────────────────────────────────────────────────

@@ -28,7 +28,8 @@ These settings affect memory more than the sample does:
 
 GPUs are optional. Only the three learned binners can use one (SemiBin2, VAMB and COMEBin, in the
 `learned` environment). They default to the CPU (`--device cpu`) so that results are the same on any
-machine, except under `--preset deep`, which trains SemiBin2 and COMEBin with `--device cuda`.
+machine, except under `--preset deep` and `--preset exhaustive`, which train the learned binners they
+include with `--device cuda`.
 `--device cuda` or `--device auto` turns the GPU on for any binner, and an explicit `--device`
 overrides the preset.
 
@@ -41,8 +42,12 @@ Peak VRAM on a single device, sampled every 5 s on NVIDIA GPUs, in GiB:
 | COMEBin | 5.71 | the two skin samples and the four gold assemblies | no, set by batch size |
 
 An 8 GB card runs all three on this data. For assemblies larger than the water co-assembly, allow
-more than 2.75 GiB for SemiBin2. COMEBin, which `--preset deep` adds, needs the most VRAM and gains the most
-from a GPU. On CPU it ran for over 280 CPU-hours on three CAMI2 samples without finishing; metaBAT2
+more than 2.75 GiB for SemiBin2. COMEBin, which `--preset deep` adds, needs the most VRAM and gains
+the most from a GPU: on one deeply sequenced sample it trained at about 0.95 hours per epoch on CPU
+against 102.5 s per epoch on one GPU, about 33x, and its 200-epoch GPU run took 5.69 hours of
+training, 6.60 hours end to end, peaking at 4.7 GB in that run
+([Benchmarks](benchmarks.md#3-end-to-end-pipelines)). It finishes on CPU at that cost per epoch: one
+CAMI2 arm of three samples passed 280 CPU-hours and was stopped before it finished, where metaBAT2
 and MaxBin2 together took 7.1 CPU-hours.
 
 The per-step cost line and `.metawrap2/run_steps/manifest.json` of each run give peak memory, CPU

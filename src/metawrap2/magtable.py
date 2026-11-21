@@ -37,9 +37,17 @@ from .constants import (
     is_refined_bins_dirname,
     is_unbinned_name,
 )
+from .utils import flag_text, parse_flag
 
 #: Value of an unmeasured cell: an empty string, which TSV readers treat as missing.
 BLANK = ""
+
+#: Columns of a ``.stats.tsv`` holding a yes/no verdict rather than a number or a label.
+#:
+#: :func:`read_stats` normalises them through :func:`metawrap2.utils.parse_flag`, so a table
+#: another tool or a user's script wrote with ``True``/``False`` is counted like one MetaWrap2
+#: wrote, and an unrecognised value stops the read instead of being counted as a failure.
+FLAG_COLUMNS: Tuple[str, ...] = (_gunc.STATS_COLUMNS[1],)
 
 #: File name of the table this module writes.
 TABLE_NAME = "mag_table" + TSV_SUFFIX
@@ -117,6 +125,7 @@ __all__ = [
     "BASE_COLUMNS",
     "BELOW_TIERS",
     "BLANK",
+    "FLAG_COLUMNS",
     "INPUT_KINDS",
     "NOT_MEASURED",
     "SAMPLE_COLUMN",
@@ -357,6 +366,11 @@ def read_stats(path: str) -> Dict[str, Dict[str, str]]:
     those ``gunc.annotate_stats`` and ``mimag.annotate_stats`` append, so this table reports the
     values already in the file.
 
+    The yes/no columns in :data:`FLAG_COLUMNS` are the one exception: their cells are normalised to
+    ``yes``/``no``, since a table MetaWrap2 did not write states them in other vocabularies, and a
+    cell outside :data:`metawrap2.utils.FLAG_WORDS` raises
+    :class:`metawrap2.utils.TableValueError`.
+
     File order is preserved (``checkm.write_stats`` sorts by completeness, descending).
     """
     out: Dict[str, Dict[str, str]] = {}
@@ -371,11 +385,17 @@ def read_stats(path: str) -> Dict[str, Dict[str, str]]:
             # Skip the unbinned catch-all (e.g. `binning` writes concoct_bins/unbinned.fasta); it
             # is not a genome and would be counted in per-genome totals.
             continue
-        out[name] = {
+        row = {
             key: fields[i].strip() if i < len(fields) else BLANK
             for i, key in enumerate(header)
             if key
         }
+        for column in FLAG_COLUMNS:
+            if column in row:
+                row[column] = flag_text(
+                    parse_flag(row[column], path=path, column=column, row="bin %s" % name)
+                )
+        out[name] = row
     return out
 
 
@@ -583,10 +603,9 @@ def _row(
     contamination = _number(stat.get("contamination"))
     verdict = gunc.get(name)
     # Tags already in the stats table (appended by `gunc` and `mimag`) take precedence over values
-    # derived here, so the two files agree.
-    gunc_pass = stat.get("gunc_pass") or (
-        BLANK if verdict is None else ("yes" if verdict.passed else "no")
-    )
+    # derived here, so the two files agree. read_stats has normalised that cell, so the column
+    # holds yes/no whichever vocabulary the table used.
+    gunc_pass = stat.get(FLAG_COLUMNS[0]) or flag_text(None if verdict is None else verdict.passed)
     gunc_css = stat.get("gunc_css") or (BLANK if verdict is None else "%.4f" % verdict.css)
     tag = stat.get(_mimag.STATS_COLUMNS[0]) or _mimag_tag(name, completeness, contamination)
     counted = contigs.get(name)

@@ -91,6 +91,9 @@ def test_a_cohort_defaults_to_the_cohort_steps(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(driver, "execute", fake_execute)
     # No databases are installed here; tests/test_database_preflight.py covers the check.
     monkeypatch.setattr(driver, "preflight_databases", lambda *args: None)
+    # Grouping runs sourmash, which this suite does not have; tests/test_cohort_grouping.py covers
+    # the grouped plan. Without grouping each sample is its own group, which is this test's plan.
+    monkeypatch.setattr(driver, "compute_groups", lambda *args, **kwargs: None)
     capsys.readouterr()
     sheet = _sheet(tmp_path, COHORT_SHEET.replace("false", "true"))
     assert cohort_cmd.main([sheet, "-o", str(tmp_path / "out")]) == 0

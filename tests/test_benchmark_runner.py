@@ -27,3 +27,22 @@ def test_every_bin_set_reaches_refinement_and_a_leftover_answer_does_not(tmp_pat
     assert passed == {"%s_bins" % name for name in binners}
     assert "metawrap_70_10_bins" not in passed
     assert argv[argv.index("-a") + 1] == str(assembly)
+
+
+def test_a_grouping_arm_gets_every_sample_and_the_memory_grant(tmp_path):
+    """`group_samples` is fed every selected sample at once, with -m.
+
+    The grouping is a property of the cohort, so an arm given a subset answers a different
+    question; and -m is what the groupers convert into the k-mer ceiling they work to, so without
+    it every arm would plan for the whole machine.
+    """
+    comparison = Comparison(name="sample_grouping", module="group_samples")
+    variant = Variant(name="linkage_k5", args=("--grouper", "linkage", "-k", "5"))
+    pairs = [("s%d" % i, "s%d_1.fq" % i, "s%d_2.fq" % i) for i in range(3)]
+    inputs = _runner.Inputs(pairs=pairs)
+    argv = _runner.build_argv(comparison, variant, inputs, str(tmp_path / "out"), 4, 8)
+    assert argv[-6:] == [path for _sample, r1, r2 in pairs for path in (r1, r2)]
+    # The last -m, not `python -m metawrap2.cli`'s.
+    assert argv[len(argv) - 1 - argv[::-1].index("-m") + 1] == "8"
+    assert argv[argv.index("--grouper") + 1] == "linkage"
+    assert argv[argv.index("-o") + 1] == str(tmp_path / "out")

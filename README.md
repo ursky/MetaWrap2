@@ -66,48 +66,56 @@ on the catalogue, the bins or the assemblies.
 
 Each pipeline bins the dataset's gold assembly, and AMBER compares every bin with the known
 contig-to-genome answer, so completeness and contamination are measured instead of estimated.
-The metaWRAP 1 column is metaWRAP 1.3.0's refinement of metaBAT2, MaxBin2 and CONCOCT bins made
+The metaWRAP 1 bars are metaWRAP 1.3.0's refinement of metaBAT2, MaxBin2 and CONCOCT bins made
 through MetaWrap2.
 
 ![Synthetic communities: CAMI2 and CAMI3](docs/figures/synthetic_benchmarks.png)
-
-| Bins ≥90% complete, ≤5% contaminated (wall-clock time) | metaWRAP 1 | MetaWrap2 default | MetaWrap2 `deep` |
-|---|---:|---:|---:|
-| CAMI2 gastrointestinal | 115 (5.7 h) | 135 (1.9 h) | **179** (4.3 h) |
-| CAMI2 oral | 146 (25.6 h) | 156 (3.0 h) | **247** (11.1 h) |
-| CAMI2 skin | 101 (23.1 h) | 135 (3.4 h) | **197** (11.5 h) |
-| CAMI3 toy | 175 (> 4 days) | 161 (4.3 h) | **215** (14.3 h) |
 
 ### Real samples
 
 Four datasets: the metaWRAP 1 paper's 50 gut and 36 water samples, one deeply sequenced gut
 sample (Hadza) and a three-sample faecal-transplant series. Every final bin set is scored with
-CheckM2 and GUNC. On gut and water the metaWRAP 1 row is metaWRAP 1.3.0's refinement of bins made
+CheckM2 and GUNC. On gut and water the metaWRAP 1 bars are metaWRAP 1.3.0's refinement of bins made
 through MetaWrap2; on the other two metaWRAP 1.3.0 ran its own binning and refinement.
 
 ![Real samples](docs/figures/real_samples_binning.png)
-
-| Clean MAGs (wall-clock time) | Gut, 50 samples | Water, 36 samples | Gut, 1 sample | Gut, 3 samples |
-|---|---:|---:|---:|---:|
-| metaWRAP 1 | 94 (36.5 h) | 183 (98.5 h) | 158 (15.4 h) | 72 (5.0 h) |
-| MetaWrap2 default | 110 (1.5 h) | 184 (2.7 h) | 207 (3.0 h) | 78 (2.2 h) |
-| MetaWrap2 `deep` | **125** (6.4 h) | **197** (13.3 h) | **267** (11.1 h) | **115** (4.8 h) |
 
 A clean MAG is ≥70% complete, ≤10% contaminated and passes GUNC. Wall-clock time is binning plus
 refinement, with SemiBin2 and COMEBin on a GPU.
 
 The `deep` results on the single sample and the three-sample series use the 2.1.6 default
 consolidator: the same `deep` bin sets were consolidated again, and its extra refinement time is
-estimated from partly cached runs. The other cells, and the CAMI table, were measured with the
+estimated from partly cached runs. The other results, and the CAMI results, were measured with the
 2.1.5 consolidator, now `--mw1-refinement`. The consolidator comparison is in
 [Benchmarks](docs/benchmarks.md#consolidators).
 
 - The default is faster than metaWRAP 1 everywhere and recovers more genomes on CAMI2 and on all
   four real datasets. It recovers fewer near-complete bins on CAMI3 (161 against 175) and on the
-  three-sample dataset (36 against 44 at ≥90% / ≤5%).
+  three-sample dataset (32 against 41 clean MAGs at ≥90% / ≤5%).
 - `deep` recovers the most on every dataset.
 - The margin is largest on a single sample: metaWRAP 1's binners rely on coverage across samples,
   while SemiBin2 and COMEBin also learn from sequence composition.
+
+### Other end-to-end pipelines
+
+![Clean MAGs, chimeric bins and cost per end-to-end pipeline](docs/figures/e2e_pipelines_clean_hq.png)
+
+MetaWrap2 2.1.2, VEBA 2.5.3, nf-core/mag 5.5.0, Aviary 0.14.0 and metagenome-ATLAS 19.0.1, from
+reads to MAGs on six datasets. Every arm assembled the same reads with MEGAHIT as one co-assembly
+and otherwise ran at its own defaults, and every output bin set was rescored with one CheckM2 and
+GUNC pass.
+
+MetaWrap2 recovers the most clean high-quality MAGs on all six datasets (230/120/126/84/90/75
+against the best competitor's 226/105/111/78/84/60) and has the lowest share of chimeric bins on all
+six, and AMBER, a second scorer with its own reference data, puts it first on high-quality bins on
+all four synthetic datasets. VEBA recovers more clean near-complete MAGs on four of six, and
+nf-core/mag and ATLAS each edge MetaWrap2 on AMBER purity on one dataset, within one standard error.
+MetaWrap2 used the most CPU of any arm, mostly binning and almost all of that COMEBin on CPU;
+removing COMEBin brings it to VEBA's cost, and nf-core/mag is the most expensive per dataset. The
+MetaWrap2 arm ran 2.1.2, which consolidates with the metaWRAP method (now `--mw1-refinement`); the
+same bin sets re-consolidated with the current default gain 3 and 9 clean HQ MAGs on the two real
+datasets, tie on CAMI3 toy and lose 1 to 2 on each CAMI2 site. Tables, cost per stage and the capability matrix
+are in [Benchmarks](docs/benchmarks.md#3-end-to-end-pipelines).
 
 Methods, AMBER F1 scores, results on each pipeline's own assemblies and the refinement speed-up
 are in [docs/benchmarks.md](docs/benchmarks.md).
@@ -121,6 +129,7 @@ are in [docs/benchmarks.md](docs/benchmarks.md).
 | | `kraken2` | Taxonomic profile of reads or contigs, with `--bracken` for abundance at a chosen rank |
 | | `nonpareil` | How much of each sample's diversity was sequenced, and whether samples are comparable |
 | Genomes | `binning` | metaBAT2, MaxBin2, CONCOCT, SemiBin2, VAMB and COMEBin; long-read and multi-split modes |
+| | `group_samples` | Which samples of a cohort get co-assembled together, under a memory ceiling |
 | | `coverage` | One depth table across all samples of a cohort |
 | | `bin_refinement` | Combines several bin sets into a better one, joining bins split between binners, and checks for chimeras |
 | | `reassemble_bins` | Reassembles each bin from its own reads |
@@ -151,7 +160,7 @@ editing one line.
 | `--preset` | Binners | Use it when |
 |---|---|---|
 | `default` | metaBAT2 + SemiBin2 | most runs; a GPU helps but is not required |
-| `deep` | metaBAT2 + SemiBin2 + COMEBin | you have a GPU and want the most genomes; COMEBin does not finish on CPU |
+| `deep` | metaBAT2 + SemiBin2 + COMEBin | you want the most genomes; on a CPU COMEBin costs about 33x more per training epoch |
 
 Binners named on the command line (`--metabat2 --concoct ...`) replace the preset.
 
@@ -176,7 +185,7 @@ Measured memory per step, GPU memory per binner and the full database table are 
 - [Modules](docs/modules.md): every module's options
 - [Benchmarks](docs/benchmarks.md): every measurement behind the defaults
 - [Coming from metaWRAP 1](docs/metawrap1.md): changed defaults and how to restore each, file renames
-- [Release notes](releases/index.md): the current release is [2.1.6](releases/2.1.6.md)
+- [Release notes](releases/index.md): the current release is [2.1.7](releases/2.1.7.md)
 
 ## Help and contributing
 

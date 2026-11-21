@@ -22,6 +22,8 @@ import re
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Sequence, Tuple
 
+from .utils import TableValueError
+
 #: dbCAN's recommendation: a family call supported by at least two of its three methods. One-method
 #: calls are kept and counted separately, because the method is informative (DIAMOND finds close
 #: homologues of characterised enzymes; the HMMs find divergent ones).
@@ -141,11 +143,15 @@ def parse_overview(path: str, genome: str) -> List[CazymeCall]:
     calls: List[CazymeCall] = []
     with open(path) as handle:
         reader = csv.DictReader(handle, delimiter="\t")
-        if reader.fieldnames and OVERVIEW_COLUMNS["gene"] not in reader.fieldnames:
-            raise KeyError(
-                "%s does not look like a dbCAN overview: no %r column"
-                % (path, OVERVIEW_COLUMNS["gene"])
-            )
+        # Both columns are required, the gene to key the call and the tool count to decide whether
+        # it is confident. Without the second every call reads as 0 tools, so a whole genome's
+        # CAZymes would be reported as unconfident.
+        for required in ("gene", "tools"):
+            if reader.fieldnames and OVERVIEW_COLUMNS[required] not in reader.fieldnames:
+                raise KeyError(
+                    "%s does not look like a dbCAN overview: no %r column"
+                    % (path, OVERVIEW_COLUMNS[required])
+                )
         for row in reader:
             diamond = _families(row.get(OVERVIEW_COLUMNS["diamond"]))
             hmm = _families(row.get(OVERVIEW_COLUMNS["hmm"]))
@@ -156,10 +162,20 @@ def parse_overview(path: str, genome: str) -> List[CazymeCall]:
                     if family not in families:
                         families.append(family)
             agreed = _agreed(diamond, hmm, subfamily)
+            raw_tools = (row.get(OVERVIEW_COLUMNS["tools"]) or "").strip()
             try:
-                tools = int(row.get(OVERVIEW_COLUMNS["tools"], 0) or 0)
+                tools = int(raw_tools) if raw_tools else 0
             except ValueError:
-                tools = 0
+                raise TableValueError(
+                    "Unrecognised %s value %r for gene %s in %s.\nIt is the number of tools that "
+                    "agreed on the call, so it has to be a whole number."
+                    % (
+                        OVERVIEW_COLUMNS["tools"],
+                        raw_tools,
+                        row.get(OVERVIEW_COLUMNS["gene"], "?"),
+                        path,
+                    )
+                ) from None
             calls.append(
                 CazymeCall(
                     genome=genome,

@@ -72,6 +72,7 @@ The default environments:
 |---|---|
 | `metawrap2-reads` | read_qc, assembly, reassemble_bins, blobology, nonpareil |
 | `metawrap2-bins` | binning, coverage, dereplicate, quant_bins |
+| `metawrap2-sketch` | group_samples (sourmash and the branchwater plugin, whose `manysketch` and `pairwise` are multithreaded where core sourmash is not) |
 | `metawrap2-binqc` | bin_refinement (GUNC, DAS Tool, and CheckM1 for `--checkm1`) |
 | `metawrap2-checkm2` | bin_refinement, reassemble_bins, `binning --run-checkm` (CheckM2, the default scorer). Separate because it has no common solution with CheckM1, GUNC and DAS Tool |
 | `metawrap2-taxonomy` | classify_bins, kraken2, pathways |
@@ -100,7 +101,7 @@ metawrap2 install-env gtdbtk
 
 The default binners include SemiBin2, so `quickstart` builds `metawrap2-learned`. Its pytorch is
 CUDA-capable, so `binning --device cuda` needs no extra install. The default device is the CPU
-(cuda under `--preset deep`); see
+(cuda under `--preset deep` and `--preset exhaustive`); see
 [Modules](modules.md). [`src/metawrap2/envs/README.md`](https://github.com/ursky/MetaWrap2/blob/main/src/metawrap2/envs/README.md)
 lists the tools in each environment.
 

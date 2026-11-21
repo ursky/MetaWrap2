@@ -79,3 +79,8 @@ metawrap2 install-db gunc
 - `metawrap2 report` reads at most one `.stats.tsv` per directory, so on a `score` output directory
   it shows only one of the bin sets. Use the comparison table that `score` prints to compare them.
 - The unbinned catch-all (`unbinned.fasta`) is skipped, since it is not a genome.
+- A `.stats.tsv` written by another tool can spell `gunc_pass` as `True`/`False` or `1`/`0`.
+  Every yes/no cell is read through one vocabulary and normalised to `yes`/`no`, with an empty
+  cell, `na`, `nan` or `-` meaning the bin was not assessed
+  ([Yes/no columns in tables](usage.md#yesno-columns-in-tables)). A value outside it stops the read,
+  naming the file, the column, the bin and the value, and `score` exits 1.

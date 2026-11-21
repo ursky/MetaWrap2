@@ -45,6 +45,9 @@ def test_each_command_s_own_example_sheet_runs_without_a_warning(tmp_path, monke
     monkeypatch.setattr(driver, "execute", lambda *args, **kwargs: 0)
     # No databases are installed here; tests/test_database_preflight.py covers the check.
     monkeypatch.setattr(driver, "preflight_databases", lambda *args: None)
+    # The cohort sheet's grouping step runs sourmash over the reads it names, which do not exist
+    # here; tests/test_cohort_grouping.py covers it.
+    monkeypatch.setattr(driver, "compute_groups", lambda *args, **kwargs: None)
     monkeypatch.setattr(driver, "warning", said.append)
     # `<command> --example > samples.toml` then `<command> samples.toml`, as in the README and
     # installation.md.

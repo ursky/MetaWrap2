@@ -18,7 +18,7 @@ Read trimming and host (e.g. human) read removal.
 - `--trimmer` - fastp (default) or `trim-galore`. On the 10 CAMI2 GI samples fastp kept slightly
   more reads, bases and Q30 bases for 5.8% fewer CPU-hours and 29% less wall time; it runs in one pass
   and scales past cutadapt's 4-thread limit. Trim Galore peaks at 0.1 GB of memory, fastp at 1.3 GB.
-  See [Benchmarks](benchmarks.md#7-smaller-changes); re-measure with
+  See [Benchmarks](benchmarks.md#9-smaller-changes); re-measure with
   `metawrap2 benchmark run cami2_gi trimmer`.
 - `--fastp-quality-trim` - adds `--cut_front --cut_tail --cut_mean_quality 20` so that fastp trims.
   Off by default because the benchmark set has no low-quality reads to measure it on.
@@ -138,18 +138,38 @@ has no default binner and needs at least one binner flag or a preset; `metawrap2
 and SemiBin2 (as of 2026-10-09), which needs the `metawrap2-learned` environment (~1.5 GB of
 pytorch, built by `quickstart`).
 
-`--preset {default,deep}` picks a binner set. `deep` adds COMEBin and trains on a GPU; `gpu` and
-`slow` are accepted as aliases of `deep`. Clean high-quality MAGs (≥70/≤10 and non-chimeric by GUNC)
-from binning CAMI2 GI's gold assembly:
+`--preset {default,deep,exhaustive}` picks a binner set. `deep` adds COMEBin and trains it and
+SemiBin2 on a GPU (`--device cuda` unless `--device` is given); on a CPU COMEBin costs about 33x
+more per training epoch ([Benchmarks](benchmarks.md#3-end-to-end-pipelines)). `gpu` and `slow` are
+accepted as aliases of `deep`.
+
+`exhaustive` runs all six binners (metaBAT2, MaxBin2, CONCOCT, SemiBin2, VAMB and COMEBin) and, like
+`deep`, defaults to `--device cuda`. **No benchmark here recommends it.** The table below is the
+reason: MaxBin2 costs 24.5 CPU-hours against metaBAT2's 1.5 and only 37.7% of all the bins in its own set
+pass the chimera check, CONCOCT costs 238 CPU-hours, and the consolidator comparison found that more input
+bin sets do not by themselves yield more genomes. It is there because `bin_refinement` takes any
+number of bin sets and because for one difficult sample, or to see what each binner contributes on
+your own data, you may want all of them. Expect it to cost more than every other preset together.
+
+Clean high-quality MAGs (≥70/≤10 and non-chimeric by GUNC) from binning CAMI2 GI's gold assembly:
 
 | tier | binners | HQ | clean HQ | clean/HQ | CPU-h |
 |---|---|---|---|---|---|
 | `default` | metaBAT2 + SemiBin2 | 131 | 114 | 87.0% | 86.8 (17 on a GPU) |
 | `deep` | metaBAT2 + SemiBin2 + COMEBin | 183 | 177 | 96.7% | 52.8 on a GPU |
 
+A CPU run of COMEBin says what it costs before it starts:
+
+```
+COMEBin is training on the CPU, which costs about 33x more per epoch than on one GPU (about 0.95 hours per epoch against 102.5 seconds, over 200 epochs). Train it on a GPU with --device cuda, or --device auto on a machine with one (the measured peak was 4.7 GB of GPU memory), or run --preset default, which bins with metaBAT2 and SemiBin2 and leaves COMEBin out.
+```
+
+The message is printed once, after `--device auto` has resolved, so it also covers `--comebin`
+named without a preset. SemiBin2 and VAMB have no such message: their CPU runs cost hours.
+
 A preset never overrides a binner you named. On real per-sample assemblies the tiers are closer
 together; end to end, `default` gives 53 clean MAGs against metaWRAP 1's 48 for 43.8 CPU-hours
-against 52.5, and `deep` 60 against COMEBin alone's 57. See [Benchmarks](benchmarks.md#3-binning) for both
+against 52.5, and `deep` 60 against COMEBin alone's 57. See [Benchmarks](benchmarks.md#5-binning) for both
 designs and the choice of third binner.
 
 Binner flags:
@@ -214,7 +234,7 @@ Other options:
   | ≥97 *(jgi's)* | 8.35 | 74 | 0.6371 | 0.8175 | 37 | 35 |
   | ≥99 | 1.48 | 21 | 0.2452 | 0.7904 | - | - |
 
-  Measured on one dataset with one binner; see [Benchmarks](benchmarks.md#4-coverage-estimation).
+  Measured on one dataset with one binner; see [Benchmarks](benchmarks.md#6-coverage-estimation).
 - `--aligner {minimap2,bwa,bwa-mem2}` - default minimap2. On one CAMI2 GI sample, minimap2 and bwa
   gave bins of the same quality (AMBER F1 0.4519 against 0.4493) for 1.37 CPU-hours against 7.77.
   bwa-mem2 matches bwa's depths exactly at 1.5x its speed and needs 23.6 GB of RAM against 9.8.
@@ -240,7 +260,7 @@ with jgi to Pearson 0.9992 on means and 0.995 on variances across 210,632 CAMI2 
 results from multi-sample runs before this table was used (including the `metabat2_maxbin2` and
 `metabat2_maxbin2_concoct` benchmark arms) were binned on invalid values; on `cami2_gi` the fix raised
 precision 0.6485 → 0.8016, ARI 0.7079 → 0.8747 and F1 0.4228 → 0.4598. See
-[Benchmarks](benchmarks.md#8-defects-found-and-fixed).
+[Benchmarks](benchmarks.md#10-defects-found-and-fixed).
 
 Contigs with no A, C, G, T or U are dropped (VAMB refuses them; CAMI2's gold GI assembly has 20,
 28.9 Mbp).
@@ -248,6 +268,107 @@ Contigs with no A, C, G, T or U are dropped (VAMB refuses them; CAMI2's gold GI 
 None of the learned binners can be smoke-tested end to end on the `tiny` fixture: SemiBin2 finds no
 4000 bp contig, VAMB's 160 bins are all under 200 kb, and COMEBin trains (about four minutes on 8 CPU
 threads) then fails with *HMMsearch completed but found zero marker hits*.
+
+### group_samples
+
+Chooses which samples of a cohort are co-assembled together, under a memory ceiling. One assembly
+per sample loses every organism too shallow in its own sample; one assembly of everything recovers
+the most and needs the most memory. This picks the middle:
+
+```
+metawrap2 install-env group_samples
+metawrap2 group_samples -o study/SAMPLE_GROUPS -t 24 -m 32 CLEAN_READS/*_1.fastq CLEAN_READS/*_2.fastq
+```
+
+Outputs: `groups.tsv` (`sample<TAB>group`, the table every consumer reads), `grouping_stats.tsv`
+(one row per group: its samples, Gbp, distinct k-mers, assemblable and rescued k-mers, its
+contribution to the union, and whether it fits the memory ceiling) and `grouping.json` (the
+objective, the grouper, every parameter and the group count chosen). The sketches and the pairwise
+table stay in `work_files/` for reuse.
+
+The objective is the union of assemblable k-mers: distinct k-mers that some group pools to at least
+`t_pool` (10x), counted once across the cohort. It is computed from abundance-tracking FracMinHash
+sketches of the reads, so a hash's abundance approximates the coverage of the organism it came from
+and a group's pooled coverage is a column sum. No reference database and no assembly is involved:
+the step is one sketching pass plus a search of seconds to a minute.
+
+Measured on 50 gut metagenomes (MEGAHIT, metaBAT2, CheckM2 + GUNC joined per bin, one
+dereplication pass per arm at 95% ANI), against the measured peak resident memory of the largest
+group's assembly:
+
+| grouping | groups | peak RSS | clean HQ MAGs | clean NC MAGs |
+|---|---:|---:|---:|---:|
+| `--grouper anneal` (default) | 5 | 19.3 GB | 89 | 45 |
+| MAGNETO, its best arm | 2 | 28.1 GB | 82 | 30 |
+| `--grouper linkage -k 2` | 2 | 29.8 GB | 82 | 33 |
+| MAGNETO at the same k | 5 | 17.5 GB | 73 | 34 |
+| `--grouper linkage -k 10` | 10 | 8.5 GB | 67 | 36 |
+| random partition, 3 seeds | 5 | 8.8-9.6 GB | 50, 52, 50 | 20-27 |
+| one assembly per sample | 50 | 1.8 GB | 22 | 13 |
+
+Assembly CPU-hours are flat across every arm (38 to 57, plus 11 to 15 for binning and scoring),
+because the total input is fixed however it is partitioned. Grouping spends memory, not CPU.
+
+This is an intermediate result. Every method decision above was made on this one cohort, whose 50
+runs come from only 18 donors, so grouping by similarity partly means grouping by donor, and the
+held-out cohort has not reported yet. The full set of 17 arms, the effect of dereplication on the
+ranking and the rest of the caveats are in
+[Benchmarks](benchmarks.md#4-co-assembly-grouping-for-cohorts).
+
+- `--grouper anneal` (default) - maximises the objective by simulated annealing and by plain hill
+  climbing from the same seed, keeping whichever scores higher. Annealing beat hill climbing from
+  all six gut seeds, and lost on a designed 20-sample cohort, where it recovered 135 of the planted
+  genomes against hill climbing's 175 from the same seed. Both are cheap, so both run.
+- `--grouper linkage -k N` - Ward linkage on the sketch distance, cut at N. Deterministic and
+  seconds instead of minutes: the choice when reproducibility matters more than the last few
+  genomes. It needs `-k`, since a linkage cut is defined by its group count.
+- `--grouper budget` - divides the cohort top-down, starting from everything in one group and
+  splitting only what breaches the ceiling, so the group count follows from the memory you have.
+- `--grouper none --groups-from table.tsv` - uses a partition you wrote. Under `run`/`cohort` a
+  `group = ` key per `[[samples]]` does the same thing and skips this module.
+- `--max-group-kmers N` - the memory ceiling, as the distinct k-mers the largest group's assembly
+  may hold. This is the primary control, because peak assembler memory tracks distinct k-mers:
+  over 25 measured co-assemblies peak RSS correlated with input reads at r = 0.985 and with sample
+  count at only 0.924. Unset, it is derived from `-m` at 32.6 M k-mers per GB, the lower of two
+  measured points (693.9 M k-mers at 17.53 GB, 970 M at 29.8 GB), so a derived ceiling errs
+  towards fitting.
+- `-k/--groups N` - a convenience over the ceiling: it fixes the group count and caps each group at
+  `ceil(n/k)` samples, which keeps a result comparable with a balanced partition at the same k.
+  `budget` and `none` ignore it and say so.
+- `--t-pool` - the depth at which a group's pooled reads can assemble an organism (10). This is the
+  depth the objective counts to.
+- `--t-low` - the depth below which one sample cannot assemble an organism alone (5). It is read
+  only for the reported `rescued_kmers` column and is not used by the objective, which counts what
+  a group pools to `t_pool` whoever could already assemble it. Both depths are chosen from a prior
+  (Bin Chicken's `--min-sequence-coverage` floor, and the depth below which a single sample yields
+  no usable contigs), not from the objective: in a sweep of 108 configurations the objective's
+  advantage over a random partition could not select its own thresholds, because the settings with
+  the highest ratios had an absolute rescue of a few thousand hashes.
+- `--ksize`, `--seed` - the k-mer size to sketch and compare at (21; 31 also works and needs a
+  re-sketch) and the annealer's seed, so the same cohort gives the same partition.
+
+An objective that adds up rescued content per group is not offered. It is monotone in group size,
+so at k=2 it produced one group holding 1,124 M distinct k-mers against the full co-assembly's
+1,148 M, and where its groups stayed small, at k=10, it recovered 42 dereplicated clean
+high-quality MAGs against a random partition's 37 and Ward's 67.
+
+Three limitations, each of which the module or the driver reports when it applies:
+
+- Under `run`/`cohort` on a first pass the raw reads are sketched, not the QC'd ones, because the
+  groups decide the assembly steps' arguments and the planner builds them before `read_qc` runs:
+  *read_qc has not run in this directory yet, so the raw reads are sketched. The measured arms
+  sketched QC'd reads: to do the same, run `--steps read_qc` first and then the full command with
+  --resume, which sketches CLEAN_READS.*
+- `--executor slurm` does not submit the grouping step: *--executor slurm does not submit the
+  grouping step. Either run `metawrap2 group_samples -o <dir> <reads>` as its own job first, or
+  give each `[[samples]]` entry a `group = ` key. Assembling one sample at a time for now.*
+- A cohort whose samples are not all of one layout is not grouped: *this cohort mixes paired,
+  single-end and/or interleaved samples, and group_samples sketches them all in one call, so it
+  cannot run. Assembling one sample at a time. Give each `[[samples]]` entry a `group = ` key to
+  group them yourself.*
+
+Environment: `metawrap2-sketch` (sourmash plus the branchwater plugin, whose `manysketch` and
+`pairwise` are multithreaded where core sourmash is not).
 
 ### coverage
 
@@ -340,7 +461,7 @@ metawrap2 bin_refinement -o BIN_REFINEMENT -t 32 -c 70 -x 10 \
 
   Both share the plots, layout and GUNC. The `consolidator` comparison
   (`metawrap2 benchmark run cami2_gi consolidator`) prefers DAS_Tool, which is 7× cheaper, on a
-  tie. See [Benchmarks](benchmarks.md#5-refinement).
+  tie. See [Benchmarks](benchmarks.md#7-refinement).
 - `--mw1-refinement` - metaWRAP 1's method, the default up to 2.1.5. Binning_refiner hybridises
   every combination of the input sets, CheckM2 scores each of the 2^n-1 hybrid sets, and the sets
   are consolidated two at a time: for each bin, the best-scoring version among the bins sharing at
@@ -442,7 +563,7 @@ salmon 0.827, CoverM 0.803) for 0.126 CPU-hours (salmon 1.08, CoverM 2.37) and 1
 (CoverM 11.6 GB); salmon fit magnitude better (Pearson 0.959 vs 0.811). `depth` aligns nothing, costs
 0.013 CPU-hours, and was second on magnitude (Pearson 0.953, L1 similarity 0.799) and last on ordering
 (Spearman 0.780); use it when magnitudes matter and binning's table exists. See
-[Benchmarks](benchmarks.md#6-bin-abundance); re-measure with
+[Benchmarks](benchmarks.md#8-bin-abundance); re-measure with
 `metawrap2 benchmark run cami2_gi quantifier`.
 
 - `--min-ani` (sylph only, default 99) - at sylph's default of 95, more than half the abundance in

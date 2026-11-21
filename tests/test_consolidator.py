@@ -20,6 +20,7 @@ import sys
 from pathlib import Path
 
 import pytest
+from _banner import unbanner
 
 from metawrap2 import checkm as checkm_mod
 from metawrap2 import command, consolidation, scorecache
@@ -718,7 +719,7 @@ def test_a_mw1_run_cannot_be_resumed_with_the_default_and_the_reverse(
             old, Namespace(consolidator="metawrap2"), resumed
         )
     captured = capsys.readouterr()
-    assert "started with metaWRAP 1's refinement" in captured.out + captured.err
+    assert "started with metaWRAP 1's refinement" in unbanner(captured.out + captured.err)
     bin_refinement._check_resumed_consolidator(old, Namespace(consolidator="metawrap1"), resumed)
     assert not os.path.exists(os.path.join(old, "work_files", bin_refinement.CONSOLIDATOR_FILE))
 
@@ -726,4 +727,4 @@ def test_a_mw1_run_cannot_be_resumed_with_the_default_and_the_reverse(
     with pytest.raises(SystemExit):
         _run(tmp_path / "new", ["--mw1-refinement"], resume=True)
     captured = capsys.readouterr()
-    assert "started with the default consolidator" in captured.out + captured.err
+    assert "started with the default consolidator" in unbanner(captured.out + captured.err)

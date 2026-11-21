@@ -8,6 +8,7 @@ from __future__ import annotations
 import hashlib
 import os
 import tempfile
+from typing import Dict, Optional, Tuple
 
 from .constants import CONTAMINATION_WEIGHT, DEREPLICATION_TIEBREAK
 
@@ -34,6 +35,74 @@ def bin_name_from_filename(filename: str) -> str:
 def strip_trailing_slash(path: str) -> str:
     """Remove a single trailing slash, matching the legacy scripts' path handling."""
     return path.removesuffix("/")
+
+
+# ── yes/no columns in tables MetaWrap2 reads ─────────────────────────────────────────────────
+
+#: Every spelling accepted in a yes/no column, mapped to its verdict. Matched after lowercasing.
+#:
+#: MetaWrap2 writes :data:`FLAG_YES`/:data:`FLAG_NO`, but it also reads tables other tools and
+#: user scripts wrote, where the same column is spelled ``True``/``False`` or ``1``/``0``. One
+#: vocabulary is accepted everywhere so the same bin set gives the same counts whichever tool
+#: wrote the table.
+FLAG_WORDS: Dict[str, bool] = {
+    "yes": True,
+    "y": True,
+    "true": True,
+    "t": True,
+    "pass": True,
+    "passed": True,
+    "1": True,
+    "no": False,
+    "n": False,
+    "false": False,
+    "f": False,
+    "fail": False,
+    "failed": False,
+    "0": False,
+}
+
+#: Cells that state no verdict: an empty cell, and the missing-value words a table written through
+#: a dataframe library carries (GUNC writes ``nan`` for a bin it could not assess).
+FLAG_MISSING: Tuple[str, ...] = ("", "na", "n/a", "nan", "none", "-")
+
+#: :data:`FLAG_WORDS` as one line, for an error message and for --help text.
+FLAG_VOCABULARY = "yes/no, y/n, true/false, t/f, pass/fail, passed/failed, 1/0 (any case)"
+
+#: What MetaWrap2 writes in a yes/no column, whatever vocabulary it read.
+FLAG_YES = "yes"
+FLAG_NO = "no"
+#: An unassessed row's cell: empty, as for any measurement that was not made.
+FLAG_BLANK = ""
+
+
+class TableValueError(ValueError):
+    """A table holds a value MetaWrap2 cannot read. The message names the file, column and row."""
+
+
+def parse_flag(raw: object, *, path: str, column: str, row: str) -> Optional[bool]:
+    """A yes/no cell as True or False, or None where the cell states nothing.
+
+    *path*, *column* and *row* are used in the error. Anything outside :data:`FLAG_WORDS` and
+    :data:`FLAG_MISSING` raises :class:`TableValueError`: read as a failure an unknown value
+    understates the set, read as a pass it overstates it.
+    """
+    text = ("" if raw is None else str(raw)).strip()
+    folded = text.lower()
+    if folded in FLAG_MISSING:
+        return None
+    if folded in FLAG_WORDS:
+        return FLAG_WORDS[folded]
+    raise TableValueError(
+        "Unrecognised %s value %r for %s in %s.\n"
+        "Accepted: %s, or an empty cell for a row that was not assessed."
+        % (column, text, row, path, FLAG_VOCABULARY)
+    )
+
+
+def flag_text(verdict: Optional[bool]) -> str:
+    """*verdict* as MetaWrap2 writes it: ``yes``, ``no``, or an empty cell for None."""
+    return FLAG_BLANK if verdict is None else (FLAG_YES if verdict else FLAG_NO)
 
 
 #: Linux gives a unix-domain socket address 108 bytes of ``sun_path`` including the terminator, so

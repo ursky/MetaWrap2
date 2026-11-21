@@ -17,6 +17,12 @@ gold assemblies and the 50-sample gut and 36-sample water datasets, the metaWRAP
 `--preset deep` on the one- and three-sample gut datasets, MetaWrap2 was measured with the 2.1.5
 bin consolidator, now `--mw1-refinement`.
 
+Against four other end-to-end pipelines on six datasets, each arm assembling the same reads,
+MetaWrap2 2.1.2 recovered the most clean high-quality MAGs on all six and had the lowest share of
+chimeric bins on all six, at the highest CPU cost of any arm. VEBA recovered more clean
+near-complete MAGs on four of six
+([Benchmarks](benchmarks.md#3-end-to-end-pipelines)).
+
 ![Synthetic communities: CAMI2 and CAMI3](figures/synthetic_benchmarks.png)
 
 - [Installation](installation.md)
@@ -33,8 +39,9 @@ bin consolidator, now `--mw1-refinement`.
   override them in `metawrap2.toml`.
 - Defaults are chosen by benchmark. `metawrap2 benchmark` runs a declared comparison against a
   dataset with a known answer and commits the result.
-- Whole studies run from a sample sheet with `run` or `cohort`. `coverage` builds one depth table
-  across all samples, and `dereplicate` merges per-sample bins into one catalogue of organisms.
+- Whole studies run from a sample sheet with `run` or `cohort`. `group_samples` chooses which
+  samples are co-assembled together under a memory ceiling, `coverage` builds one depth table
+  across all samples, and `dereplicate` merges the per-group bins into one catalogue of organisms.
 - GUNC runs by default and flags chimeric bins (sequence from two genomes, clean marker genes),
   which CheckM cannot detect.
 - Every run records its configuration, commands, tool versions, database fingerprints, conda

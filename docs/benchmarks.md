@@ -6,6 +6,7 @@ the measured effect of each addition. metaWRAP 1.3.0 is the baseline throughout.
 | | metaWRAP 1.3.0 | MetaWrap2 |
 |---|---|---|
 | cohort runs | one sample at a time, by hand | `run` / `cohort` from a sheet, resumable per step |
+| which samples are co-assembled | all of them, or one at a time | `group_samples`: a partition under a memory ceiling, 89 clean MAGs against 22 at one per sample |
 | cross-sample coverage | none | `coverage`: one depth table, N alignments instead of N² |
 | dereplication | none | `dereplicate`: a cohort's bins collapsed to organisms |
 | binners | metaBAT2, MaxBin2, CONCOCT | those three plus SemiBin2, VAMB, COMEBin, GPU-capable |
@@ -29,13 +30,15 @@ assembly and a contig-to-genome truth table.
 There are two designs, and no figure mixes them:
 
 - End-to-end arms give each pipeline the same raw reads to assemble itself; used for the metaWRAP 1
-  comparison. AMBER cannot score them, since its truth refers to gold-assembly contig names.
+  comparison (§2) and the comparison with other pipelines (§3). AMBER cannot score them from CAMI's
+  own truth table, since it refers to gold-assembly contig names. §3 builds a per-arm truth map by
+  alignment instead.
 - Binner arms bin the gold assembly directly, removing assembler variance and allowing AMBER.
 
 Quality. CheckM2 assigns MIMAG tiers (near-complete ≥90% complete / ≤5% contaminated, high-quality
 ≥70/≤10) and GUNC scores chimerism. The headline metric is clean high-quality MAGs: bins that are
 ≥70/≤10 and non-chimeric, counted by joining the two reports per bin (an HQ count times a per-set GUNC pass fraction
-understated one arm by 18 genomes, §8). The same CheckM2 and GUNC score every arm, including
+understated one arm by 18 genomes, §10). The same CheckM2 and GUNC score every arm, including
 metaWRAP 1, which refines internally with CheckM 1.0.18. The exception is the CAMI2
 gastrointestinal end-to-end comparison (§2): its MetaWrap2 arms are scored with CheckM1 and GUNC,
 and metaWRAP 1 with CheckM2 and GUNC.
@@ -116,9 +119,10 @@ Ablations:
 - `--coverage fairy` (k-mer sketches): the coverage step is 53× cheaper and loses 13 of 34 clean MAGs.
   The step is 2.5% of the pipeline, so fairy is not the default.
 
-Scaling is untested. Co-assembly's assembler sees 3× the reads here and would see 20× at twenty
-samples, where it is expected to run out of memory. For small cohorts, `coassemble = true` in a sheet
-selects it.
+Co-assembly's assembler sees 3× the reads here and would see 20× at twenty samples. The 50-sample
+measurement of that trade-off, and of the partitions between the two extremes, is in
+[§4](#4-co-assembly-grouping-for-cohorts). For small cohorts, `coassemble = true` in a sheet
+selects one co-assembly of everything.
 
 ## 2. End-to-end comparison with metaWRAP 1
 
@@ -161,7 +165,7 @@ Refinement of two bin sets scores 3 combinations instead of 7.
 ![Share of CPU by step](figures/cost_landscape.png)
 
 Assembly is about 65% of a default run (83 of 127.1 CPU-hours) and does not depend on the binners.
-The tiers differ more on the gold assembly (§3).
+The tiers differ more on the gold assembly (§5).
 
 ### 2.1 Other body sites
 
@@ -203,7 +207,8 @@ SemiBin2 on CPU and `deep` on a GPU, so their costs are not comparable; likewise
 - `deep` recovers 16% more clean MAGs than `default` (13% on gastrointestinal, 60 vs 53) and wins on
   each sample (23/20, 15/13, 21/18). A user-testing run on MetaHIT reads gave +58%.
 
-`deep`'s cost with SemiBin2 and COMEBin on CPU has not been measured.
+`deep`'s cost with SemiBin2 and COMEBin on CPU is not measured on this dataset. COMEBin on CPU costs
+about 33x more per training epoch than on one GPU (§3).
 
 ### 2.3 Presets on CAMI2 skin
 
@@ -327,7 +332,369 @@ count, and 23 bins took 184 s at 1 thread, 151 s at 8 and 158 s at 24. Running s
 uses the machine better than more threads per call. Splitting one set into several CheckM calls was
 slower, since each call loads the reference package again.
 
-## 3. Binning
+## 3. End-to-end pipelines
+
+Five pipelines from reads to a final bin set on six datasets: MetaWrap2 2.1.2, VEBA 2.5.3,
+nf-core/mag 5.5.0, Aviary 0.14.0 and metagenome-ATLAS 19.0.1.
+
+This comparison and the consolidator comparison in [Consolidators](#consolidators) answer different
+questions, and both are needed. The consolidator comparison hands every tool the same bin sets made
+from a CAMI gold-standard assembly, which isolates the consolidation algorithm. Here every pipeline
+assembles, bins and consolidates for itself. Gold-standard contigs have an N50 near 2 Mb and a
+MEGAHIT assembly of the same reads has an N50 of 9 to 14 kb, so a consolidator result on gold
+contigs cannot be set beside a pipeline that assembles its own contigs.
+
+![Clean MAGs, chimeric bins and cost per end-to-end pipeline](figures/e2e_pipelines_clean_hq.png)
+
+MetaWrap2 recovers the most clean high-quality MAGs on all six datasets and has the lowest share of
+chimeric bins on all six. VEBA recovers more clean near-complete MAGs on four of six. MetaWrap2 also
+used the most CPU, mostly in binning and almost all of that COMEBin on CPU.
+
+### Method
+
+Held constant for every arm: MEGAHIT as the assembler, one co-assembly of all of a dataset's
+samples, and fastp trimming with no host removal. Each arm otherwise runs at its own documented
+defaults, which is why the number of bin sets reaching its consolidator ranges from 2 to 9.
+
+| arm | version | bin sets into its consolidator | consolidator |
+|---|---|---|---|
+| MetaWrap2 | 2.1.2 | 3: metaBAT2, SemiBin2, COMEBin | `bin_refinement`, the metaWRAP 1 method |
+| VEBA | 2.5.3 | 4: metaBAT2, SemiBin2-global, metaDecoder, VAMB | Binette |
+| nf-core/mag | 5.5.0 | 6: MetaBAT2, MaxBin2, CONCOCT, COMEBin, MetaBinner, SemiBin2 | DAS Tool |
+| Aviary | 0.14.0 | 9: Rosella, SemiBin2, metaBAT2, metaBAT1 at four presets, VAMB, MetaCAT | DAS Tool |
+| metagenome-ATLAS | 19.0.1 | 2: metaBAT2, MaxBin2 | DAS Tool |
+
+Datasets. Three primary, which no competing pipeline can have tuned against: one deeply sequenced
+Hadza gut sample (ERR7745335), a three-sample faecal-transplant series (PRJNA701961) and the CAMI3
+toy dataset (20 samples). Three secondary: CAMI2 gastrointestinal, oral and skin, 10 samples each.
+Every count below is of a dataset's one co-assembly.
+
+Quality. One scorer for every arm, CheckM2 1.1.0 and GUNC 1.1.1 joined per bin, as elsewhere on this
+page. No pipeline's self-reported bin QC is used. The two scoring passes behind the table agree
+three ways: one pass over the other's 98 VEBA bins on CAMI2 gastrointestinal returns the same values
+on all ten metrics, all five nf-core/mag cells reproduce exactly, and two independent Aviary runs of
+the faecal-transplant series, scored separately, land within one bin (100 / 53 against 99 / 52).
+
+Cost. CPU-hours from `os.wait4` rusage over whole process trees, summing every attempt whose output
+survived. Arms ran at the same time on one large shared server, so wall time is not compared, and
+cost is reported beside quality rather than divided into it.
+
+### Clean MAGs
+
+Clean HQ (≥70% complete, ≤10% contaminated, passes GUNC) and clean NC (≥90% / ≤5%, passes GUNC),
+decided per bin:
+
+| | MetaWrap2 | VEBA | nf-core/mag | Aviary | ATLAS |
+|---|---:|---:|---:|---:|---:|
+| Hadza | 230 / 80 | 226 / 99 | | 195 / 72 | 74 / 36 |
+| faecal transplant | 120 / 60 | 105 / 58 | 88 / 46 | 100 / 53 | 35 / 16 |
+| CAMI3 toy | 126 / 86 | 108 / 82 | 96 / 75 | 111 / 71 | 49 / 32 |
+| CAMI2 gastrointestinal | 84 / 48 | 78 / 52 | 68 / 46 | 73 / 46 | 40 / 33 |
+| CAMI2 oral | 90 / 47 | 84 / 52 | 64 / 44 | 74 / 45 | 32 / 21 |
+| CAMI2 skin | 75 / 42 | 60 / 43 | 60 / 34 | 56 / 34 | 29 / 18 |
+
+MetaWrap2 recovers the most clean HQ MAGs on all six datasets, by 4 MAGs on Hadza and by 15 on the
+faecal-transplant series, CAMI3 toy and CAMI2 skin. VEBA recovers the most clean NC MAGs on four of
+six, Hadza and the three CAMI2 datasets; MetaWrap2 takes clean NC on the faecal-transplant series
+and CAMI3 toy. Any summary of this table carries both results. The same split appears in the
+consolidator comparison, so it holds under end-to-end assembly, which that comparison could not
+test. nf-core/mag's Hadza cell is blank because the run had not
+finished; a blank cell is an absent measurement, never zero.
+
+Bins in each consolidated set:
+
+| | MetaWrap2 | VEBA | nf-core/mag | Aviary | ATLAS |
+|---|---:|---:|---:|---:|---:|
+| Hadza | 240 | 362 | | 995 | 119 |
+| faecal transplant | 129 | 149 | 122 | 311 | 70 |
+| CAMI3 toy | 138 | 145 | 135 | 317 | 80 |
+| CAMI2 gastrointestinal | 92 | 98 | 89 | 138 | 49 |
+| CAMI2 oral | 96 | 102 | 89 | 157 | 48 |
+| CAMI2 skin | 85 | 97 | 82 | 155 | 41 |
+
+More input bin sets mechanically yields more candidate bins, so raw bin counts are not comparable
+between arms. Aviary produces the largest raw sets (995 on Hadza) and converts them into fewer clean
+MAGs than VEBA's 362 bins.
+
+### Bins failing GUNC
+
+Share of each consolidated set that fails GUNC:
+
+| | MetaWrap2 | VEBA | nf-core/mag | Aviary | ATLAS |
+|---|---|---|---|---|---|
+| Hadza | 10 (4.2%) | 49 (13.5%) | | 390 (39.2%) | 28 (23.5%) |
+| faecal transplant | 9 (7.0%) | 24 (16.1%) | 24 (19.7%) | 125 (40.2%) | 27 (38.6%) |
+| CAMI3 toy | 12 (8.7%) | 25 (17.2%) | 29 (21.5%) | 66 (20.8%) | 26 (32.5%) |
+| CAMI2 gastrointestinal | 8 (8.7%) | 12 (12.2%) | 12 (13.5%) | 29 (21.0%) | 6 (12.2%) |
+| CAMI2 oral | 6 (6.2%) | 8 (7.8%) | 13 (14.6%) | 43 (27.4%) | 12 (25.0%) |
+| CAMI2 skin | 10 (11.8%) | 22 (22.7%) | 15 (18.3%) | 47 (30.3%) | 9 (22.0%) |
+
+MetaWrap2 has the lowest share on all six datasets, by a factor of 1.3 (CAMI2 oral, 6.2% against
+VEBA's 7.8%) to 3.2 (Hadza, 4.2% against VEBA's 13.5%). Eleven Aviary bins carry no GUNC verdict (6
+on Hadza, 2 on the faecal-transplant series, 1 on CAMI2 oral, 2 on CAMI2 skin) and count neither as
+clean nor as failing.
+
+The causes differ between arms, so the rate belongs per dataset and per stage:
+
+- Aviary's arm-level rate comes from a post-consolidation splitting step. Its direct DAS Tool picks
+  fail at 10.5% on CAMI3 toy, 13.8% on CAMI2 gastrointestinal, 15.7% on CAMI2 oral, 19.5% on CAMI2
+  skin, 21.6% on Hadza and 34.6% on the faecal-transplant series, close to VEBA's Binette on the
+  four synthetic datasets. The `_sub` bins that step writes fail at 25.9% (CAMI2 gastrointestinal)
+  to 47.0% (Hadza) and yield almost no clean MAGs. Of the 23 `_unbinned` residue bins across the
+  six datasets, 20 fail.
+- ATLAS is the only arm whose two binners include MaxBin2 with no third binner to outvote it. On the
+  gold assembly MaxBin2 is also the lowest-scoring binner here (§5).
+
+GUNC changes the counts: 10 to 24 of each nf-core/mag dataset's failing
+bins are high quality by CheckM2, and ATLAS reports 53 high-quality bins on the faecal-transplant
+series where 35 survive GUNC.
+
+### Truth-based scoring with AMBER
+
+Each arm assembled its own contigs, so CAMI's contig-to-genome table does not apply to them. A
+per-arm map was built by aligning each assembly to CAMI's pooled gold-standard assembly with
+minimap2 at 95% identity and ≥50% contig coverage. It labels 97.9 to 100.0% of assembled bases,
+with 2.0 to 19.3% residual ambiguity (2.2 to 5.1% on CAMI2 gastrointestinal and CAMI3 toy, 12.8 to
+19.3% on CAMI2 oral and skin), and a nine-combination threshold sweep moves average purity by
+0.0042. The residual ambiguity bounds how small a purity difference can be read, and it is largest
+on the two datasets where the purity ordering is closest. Hadza and the faecal-transplant series
+are real samples with no gold standard, so they have no AMBER cells at all, which is a different
+fact from an absent measurement.
+
+| | metric | MetaWrap2 | VEBA | nf-core/mag | Aviary | ATLAS |
+|---|---|---:|---:|---:|---:|---:|
+| CAMI2 gastrointestinal | bins ≥70% / ≤10% | 72 | 70 | 66 | 67 | 35 |
+| CAMI2 oral | bins ≥70% / ≤10% | 72 | 69 | 61 | 58 | 33 |
+| CAMI2 skin | bins ≥70% / ≤10% | 60 | 50 | 52 | 48 | 30 |
+| CAMI3 toy | bins ≥70% / ≤10% | 90 | 81 | 84 | 90 | 45 |
+| CAMI2 gastrointestinal | bins ≥90% / ≤5% | 43 | 47 | 40 | 42 | 21 |
+| CAMI2 oral | bins ≥90% / ≤5% | 43 | 36 | 41 | 32 | 16 |
+| CAMI2 skin | bins ≥90% / ≤5% | 32 | 32 | 23 | 27 | 10 |
+| CAMI3 toy | bins ≥90% / ≤5% | 57 | 48 | 54 | 53 | 20 |
+| CAMI2 gastrointestinal | purity, bp | 0.959 | 0.925 | 0.943 | 0.870 | 0.928 |
+| CAMI2 oral | purity, bp | 0.887 | 0.883 | 0.890 | 0.784 | 0.875 |
+| CAMI2 skin | purity, bp | 0.883 | 0.837 | 0.868 | 0.742 | 0.910 |
+| CAMI3 toy | purity, bp | 0.888 | 0.847 | 0.850 | 0.811 | 0.842 |
+
+A second scorer on different reference data puts MetaWrap2 first on truth-based high-quality bins on
+all four synthetic datasets, tied with Aviary on CAMI3 toy. On purity it is first on CAMI2
+gastrointestinal and CAMI3 toy and above VEBA and Aviary on all four; nf-core/mag is 0.003 higher on
+CAMI2 oral and ATLAS 0.027 higher on CAMI2 skin. Neither of those differences is interpretable:
+both are within one standard error (about 0.02) and both datasets carry 12.8 to 19.3% mapping
+ambiguity. ATLAS also reaches its figure with half as many bins.
+
+The two scorers fail differently, so they are reported side by side and never averaged: AMBER
+purity is bp-weighted and lenient about a bin that is 95% one genome and 5% another, the bin GUNC
+flags.
+
+AMBER's average completeness is not quotable here. Its denominator pads each genome to the size
+CAMI declares, and the genome-relative and assembly-relative values differ by about a factor of two
+(MetaWrap2 on CAMI2 gastrointestinal, 0.309 against 0.516). Purity is the same under both.
+
+### Cost
+
+CPU-hours per cell. A `+` marks an incomplete cell, which is a lower bound and not a total.
+
+| | MetaWrap2 | VEBA | nf-core/mag | Aviary | ATLAS |
+|---|---:|---:|---:|---:|---:|
+| Hadza | 96.7+ | 638.7 | 418+ | 432.4+ | 202.8 |
+| faecal transplant | 692.2 | 158.6 | 1,423 | 293.3 | 96.0 |
+| CAMI3 toy | 1,785.7 | 333.8 | 2,135 | 281.3 | 163.1 |
+| CAMI2 gastrointestinal | 880.3 | 203.8 | 1,460 | 298.4 | 132.7 |
+| CAMI2 oral | 1,528.4 | 217.2 | 1,494 | 264.5 | 122.3 |
+| CAMI2 skin | 2,180.3 | 196.5 | 1,643 | 247.0 | 116.4 |
+| all datasets | 7,164+ | 1,749 | 8,155 over five | 1,817+ | 833 |
+
+MetaWrap2 used the most CPU across all six datasets. nf-core/mag is the most expensive per dataset,
+about 1,532 CPU-hours per 10-sample synthetic dataset, and its total covers five datasets against
+everyone else's six. Quality and cost stay in separate columns: a MAGs-per-CPU-hour ranking once
+selected a default that recovered fewer genomes than metaWRAP 1 (Methods).
+
+Three of the MetaWrap2 runs have a per-stage record, CAMI2 oral, CAMI2 skin and CAMI3 toy. Over the
+three, binning cost 4,922.6 CPU-hours against 533.3 for assembly, 37.7 for consolidation and 4.6 for
+read QC, so binning is 90% of those runs. Binning is mostly COMEBin on CPU, and removing
+COMEBin from the binner set brings MetaWrap2 to VEBA's cost:
+
+| | measured | without COMEBin | VEBA, same dataset |
+|---|---:|---:|---:|
+| CAMI2 skin | 2,180 | about 211 | 197 |
+| CAMI2 oral | 1,528 | about 224 | 217 |
+| CAMI3 toy | 1,786 | about 261 | 334 |
+
+COMEBin was measured on both devices on the Hadza sample: about 0.95 hours per epoch on CPU against
+102.5 s per epoch on one GPU, about 33x. On the GPU, 200 epochs take 5.69 hours of training and 6.60
+hours end to end, with a peak GPU memory of 4.7 GB. COMEBin finishes on CPU at that cost per epoch, and
+`--preset deep` defaults to `--device cuda` for the speedup.
+
+### Capabilities
+
+Compiled from each pipeline's installed source rather than its documentation prose. The annotation,
+taxonomy, viral and eukaryotic stages were not executed in this comparison, since they do not change
+the bin set, so this table is a documentation exercise and not a measurement.
+
+| capability | MetaWrap2 | VEBA | nf-core/mag | Aviary | ATLAS |
+|---|---|---|---|---|---|
+| short-read assembly | yes | yes | yes | yes | yes |
+| long-read assembly | yes, metaFlye | yes | yes | yes | hybrid only |
+| consolidation | `bin_refinement` or DAS Tool | Binette | DAS Tool | DAS Tool plus a refinement pass | DAS Tool |
+| chimera check with GUNC | yes | no | not assessed | no | yes |
+| per-bin reassembly | yes | no | no | partial, not for short-read-only input | no |
+| eukaryotic binning | **no** | yes | yes, metaeuk | no | no |
+| viral recovery | yes | yes | yes | no | no |
+| taxonomy | Kraken2, GTDB-Tk, phylogeny | all three domains | GTDB-Tk, Kraken2 | GTDB-Tk, Metabuli, SingleM | GTDB-Tk |
+| function | Bakta, KOfam, Pfam, dbCAN, KEGG modules | UniRef, Pfam, KOfam | Prokka, metaeuk | eggNOG-mapper | gene catalogue, eggNOG, DRAM |
+
+Each `no` was checked by searching the installed package; the one `not assessed` cell was not
+established either way. Eukaryotic binning is a
+MetaWrap2 gap: only VEBA and nf-core/mag bin eukaryotes, and on CAMI3 toy eukaryotes are 49.6% of
+the sequence (2.3% of the genomes, so AMBER's genome-averaged metrics barely move when its truth is
+restricted to prokaryotes). It is in
+[PLANNED_FEATURES.md](https://github.com/ursky/MetaWrap2/blob/main/PLANNED_FEATURES.md). Per-bin
+reassembly is MetaWrap2's alone. ATLAS also filters chimeric bins with GUNC (`run_gunc` and
+`filter_chimieric_bins` in its own rules), and whether nf-core/mag 5.5.0 runs a chimera check was
+not established here, so that cell is not assessed. What the counts above support is that MetaWrap2
+returns the lowest share of chimeric bins, not that it is the only arm looking for them: the bins
+ATLAS published here still fail the uniform rescore at 12.2% to 38.6%, and whether its own filter
+ran in these runs, and at what threshold, was not checked.
+
+Three defaults differ from what the pipelines' prose documentation states, and the installed code
+decided each one: ATLAS 19.0.1 ships `vamb` commented out of its binner list, so it runs two
+binners at any sample count; VEBA 2.5.3 defaults to metaBAT2, SemiBin2-global, metaDecoder and VAMB,
+where its documentation lists MaxBin2, CONCOCT and DAS Tool; Aviary 0.14.0 defaults to nine bin sets
+and to metaSPAdes as its assembler.
+
+### Caveats
+
+- **The MetaWrap2 arm ran 2.1.2**, whose `bin_refinement` default is the metaWRAP 1 consolidation
+  method, now `--mw1-refinement`. Re-consolidating the same six bin sets with the 2.1.6 default
+  gives 123, 239, 126, 83, 88 and 73 clean HQ MAGs (faecal transplant, Hadza, CAMI3 toy, CAMI2
+  gastrointestinal, oral, skin) against 120, 230, 126, 84, 90 and 75 here: it gains on both real
+  datasets, ties on CAMI3 toy and loses 1 to 2 on each CAMI2 site, +7 over the six
+  ([Consolidators](#consolidators)). The table is therefore close to the current release on the
+  synthetic cohorts and below it on the real ones, not a uniform floor.
+- MetaWrap2's three binners are `--preset deep`'s, which trains SemiBin2 and COMEBin on a GPU.
+- nf-core/mag has five of six cells: its Hadza run had not finished.
+- MetaWrap2's Hadza COMEBin model trained for the full 200 epochs on a GPU, while the CPU-trained
+  models on the other five datasets stopped early near epoch 113. The Hadza bin set is not an
+  equal-training-budget comparison with the other five.
+- MetaWrap2's and Aviary's Hadza cost cells are incomplete (96.7+ and 432.4+).
+- ATLAS cannot co-assemble: its assembly is keyed on the sample, so each dataset was presented to it
+  as one pooled sample. That costs it differential coverage and both of its multi-sample binners. A
+  native per-sample ATLAS run is not measured.
+- Aviary's own default assembler is metaSPAdes, so holding MEGAHIT constant is a deviation from its
+  default.
+- Annotation and taxonomy were not executed, so the capability table above is compiled from source
+  and not measured.
+- One run per arm per dataset.
+
+## 4. Co-assembly grouping for cohorts
+
+Which samples of a cohort share an assembly, measured end to end on the 50 MetaHIT gut samples of
+§2.5. Seventeen partitions of those samples were run through the same path: MEGAHIT, metaBAT2,
+CheckM2 and GUNC joined per bin, then one `dereplicate` pass per arm at 95% ANI. Nothing downstream
+differs between arms, so the only variable is which samples were pooled, and the table below gives
+the arms that bound the comparison. Quality is distinct clean high-quality MAGs (a dereplication
+cluster counts once, however many groups recovered it); cost is the measured peak resident memory
+of the largest single co-assembly in the arm, reaped from the process tree.
+
+This is an intermediate result, and the cohort it rests on is the one `group_samples` was developed
+on. Its 50 runs come from 18 donors, so grouping by similarity partly means grouping by donor, and
+the margins below carry that confound. A held-out cohort with no replicate structure is still
+running; until it reports, these numbers describe this cohort and not cohorts in general.
+
+### Grouping arms
+
+| arm | whose | groups | peak RSS | clean HQ | clean NC |
+|---|---|---:|---:|---:|---:|
+| `--grouper anneal` *(the default)* | MetaWrap2 | 5 | 19.3 GB | **89** | 45 |
+| MAGNETO, k=2 | MAGNETO | 2 | 28.1 GB | 82 | 30 |
+| `--grouper linkage -k 2` | MetaWrap2 | 2 | 29.8 GB | 82 | 33 |
+| MAGNETO, k=5 | MAGNETO | 5 | 17.5 GB | 73 | 34 |
+| summed rescue, k=5 *(not shipped)* | MetaWrap2 | 5 | 10.5 GB | 72 | 36 |
+| `--grouper linkage -k 5` | MetaWrap2 | 5 | 16.1 GB | 70 | 35 |
+| `--grouper linkage -k 10` | MetaWrap2 | 10 | 8.5 GB | 67 | 36 |
+| MAGNETO as published, k chosen by its silhouette | MAGNETO | 18 | 8.4 GB | 58 | 31 |
+| MAGNETO, k=10 | MAGNETO | 10 | 8.5 GB | 57 | 27 |
+| random partition, k=5, 3 seeds | control | 5 | 8.8-9.6 GB | 50, 52, 50 | 20-27 |
+| Bin Chicken *(outside its read-length range)* | Bin Chicken | 36 | 3.1 GB | 43 | 24 |
+| summed rescue, k=10 *(not shipped)* | MetaWrap2 | 10 | 6.1 GB | 42 | 25 |
+| random partition, k=10, 1 seed | control | 10 | 5.0 GB | 37 | 20 |
+| one assembly per sample | floor | 50 | 1.8 GB | 22 | 13 |
+
+Assembly CPU-hours are flat at 38 to 57 across every arm, and binning and scoring at 11 to 15,
+because the input is fixed at 65.2 Gbp however it is partitioned. The grouping choice therefore
+spends memory and not compute, which is why memory is the cost axis here.
+
+A random partition at k=5 recovers 50.7 MAGs on average (sd 1.2 over three seeds), and the
+content-aware partitions at the same group count recover 70 to 89, 16 standard deviations above it
+and more, so the gap is not seed noise. One assembly per sample recovers 22. The objective
+`group_samples` optimises, `union_assemblable_kmers`, correlates with these dereplicated MAG counts
+at r = +0.972 (Spearman +0.771) over six arms, which is why a cheap k-mer count is allowed to stand
+in for an assembly.
+
+### Dereplication reverses the ranking
+
+The arm order above holds only after dereplication, and inverts before it. A random partition at
+k=5 has 116 clean high-quality bins where the annealed partition has 106; after one dereplication
+pass the same two arms are 52 and 89. Random groups each see most of the cohort's community and
+recover the same abundant organisms five times (352-373 bins collapsing to 116-130 clusters), while
+groups of similar samples each specialise (289-321 bins collapsing to 176-231). One assembly per
+sample is the extreme, 375 bins into 62 clusters, a duplication ratio of 10.0. Any comparison of
+grouping strategies read off raw bin counts, assembled base pairs or N50 reaches the opposite
+conclusion from the dereplicated one.
+
+### Where MetaWrap2's grouping does not lead
+
+- Drawn as a step function, the best arm at or below a memory budget, MetaWrap2 holds 72 MAGs from
+  10.5 GB until 19.3 GB, so MAGNETO's 73 at 17.5 GB leads by one MAG from 17.5 to 19.3 GB. One MAG
+  is inside the run-to-run scale the three random seeds measure (50, 52, 50), so the claim is a tie
+  in that window and a lead at the other budgets, not a win everywhere.
+- Two MetaWrap2 arms do not win. The summed-rescue objective at k=10 recovers 42, only 5 above the
+  random control at the same group count, and `--grouper linkage -k 2` ties MAGNETO's k=2 arm at 82.
+  The summed-rescue arms use an earlier objective that is not the shipped default and is documented
+  as a dead end in `metawrap2.grouping`: it is monotone in group size, so at k=2 one of its groups
+  held 1,124 M distinct k-mers against the full co-assembly's 1,148 M.
+- The annealed partition is [1, 1, 2, 22, 23], two large groups and three near-singletons. Under a
+  cap on the largest group it spends the budget in as few groups as it can, so its nominal k=5 does
+  not describe it; the memory ceiling is the control, and `--grouper linkage -k 5` (70 MAGs,
+  16.1 GB) is the arm to read at a nominal k.
+
+### The two published methods
+
+- **MAGNETO appears in four arms, and they are not interchangeable.** Run as published, its own
+  silhouette criterion chooses the group count, and on this cohort it picks k=18, exactly the number
+  of donors, recovering 58 MAGs against 73 for the same distance forced to k=5. Its model selection
+  costs 21% of its genomes here, because it optimises cluster separation and this cohort's cleanest
+  separation is its donor structure. The distance is the same in both rows. The forced-k arms are
+  the fair head-to-head.
+- **Bin Chicken's 43 MAGs are not a measurement of Bin Chicken.** SingleM's marker window is 60 nt
+  and needs an open reading frame of ≥72 nt inside a single read. 21 of these 50 samples are 44 bp
+  reads that yielded no windows at all, so the tool was blind to 42% of the cohort and saw 28 of 50
+  samples; its 36 groups are mostly singletons. The number is only reportable with that attached,
+  and it is being measured on the held-out cohort, whose reads are 88-98 bp.
+
+### Registered arm
+
+`[sample_grouping]` in `benchmarks/configurations.toml` compares the shipped groupers:
+`anneal` (the default), `linkage_k5` and `budget`, on the same reads with the same memory grant.
+Its metrics are truth-free (`union_assemblable_kmers`, `max_group_kmers`, `grouping_groups`,
+`grouping_redundancy`), because there is no gold-standard grouping for a real cohort and scoring an
+arm on MAG counts means assembling, binning and dereplicating it. The MAG counts above were
+measured outside the registry.
+
+### What this cohort cannot answer
+
+- The held-out cohort has not reported, and every threshold, distance and search decision was made
+  on this one.
+- No published cohort can replace it. CAMI2 gastrointestinal has no replicate structure at all, and
+  150 of its 268 genomes occur in exactly one sample, which caps what pooling can add at +1 genome
+  strict and +4 loose; CAMI3 toy's ceiling is +4, because 96.9% of its genomes occur in at most two
+  samples. Pooling cannot recover an organism that is absent from the other samples.
+- Binning is metaBAT2 alone in every arm, and refinement does not run, so the counts are lower than
+  a `--preset default` or `deep` run of the same cohort would give.
+- One run per arm, except the random control at k=5, which has three seeds.
+
+## 5. Binning
 
 Gold-assembly arms (long, clean contigs), every count after refinement.
 
@@ -388,7 +755,8 @@ genomes generalise is untested beyond this dataset.
 
 One switch covers all three learned binners; `auto` asks each environment whether torch sees a
 device. The default `cpu` gives the same MAGs on any hardware. On a GPU, COMEBin's run on the gold
-assembly took 39.6 CPU-hours and 66 minutes of wall time; on a CPU it did not finish.
+assembly took 39.6 CPU-hours and 66 minutes of wall time; the CPU run of the same arm was stopped
+before it finished. COMEBin does finish on CPU, at about 33x the cost per training epoch (§3).
 
 Run GPU arms with `metawrap2 --gpu-strict benchmark ...` or `[limits] gpu_strict = true`. A step that
 shares a card has an inflated wall time and a GPU trace that covers both jobs, so its own GPU cost
@@ -398,11 +766,11 @@ VAMB refuses to start on the gold assembly because it contains 20 records with n
 (masked reference genomes, 28.9 Mbp, the largest 6.6 Mbp). metaBAT2, MaxBin2 and CONCOCT accept such
 contigs and cannot place them. `binning` and `coverage` drop them.
 
-## 4. Coverage estimation
+## 6. Coverage estimation
 
 MetaWrap2 computes its own depth table with the algorithm of `jgi_summarize_bam_contig_depths`;
 means agree with jgi at Pearson 0.9992 across all 210,632 CAMI2 contigs. The invalid MaxBin2 depths
-from jgi (§8) were found by comparing two runs of the C++ binary against it.
+from jgi (§10) were found by comparing two runs of the C++ binary against it.
 
 ![Identity floor](figures/identity_sweep.png)
 
@@ -416,7 +784,7 @@ strains merged through reads from related genomes. The default is 90, the only p
 Per contig, CoverM reports 2× bwa's depth because it applies no identity filter, so it cannot
 directly replace the depth table.
 
-## 5. Refinement
+## 7. Refinement
 
 ![Refinement savings](figures/refinement_savings.png)
 
@@ -444,7 +812,10 @@ intersections it would block (see [Consolidators](#consolidators)).
 ### Consolidators
 
 Seven consolidation arms, each given the same input: the metaBAT2, SemiBin2 and COMEBin bin sets
-of `--preset deep` and the assembly they came from. Input bins outside 200 kb–20 Mb were removed
+of `--preset deep` and the assembly they came from. The arms here share one bin set made from a gold
+assembly, which isolates the consolidation step; the five pipelines in §3 each assemble and bin for
+themselves, which measures a whole pipeline. Results from the two designs are not compared with each
+other. Input bins outside 200 kb–20 Mb were removed
 for every arm, the window `bin_refinement` applies internally. For the clean HQ tables, arms with
 quality thresholds ran at `-c 70 -x 10` or its equivalent; DAS Tool and MAGScoT kept their own
 scoring defaults. Every arm with thresholds was also run at 90/5 for the near-complete table.
@@ -666,7 +1037,7 @@ The `--consolidator dastool` arm ran development code based on 2.1.3, whose defa
 CheckM1 on the full genome tree; in this release that is `--checkm1 --full-tree`, and `--checkm1`
 alone uses the reduced tree.
 
-## 6. Bin abundance
+## 8. Bin abundance
 
 ![Quantifiers](figures/quantifiers.png)
 
@@ -687,7 +1058,7 @@ Values are not interchangeable across quantifiers:
 - MetaWrap2 sets sylph's `--min-ani` to 99 instead of sylph's default 95. At 95, more than half the
   abundance in one sample went to four bins whose genomes are absent from it.
 
-## 7. Smaller changes
+## 9. Smaller changes
 
 - `read_qc` trims with fastp: 0.83% more bases and 0.4% more Q30 bases kept for 5.8% less CPU
   (cutadapt stops scaling at 4 threads). Trim Galore remains supported and peaks at 0.1 GB of memory
@@ -705,7 +1076,7 @@ Values are not interchangeable across quantifiers:
   parser. A numeric option declares its range once: `-c/--completeness` reads
   `[0-100] [default: 70]` and rejects `-5`.
 
-## 8. Defects found and fixed
+## 10. Defects found and fixed
 
 Each produced wrong numbers or lost runs without an error, and each has a regression test.
 
@@ -741,17 +1112,17 @@ results table, and the affected sections need re-scoring.
 
 - `read_qc` figures are one mate's count: measurements are keyed on (dataset, comparison, variant,
   sample, metric), so the per-mate rows collapsed to the last mate. `reads_kept`, `bases_kept` and
-  `q30_bases_kept` in §7 are half the real counts; both arms are halved, so the 0.83%/0.4% margins hold.
+  `q30_bases_kept` in §9 are half the real counts; both arms are halved, so the 0.83%/0.4% margins hold.
 - A refinement arm used only three of its bin sets, alphabetically: the runner zipped the bin
   directories onto `("-A", "-B", "-C")`, and `zip` truncates. With
   `comebin/concoct/maxbin2/metabat2/semibin2/vamb` that drops metaBAT2. It also fed a previous
   refinement's output back in as an input set. Refinement arms above four binners need re-running;
-  the arms in §5 use two.
+  the arms in §7 use two.
 - A crashed variant's partial output was scored and published with cost "unmeasured", like a finished
   arm whose rusage was lost. Failed variants are now skipped; `--score-failed` overrides.
 - Abundance was scored over the intersection of table and truth, so a quantifier that omitted a bin
   was scored on fewer bins (the salmon path writes only rows salmon emitted; the CoverM path pre-seeds
-  one per bin). Missing bins now count as zero and are reported as `abundance_missing_bins`. §6's
+  one per bin). Missing bins now count as zero and are reported as `abundance_missing_bins`. §8's
   ordering result needs re-scoring; the sylph-salmon gap is wide enough that it is unlikely to reverse.
 - `samtools view | samtools depth` could deadlock: both stderr pipes went unread until the depth
   stream was consumed, and one warning per record fills the 64 KiB buffer, hanging the run with no
@@ -760,11 +1131,10 @@ results table, and the affected sections need re-scoring.
   finished, so under `run` or `cohort` the `KeyboardInterrupt` could land in the next step, which was
   reported as a disk stop.
 
-## 9. Limitations
+## 11. Limitations
 
-Everything except §2.1 to §2.5 and the consolidator comparison in §5 is CAMI2 gastrointestinal,
-mostly three samples. The identity floor
-most needs re-testing elsewhere; it should matter less on self-assembled contigs, whose fragmented
+Everything except §2.1 to §2.5, the pipeline comparison in §3, the grouping comparison in §4 and
+the consolidator comparison in §7 is CAMI2 gastrointestinal, mostly three samples. The identity floor most needs re-testing elsewhere; it should matter less on self-assembled contigs, whose fragmented
 consensus already absorbs some strain variation.
 
 Open issues:
@@ -775,7 +1145,10 @@ Open issues:
   2.7 and a much older scikit-learn). CONCOCT is opt-in.
 - `metabat2_comebin`, the cheap half of the three-binner ensemble, is unmeasured.
 - A dereplication comparison needs a scorer that does not exist.
-- The cohort-scaling experiment for co-assembly has not been run.
+- The grouping comparison in §4 is one cohort, and the method was tuned on it. Its 50 runs come from
+  18 donors, so similarity partly tracks donor identity; the held-out cohort is still running. Bin
+  Chicken could not be measured in its read-length range there, and binning is metaBAT2 alone with
+  no refinement in every arm.
 - MetaDecoder and binny are not started.
 
 Open decisions:

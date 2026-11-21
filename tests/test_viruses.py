@@ -21,6 +21,7 @@ import os
 import pytest
 
 from metawrap2 import viruses
+from metawrap2.utils import TableValueError
 
 FIXTURES = os.path.join(os.path.dirname(__file__), "fixtures", "viruses")
 GENOMAD = os.path.join(FIXTURES, "virus_summary.tsv")
@@ -83,3 +84,34 @@ def test_the_viral_coverage_threshold_keeps_a_shared_region_from_merging():
     lengths = {"A": 40000, "B": 38000}
     assert len(viruses.build_votus(["A", "B"], [_edge("A", "B", 97.0, 50.0)], lengths)) == 2
     assert len(viruses.build_votus(["A", "B"], [_edge("A", "B", 97.0, 90.0)], lengths)) == 1
+
+
+# ── yes/no columns in the tables these tools write ───────────────────────────────────────────
+
+
+def test_an_unreadable_trusted_cell_stops_the_crispr_parse(tmp_path):
+    """cctyper's ``Trusted`` column decides whether an array's spacers become host links.
+
+    Read as untrusted, an unknown verdict would drop the array and its spacers with no message.
+    """
+    table = tmp_path / "crisprs_all.tab"
+    columns = "Contig\tCRISPR\tStart\tEnd\tN_repeats\tTrusted\tSubtype\tSubtype_probability\n"
+    table.write_text(columns + "c1\tc1_1\t100\t900\t12\tTrue\tI-C\t0.99\n")
+    (array,) = viruses.read_crispr_arrays(str(tmp_path), host="g")
+    assert array.trusted and array.subtype == "I-C"
+
+    table.write_text(columns + "c1\tc1_1\t100\t900\t12\tsometimes\tI-C\t0.99\n")
+    with pytest.raises(TableValueError):
+        viruses.read_crispr_arrays(str(tmp_path), host="g")
+
+
+def test_an_unreadable_provirus_cell_stops_the_checkv_parse(tmp_path):
+    """CheckV writes Yes/No; a cell outside the vocabulary is refused, not read as "not one"."""
+    table = tmp_path / "quality_summary.tsv"
+    columns = "contig_id\tprovirus\tproviral_length\tcheckv_quality\n"
+    table.write_text(columns + "c1\tYes\t3000\tHigh-quality\n")
+    assert viruses.parse_checkv(str(table))["c1"]["provirus"] == "yes"
+
+    table.write_text(columns + "c1\tpartial\t3000\tHigh-quality\n")
+    with pytest.raises(TableValueError):
+        viruses.parse_checkv(str(table))

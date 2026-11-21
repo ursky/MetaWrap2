@@ -675,6 +675,16 @@ def _collect_scores(
                     continue
                 for metric, value in sorted(scored.items()):
                     add(metric, value, name, sample)
+            elif name == "grouping.json":
+                # `group_samples` scores its own answer: there is no gold-standard grouping, and
+                # assembling every arm to compare MAG counts costs a day per arm.
+                try:
+                    chosen = _scoring.grouping_metrics(path)
+                except (OSError, ValueError) as exc:
+                    print("    %s could not be read: %s" % (name, exc))
+                    continue
+                for metric, value in sorted(chosen.items()):
+                    add(metric, value, name, sample)
             elif name in ("final_assembly.fasta", "final_assembly.fa"):
                 for metric, stat in sorted(_scoring.assembly_stats(path).items()):
                     add(metric, float(stat), name, sample)

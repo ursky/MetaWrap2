@@ -65,6 +65,9 @@ def _planned(tmp_path, monkeypatch, capsys, body, command=cohort_cmd.main):
     monkeypatch.setattr(driver, "execute", fake_execute)
     # No databases are installed here; tests/test_database_preflight.py covers the check.
     monkeypatch.setattr(driver, "preflight_databases", lambda *args: None)
+    # Grouping runs sourmash; tests/test_cohort_grouping.py covers it. These tests are about which
+    # steps a sheet settles on.
+    monkeypatch.setattr(driver, "compute_groups", lambda *args, **kwargs: None)
     sheet = tmp_path / "samples.toml"
     sheet.write_text(body)
     assert command([str(sheet), "-o", str(tmp_path / "out")]) == 0

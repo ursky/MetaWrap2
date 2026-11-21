@@ -189,6 +189,9 @@ def _run_study(tmp_path, monkeypatch, command=driver.main, coassemble=True, fail
     states: list = []
     monkeypatch.setattr(driver, "execute", _fake_execute(states, fail=fail))
     monkeypatch.setattr(driver, "preflight_databases", lambda *args: None)
+    # Grouping runs sourmash over the reads; tests/test_cohort_grouping.py covers it. These tests
+    # are about what a study records about its cost.
+    monkeypatch.setattr(driver, "compute_groups", lambda *args, **kwargs: None)
     sheet = tmp_path / "samples.toml"
     sheet.write_text(SHEET % ("true" if coassemble else "false"))
     out = tmp_path / "study"
