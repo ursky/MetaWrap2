@@ -71,7 +71,9 @@ def test_a_cohort_defaults_to_the_cohort_steps(tmp_path, monkeypatch, capsys):
     comp, cont = driver._quality_thresholds(study)
     argv = _argv_for(steps, "dereplicate")
     for sample in ("A", "B"):
-        assert layout.sample_refined_bins(sample, comp, cont) in argv
+        # The refined set gated on -c/-x, not bin_refinement's own folder: see gate_refined_bins.
+        assert layout.sample_passing_bins(sample, comp, cont) in argv
+        assert layout.sample_refined_bins(sample, comp, cont) not in argv
     assert layout.catalogue_dir in argv
 
     quant = _argv_for(steps, "quant_bins")

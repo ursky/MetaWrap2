@@ -30,7 +30,7 @@ import subprocess
 import sys
 import threading
 from dataclasses import dataclass
-from typing import Dict, List, Optional, Protocol, Sequence, TextIO, Union
+from typing import Dict, List, Optional, Protocol, Sequence, TextIO, Tuple, Union
 
 from .logfilter import HEARTBEAT_SECONDS, Heartbeat, LogFilter
 from .logging import log_tool_output
@@ -158,6 +158,21 @@ def ensure_env_manager() -> bool:
 
 
 _RUN_FLAGS_CACHE: dict = {}
+
+
+def _has_activation_hooks(prefix: str) -> bool:
+    """Whether conda env *prefix* carries activation scripts.
+
+    ``etc/conda/activate.d/*.sh`` is the only part of an activation that cannot be reproduced by
+    putting the env's ``bin`` on ``PATH`` and setting ``CONDA_PREFIX``: a hook can export a
+    database path, a library path or a tool's own configuration. An env with one is run through
+    the env manager, which executes the hooks.
+    """
+    hook_dir = os.path.join(prefix, "etc", "conda", "activate.d")
+    try:
+        return any(name.endswith(".sh") for name in os.listdir(hook_dir))
+    except OSError:
+        return False
 
 
 def _run_flags(env_manager: str) -> List[str]:
@@ -332,6 +347,46 @@ class CommandRunner:
             raise EnvManagerMissing(self.env_manager, env)
         return [self.env_manager, "run"] + _run_flags(self.env_manager) + ["-n", env]
 
+    def in_env(self, env: Optional[str], argv: List[str]) -> Tuple[List[str], Dict[str, str]]:
+        """argv and extra environment for running *argv* inside conda env *env*.
+
+        ``<env_manager> run -n env`` costs one conda activation per call, and the ``coverage``
+        module launches one per sample, so a cohort pays that cost once per sample per tool. When
+        the env itself holds the executable it is therefore run directly, with the env's ``bin``
+        first on ``PATH`` and
+        ``CONDA_PREFIX`` set, which is what an activation does that a tool can observe: a tool that
+        shells out to a sibling in the same env still finds it. Anything the env does not hold - a
+        shell builtin, a tool an activation hook puts on ``PATH``, an env this install cannot find -
+        still goes through the env manager, so behaviour is unchanged wherever the shortcut does
+        not apply.
+
+        The shortcut is refused for any env carrying ``etc/conda/activate.d`` scripts. Those are
+        the one thing an activation does that setting ``PATH`` and ``CONDA_PREFIX`` cannot
+        reproduce: they can export a database path, a library path or a tool's own configuration,
+        and skipping them fails late and quietly, after a tool has been handed work. A run of the
+        naive form of this shortcut, without the ``PATH`` injection and without this check, left
+        1,159 bins binned but unscoreable because CheckM2 could not find ``prodigal``, so the
+        failure mode is measured rather than hypothetical.
+
+        Dry runs keep the ``<env_manager> run`` form, because the printed plan is meant to be
+        runnable by hand and must not embed this machine's env paths.
+        """
+        if not env or not argv or self.dry_run:
+            return self.env_prefix(env) + argv, {}
+        from .config import env_prefix as _env_location
+
+        prefix = _env_location(env)
+        if prefix and not _has_activation_hooks(prefix):
+            binary = os.path.join(prefix, "bin", argv[0])
+            if os.access(binary, os.X_OK):
+                bin_dir = os.path.join(prefix, "bin")
+                path = os.environ.get("PATH", "")
+                return [binary] + list(argv[1:]), {
+                    "PATH": bin_dir + os.pathsep + path if path else bin_dir,
+                    "CONDA_PREFIX": prefix,
+                }
+        return self.env_prefix(env) + argv, {}
+
     # -- execution ------------------------------------------------------------------------
 
     def run(
@@ -350,9 +405,16 @@ class CommandRunner:
         argv = shlex.split(cmd) if isinstance(cmd, str) else list(cmd)
         tool = tool or (argv[0] if argv else "external tool")
         stdout_path = stdout_path or log_path
-        full = self.env_prefix(env) + argv
+        full, activation = self.in_env(env, argv)
+        if activation:
+            extra_env = {**activation, **(extra_env or {})}
 
-        recorded = shlex.join(full)
+        # The provenance record and the printed line always show the env-manager form, even when
+        # the executable was resolved inside the env: that form is portable and reproducible by
+        # hand, while an absolute path names this machine's conda install.
+        recorded = shlex.join(
+            ([self.env_manager, "run", "-n", env] + argv) if (env and activation) else full
+        )
         if cwd:
             recorded = "cd %s && %s" % (shlex.quote(cwd), recorded)
         if stdout_path:

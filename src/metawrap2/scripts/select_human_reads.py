@@ -1,6 +1,6 @@
 """Select the bmtagger-flagged host reads from a FASTQ file (inverse of skip_human_reads).
 
-Ported from metaWRAP's ``select_human_reads.py``. Only the reads whose id appears in the
+Ported from MetaWrap1's ``select_human_reads.py``. Only the reads whose id appears in the
 bmtagger list are written out, so the removed host reads can be kept.
 """
 

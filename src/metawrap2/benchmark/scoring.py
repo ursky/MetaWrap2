@@ -7,7 +7,7 @@ Cost is stored as ordinary metrics (``wall_seconds``, ``cpu_hours``, ``peak_rss_
 be joined against quality metrics. :func:`value_against_cost` does that join and is used to choose
 defaults. It ranks on the quality metric and reports cost beside it. An earlier version ranked on
 the quality/cost ratio, which favours the cheapest arm and picked a default that recovered fewer
-MAGs than metaWRAP 1. Where cost must drive the choice, it is exposed as a user-selected tier
+MAGs than MetaWrap1. Where cost must drive the choice, it is exposed as a user-selected tier
 (``binning --preset``).
 
 The scorers parse the output of CheckM2, GUNC and AMBER and do not reimplement their scoring.

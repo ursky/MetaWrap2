@@ -356,7 +356,7 @@ def test_a_missing_gunc_database_stops_the_run_before_checkm(tmp_path, monkeypat
 
 
 def test_a_non_default_extension_is_honoured(tmp_path, monkeypatch):
-    """``-x .fa`` scores every genome in a metaWRAP 1 bin set."""
+    """``-x .fa`` scores every genome in a MetaWrap1 bin set."""
     bins = _bin_set(tmp_path / "metawrap1_bins", extension=".fa")
     scored, calls = _score(tmp_path, monkeypatch, bins, extra=["-x", ".fa"])
     rows = _rows(os.path.join(scored, "metawrap1_bins.stats.tsv"))

@@ -1,6 +1,6 @@
 """Drop short contigs from a length-sorted SPAdes FASTA.
 
-Ported from metaWRAP's ``rm_short_contigs.py``. The length is taken from the sequence instead
+Ported from MetaWrap1's ``rm_short_contigs.py``. The length is taken from the sequence instead
 of field 3 of a ``_``-split SPAdes-style header (``NODE_x_length_<len>_cov_...``).
 
 The old parse raised ValueError on non-SPAdes headers and stopped at the first short contig,

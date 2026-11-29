@@ -35,7 +35,7 @@ def _assembly_effective(ns):
 
 
 def _bin_refinement_effective(ns):
-    """bin_refinement.resolve_consolidator: no --consolidator (and no metaWRAP 1-only option)
+    """bin_refinement.resolve_consolidator: no --consolidator (and no MetaWrap1-only option)
     means the default consolidator, and --refine-combinations defaults after that."""
     from metawrap2.modules import bin_refinement
 

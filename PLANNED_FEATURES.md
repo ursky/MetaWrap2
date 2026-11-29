@@ -118,11 +118,15 @@ prefer metaSPAdes to MEGAHIT, and Hi-C or long reads to either.
 
 ## Bin refinement
 
-From 2.1.6 the default consolidator adds unions and differences over cliques of the bin-overlap
-graph to the Binning_refiner intersections, with a lookahead guard and `--contamination-weight`;
-metaWRAP 1's method is `--mw1-refinement`. On the Hadza sample and the faecal-transplant series the
-new default recovered 267 and 115 clean HQ MAGs, against 260 and 104 for Binette and 230 and 99 for
-metaWRAP 1.3.0 ([Benchmarks](docs/benchmarks.md#consolidators)).
+Both built-in consolidators add unions and differences over cliques of the bin-overlap graph to the
+Binning_refiner intersections and score every candidate with CheckM2. `--consolidator
+strict-refiner`, the default in 2.1.6, gates that pool on `-c`/`-x` and ranks it with a lookahead
+guard and `--contamination-weight`; on the Hadza sample and the faecal-transplant series it
+recovered 267 and 115 clean HQ MAGs, against 260 and 104 for Binette and 230 and 99 for MetaWrap1
+1.3.0 ([Benchmarks](docs/benchmarks.md#consolidators)). `--consolidator refiner` is the default now:
+no completeness gate, ranking on CheckM2 completeness minus a weighted CheckM2 contamination term,
+and admission on novel sequence ([Benchmarks](docs/benchmarks.md#the-refiner)).
+MetaWrap1's method is `--mw1-refinement`.
 
 - `[moderate]` **In-process CheckM2 scoring of candidates.** The 2.1.6 default used 26.7-51.7
   CPU-hours on CAMI2 against 2.2-3.1 for Binette, because CheckM2 predicts genes and runs DIAMOND
@@ -218,11 +222,16 @@ metaWRAP 1.3.0 ([Benchmarks](docs/benchmarks.md#consolidators)).
 
 ## Benchmarks
 
-- `[low]` **Binette and the 2.1.6 default in the `consolidator` comparison**: arms in
-  `benchmarks/configurations.toml` running Binette and the new default consolidator on the same bin
-  sets and assembly as the native arms. The 2.1.6 consolidator benchmark ran both outside the registry;
-  as registered arms they are re-measured with every change to `bin_refinement`. Binette's selection
-  depends on the Python hash seed, so its arm should run under several seeds and report the range.
+- `[low]` **Binette in the `consolidator` comparison**: an arm in
+  `benchmarks/configurations.toml` running Binette on the same bin sets and assembly as the native
+  arms. The 2.1.6 consolidator benchmark ran it outside the registry; as a registered arm it is
+  re-measured with every change to `bin_refinement`. Binette's selection depends on the Python hash
+  seed, so its arm should run under several seeds and report the range.
+- `[moderate]` **Run the `consolidator` comparison with its refiner and strict-refiner arms.** The
+  comparison now has one arm per built-in method, and neither has been run through it. That is the
+  only missing piece of the evidence for the current default: the refiner has been scored
+  against other tools through its own gold standard and never against the method it replaced
+  ([Benchmarks](docs/benchmarks.md#the-refiner)).
 - `[low]` **`gunc_pass_fraction` from the stats table.** `benchmark` reads the fraction from GUNC's
   own `maxCSS_level` report, so a run whose `.stats.tsv` carries the `gunc_pass` column but whose
   GUNC output directory has been deleted reports no value for the metric. Reading the column when

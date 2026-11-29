@@ -5,7 +5,7 @@ from their text, and arrows attached to the boxes they connect so draw.io routes
 writes an editable ``.drawio`` file and ``export()`` renders it with the draw.io desktop app's
 command-line exporter.
 
-The colours and shapes follow the original metaWRAP figures: red process boxes for modules, green
+The colours and shapes follow the original MetaWrap1 figures: red process boxes for modules, green
 for reads and assemblies, yellow for bins, blue ellipses for results, plus white boxes for the steps
 inside a module and cylinders for reference databases.
 """

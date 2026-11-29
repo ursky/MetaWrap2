@@ -167,6 +167,11 @@ flag chimeras of two genomes (CheckM2 scores these as complete and clean). The r
 `BIN_REFINEMENT/sample_$S/metawrap_70_10_bins` with `metawrap_70_10_bins.stats.tsv` beside it: one
 row per bin with completeness, contamination, GC, lineage, N50, size and the two GUNC columns.
 
+The directory is named for `-c 70 -x 10`, and under the refiner those are not a filter
+on it: the delivered set holds bins below 70% complete, which is why the counting command below
+applies the thresholds itself. `--consolidator strict-refiner` gates the set instead
+([Modules](modules.md#bin_refinement)).
+
 The committed numbers were scored with CheckM2, the default. `--checkm1` scores with CheckM1 on its
 reduced tree, which needs about 16 GB of memory per call (40 GB with `--full-tree`) and its own
 database (`metawrap2 install-db checkm`).
@@ -308,6 +313,10 @@ The loop prints one count per sample. The sum is comparable with 53 if:
 
 - The samples are 0, 1 and 10 and the preset is `--preset default`. `--preset deep` gives
   60 (§2).
+- The run used `--consolidator strict-refiner`, which the committed counts were measured with. The
+  default is now `--consolidator refiner`, which emits more bins and does not gate them on
+  `-c`/`-x`, so a plain run gives a different count
+  ([Benchmarks](benchmarks.md#the-refiner)).
 - Bins are scored with CheckM2 (the default), as the committed counts were. CheckM1 (`--checkm1`)
   reports different completeness for the same genome ([Benchmarks](benchmarks.md), Methods).
 - The count is summed over the three samples. The same organism binned in two samples is two bins

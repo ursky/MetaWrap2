@@ -1,8 +1,8 @@
-# Coming from metaWRAP 1
+# Coming from MetaWrap1
 
 ## Migrating
 
-Most changes are renames. `metawrap2 config migrate <old-config>` converts a metaWRAP 1 shell
+Most changes are renames. `metawrap2 config migrate <old-config>` converts a MetaWrap1 shell
 config.
 
 - The command is `metawrap2` (also installed as `mw2`). Module names are unchanged. The config file
@@ -14,16 +14,16 @@ config.
 - `.stats` and `.contigs` files are now `.stats.tsv` and `.contigs.tsv`, with the same contents.
   Bins are `bin_001.fasta` for every binner, so a script that globs `*.fa` needs `*.fasta`.
 - Six defaults changed, each based on a measurement in [Benchmarks](benchmarks.md).
-  To reproduce a metaWRAP 1 result:
+  To reproduce a MetaWrap1 result:
 
-  | | MetaWrap2 default | metaWRAP 1 behaviour |
+  | | MetaWrap2 default | MetaWrap1 behaviour |
   |---|---|---|
   | Trimming | fastp | `--trimmer trim-galore`, or `--fastp-quality-trim` to make fastp trim rather than filter |
   | Bin abundance | sylph | `--quantifier salmon` |
   | Binners | metaBAT2 + SemiBin2 | `--metabat2 --maxbin2 --concoct` |
   | Depth-table identity floor | 90% | `--min-identity 97` |
   | Bin scorer | CheckM2 | `--checkm1` |
-  | Bin consolidation | unions and differences of overlapping bins added to the intersections | `--mw1-refinement` |
+  | Bin consolidation | selection by score and sequence novelty over intersection, union and difference candidates (`--consolidator refiner`) | `--mw1-refinement` |
 
 - GUNC runs on the final bins and flags chimeric ones. With `--skip-gunc` it does not run and its
   database is not needed.
@@ -32,10 +32,16 @@ config.
 
 Binning
 - `bin_refinement` adds unions and differences of overlapping bins to Binning_refiner's
-  intersections and ranks all candidates in one list. metaWRAP 1's method only intersects bins, so
-  no output bin can be more complete than the best input bin. On the same bin sets MetaWrap2 gave
-  267 clean HQ MAGs against 230 for metaWRAP 1.3.0 on a Hadza gut sample and between one fewer and
-  seven more on CAMI, for fewer CPU-hours on CAMI2 ([Benchmarks](benchmarks.md#consolidators)).
+  intersections and ranks all candidates in one list. MetaWrap1's method only intersects bins, so
+  no output bin can be more complete than the best input bin. With `--consolidator strict-refiner`,
+  which
+  gates that list on `-c`/`-x`, the same bin sets gave 267 clean HQ MAGs against 230 for MetaWrap1
+  1.3.0 on a Hadza gut sample and between one fewer and seven more on CAMI, for fewer CPU-hours on
+  CAMI2 ([Benchmarks](benchmarks.md#consolidators)). The refiner selects from that same list without
+  a completeness gate, which recovers more distinct genomes against the CAMI gold standards and
+  delivers bins below `-c`; filter the stats table or use `--consolidator strict-refiner` if every
+  delivered bin has to meet the thresholds
+  ([Benchmarks](benchmarks.md#the-refiner)).
 - Six binners, three of them learned (SemiBin2, VAMB, COMEBin), selected by `--preset` tiers, each
   benchmarked end to end. `--preset deep` refines three complementary bin sets.
 - GUNC chimera filtering is on by default. A chimeric bin can score as complete and clean in CheckM;
@@ -77,7 +83,7 @@ Installation
   environments.
 
 Running and resuming
-- Read layouts beyond metaWRAP's `_1.fastq`/`_2.fastq` are detected automatically, and
+- Read layouts beyond MetaWrap1's `_1.fastq`/`_2.fastq` are detected automatically, and
   `--single-end` and `--interleaved` are supported.
 - `--resume` skips a step if it finished, its outputs are present and non-empty, and its inputs
   are unchanged. `metawrap2 status <dir>` shows what a resume would do.

@@ -586,7 +586,7 @@ def publish_external_bins(variant: Variant, out_dir: str) -> str:
     """Present an external arm's bins as ``<arm name>_bins``, and return that directory.
 
     One symlink per file, named with the bin extension the scorer looks for:
-    :func:`metawrap2.checkm.count_bins` counts ``.fasta``, and metaWRAP 1.3.0 writes ``bin.1.fa``.
+    :func:`metawrap2.checkm.count_bins` counts ``.fasta``, and MetaWrap1 writes ``bin.1.fa``.
     A link to the whole directory would show no bins.
 
     The pipeline's own output is not changed, and nothing is copied.

@@ -89,7 +89,7 @@ def test_a_genome_is_joined_across_three_spellings_of_its_name(tmp_path):
 def test_a_bin_named_with_a_dot_is_not_collapsed_to_bin(tmp_path):
     """``bin.2`` is a whole genome's name; ``os.path.splitext`` would make it ``bin``.
 
-    metaWRAP-era bin sets are named this way; splitext would merge the whole set into one row.
+    MetaWrap1-era bin sets are named this way; splitext would merge the whole set into one row.
     """
     rows = _by_genome(_table(tmp_path))
     assert "bin.2" in rows

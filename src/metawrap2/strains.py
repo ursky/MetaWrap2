@@ -195,7 +195,7 @@ def _as_int(value: object) -> Optional[int]:
 def _strip_extension(name: str) -> str:
     """A genome name without its FASTA extension.
 
-    Not ``os.path.splitext``, which would turn metaWRAP bin names like ``bin.13`` into ``bin``.
+    Not ``os.path.splitext``, which would turn MetaWrap1 bin names like ``bin.13`` into ``bin``.
     """
     for extension in (".fasta", ".fa", ".fna", ".fas"):
         if name.endswith(extension):

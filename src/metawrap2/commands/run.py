@@ -47,6 +47,7 @@ import hashlib
 import os
 import re
 import shlex
+import shutil as _shutil
 import subprocess
 import sys
 import threading
@@ -57,10 +58,12 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 from .. import grouping as _grouping
 from .. import limits as _limits
 from .. import provenance as _provenance
+from .. import refinement as _refinement
 from .. import slurm as _slurm
 from .. import usage as _usage
 from ..cliformat import make_parser
 from ..config import Settings, find_config, load_settings, slurm_options
+from ..constants import BIN_EXTENSION, STATS_SUFFIX
 from ..io import reads as _reads
 from ..logfilter import duration as _duration
 from ..logging import announcement, comm, error, warning
@@ -558,6 +561,18 @@ class Layout:
             self.refinement_dir, "metawrap_%d_%d_bins" % (completeness, contamination)
         )
 
+    def passing_bins(self, completeness: int, contamination: int) -> str:
+        """The gated subset of `refined_bins` that the steps after refinement read.
+
+        bin_refinement delivers every bin its consolidator chose, and the default consolidator
+        applies no completeness gate, so its folder can hold bins no MAG analysis would use. The
+        driver writes this folder beside it (`gate_refined_bins`) and passes it on, leaving the
+        module's own folder and its name untouched.
+        """
+        return os.path.join(
+            self.refinement_dir, "passing_%d_%d_bins" % (completeness, contamination)
+        )
+
     def sample_refinement_dir(self, sample: str) -> str:
         return self._p("BIN_REFINEMENT", sample)
 
@@ -565,6 +580,13 @@ class Layout:
         return os.path.join(
             self.sample_refinement_dir(sample),
             "metawrap_%d_%d_bins" % (completeness, contamination),
+        )
+
+    def sample_passing_bins(self, sample: str, completeness: int, contamination: int) -> str:
+        """`passing_bins` for one co-assembly group of a cohort."""
+        return os.path.join(
+            self.sample_refinement_dir(sample),
+            "passing_%d_%d_bins" % (completeness, contamination),
         )
 
     @property
@@ -936,24 +958,30 @@ def plan_steps(study: Study, layout: Layout) -> List[Step]:
 
 
 def _final_bins(study: Study, layout: Layout, binning_opts: Sequence[str]) -> str:
-    """Return the bin folder later steps read in a co-assembly study: the last one produced."""
+    """Return the bin folder later steps read in a co-assembly study: the last one produced.
+
+    After refinement that is the gated folder, not the module's own: see `gate_refined_bins`.
+    """
     comp, cont = _quality_thresholds(study)
     if "reassemble_bins" in study.steps:
         return layout.reassembled_bins
     if "bin_refinement" in study.steps:
-        return layout.refined_bins(comp, cont)
+        return layout.passing_bins(comp, cont)
     return layout.binner_bins(selected_binners(binning_opts)[0])
 
 
 def _sample_final_bins(
     study: Study, layout: Layout, sample: str, binning_opts: Sequence[str]
 ) -> str:
-    """Return the bin folder later steps read for one sample of a cohort."""
+    """Return the bin folder later steps read for one sample of a cohort.
+
+    After refinement that is the gated folder, not the module's own: see `gate_refined_bins`.
+    """
     comp, cont = _quality_thresholds(study)
     if "reassemble_bins" in study.steps:
         return layout.sample_reassembled_bins(sample)
     if "bin_refinement" in study.steps:
-        return layout.sample_refined_bins(sample, comp, cont)
+        return layout.sample_passing_bins(sample, comp, cont)
     return layout.sample_binner_bins(sample, selected_binners(binning_opts)[0])
 
 
@@ -1012,9 +1040,10 @@ def _coassembly_steps(
             )
         )
 
-    # Without refinement, use the first binner that was run.
+    # The refined set gated on -c/-x (`gate_refined_bins`); without refinement, the first binner
+    # that was run.
     best_bins = (
-        layout.refined_bins(comp, cont)
+        layout.passing_bins(comp, cont)
         if "bin_refinement" in study.steps
         else layout.binner_bins(selected_binners(binning_opts)[0])
     )
@@ -1229,7 +1258,7 @@ def _cohort_steps(
     if "reassemble_bins" in study.steps:
         for group in groups:
             bins = (
-                layout.sample_refined_bins(group, comp, cont)
+                layout.sample_passing_bins(group, comp, cont)
                 if "bin_refinement" in study.steps
                 else layout.sample_binner_bins(group, selected_binners(binning_opts)[0])
             )
@@ -2255,11 +2284,76 @@ def _before_group(step: Step, layout: Layout, study: Study, dry_run: bool) -> No
         concatenate_for_groups(layout, study, dry_run)
 
 
+def refined_bin_folders(layout: Layout, study: Study) -> List[Tuple[str, str]]:
+    """``(what bin_refinement delivered, what the next steps read)`` for each refined set.
+
+    One pair for a co-assembly, one per co-assembly group for a cohort, which is the same keying
+    the refinement steps themselves use.
+    """
+    comp, cont = _quality_thresholds(study)
+    if study.coassemble:
+        return [(layout.refined_bins(comp, cont), layout.passing_bins(comp, cont))]
+    return [
+        (
+            layout.sample_refined_bins(label, comp, cont),
+            layout.sample_passing_bins(label, comp, cont),
+        )
+        for label, _members in assembly_groups(study)
+    ]
+
+
+def gate_refined_bins(layout: Layout, study: Study, dry_run: bool) -> None:
+    """Select the bins meeting -c/-x out of each refined set, for the steps that follow it.
+
+    bin_refinement delivers every bin its consolidator chose. The default consolidator applies no
+    completeness gate, by design, so its folder holds bins below -c, and handing that folder
+    straight to `reassemble_bins`, `quant_bins` and `dereplicate` would silently change what a
+    pipeline run reassembles, quantifies and dereplicates. The gate lives here rather than in the
+    module so that the module's own folder still holds the full set, under its own name, for
+    anyone who wants it.
+
+    Run after the whole refinement stage, including on a `--resume` that skipped it, so the gated
+    folder is rebuilt from whatever the refined set now holds.
+    """
+    comp, cont = _quality_thresholds(study)
+    for src, dest in refined_bin_folders(layout, study):
+        if dry_run:
+            comm(
+                "(dry run) would pass on the bins in %s above %d%% completeness and below %d%% "
+                "contamination, as %s" % (src, comp, cont, dest)
+            )
+            continue
+        if not os.path.isdir(src):
+            continue
+        stats = src + STATS_SUFFIX
+        if not os.path.isfile(stats):
+            # Nothing scored the bins (--skip-checkm), so there is nothing to gate on. The whole
+            # set is passed on, which is what the pipeline did before this gate existed; the
+            # downstream steps read the same path either way.
+            warning(
+                "%s has no %s, so the bins cannot be selected on quality; the next steps read the "
+                "refined set as it is." % (src, STATS_SUFFIX)
+            )
+            if os.path.isdir(dest):
+                _shutil.rmtree(dest)
+            _shutil.copytree(src, dest)
+            continue
+        total = len([f for f in os.listdir(src) if f.endswith(BIN_EXTENSION)])
+        kept = _refinement.copy_passing(src, stats, dest, comp, cont)
+        comm(
+            "%d of %d bin(s) in %s are above %d%% completeness and below %d%% contamination; the "
+            "next steps read %s" % (kept, total, os.path.basename(src), comp, cont, dest)
+        )
+
+
 def _after_group(step: Step, layout: Layout, study: Study, dry_run: bool) -> None:
     """Do the file handling between steps that the tutorial does with ``mv`` and ``cat``."""
     if step.module == "read_qc":
         announcement("COLLECTING THE QC'ED READS")
         collect_clean_reads(layout, study, dry_run)
+    if step.module == "bin_refinement":
+        announcement("SELECTING THE REFINED BINS THAT MEET -c/-x FOR THE NEXT STEPS")
+        gate_refined_bins(layout, study, dry_run)
     if step.module == "read_qc" and study.coassemble:
         concatenate_for_coassembly(layout, study, dry_run)
     if step.module == "read_qc" and not study.coassemble and study.groups:

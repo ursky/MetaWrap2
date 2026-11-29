@@ -1,6 +1,6 @@
 """Rename MEGAHIT contigs into SPAdes-style headers, drop short ones, sort by length.
 
-Ported from metaWRAP's ``fix_megahit_contig_naming.py``. MEGAHIT headers look like
+Ported from MetaWrap1's ``fix_megahit_contig_naming.py``. MEGAHIT headers look like
 ``k141_0 flag=1 multi=2.0000 len=500``; they are rewritten as
 ``k141_0_length_<len>_cov_<multi>`` so downstream tools that assume SPAdes naming keep
 working. Contigs shorter than the cutoff are removed and the rest are sorted longest first,

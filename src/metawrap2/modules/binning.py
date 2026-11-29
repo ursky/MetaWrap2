@@ -258,7 +258,7 @@ BAM_BINNERS: Tuple[str, ...] = ("concoct", "semibin2", "vamb", "comebin")
 #:     deep       metaBAT2 + SemiBin2 + COMEBin  183     177       96.7%      52.8  (on a GPU)
 #:
 #: End to end on per-sample assemblies (reads in, MAGs out), `default` returns 53 clean MAGs and
-#: `deep` 60, for 43.8 and 120.7 cpu-hours of binning and refinement, against metaWRAP 1.3.0's 48
+#: `deep` 60, for 43.8 and 120.7 cpu-hours of binning and refinement, against MetaWrap1's 48
 #: for 52.5.
 #:
 #: **Why `deep` is three binners rather than COMEBin alone.** On the gold assembly the trio and
@@ -288,7 +288,7 @@ BAM_BINNERS: Tuple[str, ...] = ("concoct", "semibin2", "vamb", "comebin")
 #: The two hidden entries are the former `fast` and `very-fast` presets (metaBAT2 + MaxBin2, and
 #: metaBAT2 alone). They still run, so existing sheets and scripts keep working, but they are left
 #: out of --help, error messages and the docs: end to end they returned 41 and 36 clean MAGs, fewer
-#: than metaWRAP 1's 48.
+#: than MetaWrap1's 48.
 #: `exhaustive` runs every binner MetaWrap2 can run. It is not a recommendation and no benchmark
 #: supports it: on the datasets measured here, adding MaxBin2, CONCOCT and VAMB to `deep` costs far
 #: more than it returns, and more input bin sets do not by themselves yield more genomes. It exists
@@ -341,7 +341,7 @@ def preset_name(value: str) -> str:
 #: The tier a pipeline run uses when its sheet names no binner. Named here rather than as a second
 #: list of flags in the driver, so the shipped default and the tier table cannot disagree.
 #:
-#: `default` beats metaWRAP 1 on both counts end to end on per-sample assemblies: 53 clean
+#: `default` beats MetaWrap1 on both counts end to end on per-sample assemblies: 53 clean
 #: high-quality MAGs against 48, for 43.8 cpu-hours against 52.5.
 #:
 #: A plain run therefore needs metawrap2-learned (~1.5 GB of pytorch), which `quickstart` and

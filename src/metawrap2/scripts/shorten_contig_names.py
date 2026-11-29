@@ -5,7 +5,7 @@ Streams a FASTA file. Sequence lines pass through unchanged. Once a header longe
 characters with more than five underscore-delimited fields is seen, that header and every later one
 are truncated to their first four fields, as in the original.
 
-Port of metaWRAP's ``shorten_contig_names.py``. ``.gz`` input is supported.
+Port of MetaWrap1's ``shorten_contig_names.py``. ``.gz`` input is supported.
 """
 
 from __future__ import annotations

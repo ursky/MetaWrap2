@@ -122,7 +122,7 @@ def _run(tmp_path, letters, extra=()):
     dirs = _write_bin_sets(tmp_path, letters)
     out = tmp_path / "refined"
     # --skip-gunc: GUNC needs a 6.7 GB reference database and is not part of what is tested.
-    # --mw1-refinement: the recorded values are metaWRAP 1's method, the default up to 2.1.5.
+    # --mw1-refinement: the recorded values are MetaWrap1's method, the default up to 2.1.5.
     argv = ["-o", str(out), "-t", "1", "-m", "8", "-c", "50", "-x", "10", "--skip-gunc"]
     argv += ["--mw1-refinement"]
     for flag, letter in zip(("-A", "-B", "-C", "-D", "-E", "-F"), letters):

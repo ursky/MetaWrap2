@@ -15,7 +15,7 @@ is usually more useful than a slightly more contaminated one::
 tiebreak is not used. Ties are broken by higher N50. Versions failing the completeness/contamination thresholds are
 excluded, so a bin with no passing version is dropped.
 
-The ranking is the same as in metaWRAP's original ``choose_best_bin.py``.
+The ranking is the same as in MetaWrap1's original ``choose_best_bin.py``.
 """
 
 from __future__ import annotations

@@ -120,7 +120,7 @@ def stats_columns(with_gunc: bool = True) -> List[str]:
 
 # ── -c and -x ────────────────────────────────────────────────────────────────────────────────
 # `bin_refinement` uses -c/--completeness and -x/--contamination; CheckM, GUNC and GTDB-Tk use -x
-# for the FASTA extension. Here -c keeps bin_refinement's meaning, -x is the extension (metaWRAP 1
+# for the FASTA extension. Here -c keeps bin_refinement's meaning, -x is the extension (MetaWrap1
 # writes .fa and MetaWrap2 writes .fasta), and the contamination ceiling is --contamination only.
 
 
@@ -160,7 +160,7 @@ def _parse_args(argv: List[str]) -> argparse.Namespace:
         "--extension",
         default=BIN_EXTENSION,
         help="extension of the genome FASTAs, with or without the leading dot (MetaWrap2 writes "
-        "%s, metaWRAP 1 writes .fa)" % BIN_EXTENSION,
+        "%s, MetaWrap1 writes .fa)" % BIN_EXTENSION,
     )
     p.add_argument(
         "--checkm1",
@@ -376,7 +376,7 @@ def score_one(
         warning(
             "No %s files in %s, so there is nothing to score in it.\n"
             "If the genomes are there, they have a different extension - pass -x with theirs "
-            "(metaWRAP 1 writes .fa, MetaWrap2 writes %s)."
+            "(MetaWrap1 writes .fa, MetaWrap2 writes %s)."
             % (args.extension, bin_dir, BIN_EXTENSION)
         )
         _write_empty_stats(stats, args.run_gunc)

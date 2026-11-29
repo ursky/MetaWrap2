@@ -76,7 +76,7 @@ EDGE_BASES = 75
 #: another organism; 0 and 90 are within 0.002 AMBER F1. Measured on one dataset with one binner,
 #: so it is a module constant and an argument.
 PERCENT_IDENTITY = 90.0
-#: jgi's default, used by metaBAT2's published validation; needed to reproduce metaWRAP 1 results
+#: jgi's default, used by metaBAT2's published validation; needed to reproduce MetaWrap1 results
 #: or jgi depth tables.
 JGI_PERCENT_IDENTITY = 97.0
 #: Minimum MAPQ. 0, as jgi's ``--minMapQual`` default: multi-mapping reads are kept, since a repeat

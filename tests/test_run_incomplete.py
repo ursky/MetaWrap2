@@ -49,8 +49,10 @@ def test_a_finished_run_leaves_no_marker(tmp_path, fake_checkm):
 
 
 def test_an_error_leaves_the_step_and_the_reason_and_exits_non_zero(tmp_path, fake_checkm, capsys):
-    # No bin is more than 100% complete, so the run stops in its finalize step.
-    argv, out = _argv(tmp_path, ["-c", "100"])
+    # No bin is more than 100% complete, so the run stops in its finalize step. -c is a gate only
+    # under --consolidator strict-refiner, so that is the method this stop is reached through; the
+    # refiner applies no completeness gate and would deliver the bins.
+    argv, out = _argv(tmp_path, ["-c", "100", "--consolidator", "strict-refiner"])
     with pytest.raises(SystemExit) as stopped:
         cli.main(argv)
     assert stopped.value.code == 1

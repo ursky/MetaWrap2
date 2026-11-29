@@ -2,7 +2,7 @@
 #
 # Defaults are chosen on measured quality, with measured cost reported beside it, not on a
 # quality-per-cost ratio. The ratio favoured the cheapest arm over the one that recovers the most
-# genomes, and following it gave a default that recovers fewer MAGs than metaWRAP 1. Where cost
+# genomes, and following it gave a default that recovers fewer MAGs than MetaWrap1. Where cost
 # has to drive a choice, the user picks a tier (`binning --preset`). A tool that recovers 3% more
 # of the truth for four times the compute can be a reasonable `--flag` but a poor default; that
 # judgement is stated in the note.
@@ -13,7 +13,7 @@
 # alternatives.
 #
 # A variant can also be another pipeline: give it an `[<comparison>.variants.external]` table
-# instead of `args` (for example metaWRAP 1.3.0 in its own conda env). It runs on the same inputs
+# instead of `args` (for example MetaWrap1 in its own conda env). It runs on the same inputs
 # and samples, is measured the same way, and its bins go to the same scorer. See the example at the
 # bottom of this file and `docs/benchmarks.md`.
 
@@ -118,7 +118,7 @@ the best: it recovers 64 clean MAGs where metaBAT2+SemiBin2 recovers 105 and all
 classical binners recover 74. It is also the dirtiest of the consolidated sets (18.9% chimeric against \
 14.9% and 6.7%), and MaxBin2 alone is the dirtiest input measured, at 38.8%. It held the default only \
 because the arms that beat it need pytorch, and what settled that was the end-to-end comparison: \
-metaBAT2+SemiBin2 returns more clean MAGs than metaWRAP 1 for less cpu than metaWRAP 1 spends, so the \
+metaBAT2+SemiBin2 returns more clean MAGs than MetaWrap1 for less cpu than MetaWrap1 spends, so the \
 install cost buys a pipeline that is better than the one being replaced rather than merely different. \
 It is the binner set of the former `fast` preset. Originally the arm that \
 answered whether CONCOCT earns its place: measured singly on cami2_gi 2026-10-01, CONCOCT scored the \
@@ -343,7 +343,7 @@ bwa-identical depth is required and the memory is there."""
 [refinement_completeness]
 module = "bin_refinement"
 question = "Where should the default completeness threshold sit?"
-# Measured with metaWRAP 1's consolidation, the default when this comparison was run; pinned so the
+# Measured with MetaWrap1's consolidation, the default when this comparison was run; pinned so the
 # arms keep measuring the same thing now that the default consolidator has changed.
 common_args = ["--mw1-refinement"]
 metrics = ["bins_near_complete", "bins_high_quality", "amber_f1_bp"]
@@ -359,7 +359,7 @@ a results table would have labelled a configuration no run uses as the default."
 [[refinement_completeness.variants]]
 name = "c50_x10"
 args = ["-c", "50", "-x", "10"]
-note = """MIMAG's medium-quality floor rather than metaWRAP's inherited 70, and the looser of the \
+note = """MIMAG's medium-quality floor rather than MetaWrap1's inherited 70, and the looser of the \
 two: it admits bins between 50% and 70% complete. Whether those are MAGs or fragments is the \
 question, and completeness thresholds cost nothing to vary, so this is the cheap half of the \
 comparison - the same CheckM run scores every threshold."""
@@ -373,24 +373,36 @@ note = "stricter contamination; fewer bins, and the question is whether the ones
 [consolidator]
 module = "bin_refinement"
 question = "Which consolidator recovers the most genomes, and at what cost?"
-# The accuracy metrics plus the cost. metaWRAP 1's method builds every combination of the input
+# The accuracy metrics plus the cost. MetaWrap1's method builds every combination of the input
 # sets and runs CheckM on all 2^n-1 of them to pick the best version of each bin; the default adds
 # union and difference candidates of overlapping bins and scores those too; DAS_Tool scores the
 # input bins once on single-copy genes and aggregates.
 metrics = ["bins_near_complete", "bins_high_quality", "amber_f1_bp"]
 
 [[consolidator.variants]]
-name = "metawrap2"
-args = ["--consolidator", "metawrap2"]
+name = "refiner"
+args = ["--consolidator", "refiner"]
 default = true
-note = """the default from 2.1.6: intersection, union and difference candidates over cliques of \
-overlapping bins (edge at 10% shared contigs, lengths within 4x, cliques of up to 3), contamination \
-weight 5 and the lookahead guard."""
+note = """the current default: the same candidate pool as the strict refiner, selected with no \
+completeness gate, ranked on CheckM2 completeness minus a weighted CheckM2 contamination term, and \
+admitted only while most of a candidate's sequence is still novel against the bins already kept. \
+Added as an arm because the measurement that made it the default scored it against other tools \
+through its own assembly-relative gold standard and never against the strict refiner on one gold \
+standard, so this comparison is the missing cell. Expect more bins than the strict refiner."""
+
+[[consolidator.variants]]
+name = "metawrap2"
+args = ["--consolidator", "strict-refiner"]
+note = """the strict refiner, the default in 2.1.6: intersection, union and difference candidates \
+over cliques of overlapping bins (edge at 10% shared contigs, lengths within 4x, cliques of up to \
+3), contamination weight 5 and the lookahead guard. Pinned by name so the rows recorded against it \
+stay comparable now that the default has moved to the refiner; the arm is `--consolidator \
+strict-refiner`, which `--consolidator metawrap2` still spells."""
 
 [[consolidator.variants]]
 name = "metawrap"
 args = ["--mw1-refinement"]
-note = """metaWRAP 1's method, the default up to 2.1.5. Measured on cami2_gi 2026-10-06 over one \
+note = """MetaWrap1's method, the default up to 2.1.5. Measured on cami2_gi 2026-10-06 over one \
 sample's three per-sample bin sets: 4.52 cpu-hours, 13 bins kept at 70/10. DAS_Tool on the \
 identical input kept 10 for 0.62, so this arm buys 3 more genomes for 7.3x the compute. Named \
 metawrap so its results stay comparable with runs recorded before the default changed."""
@@ -524,7 +536,7 @@ and with sample count at only 0.924."""
 # EXAMPLE ONLY, commented out so no run picks it up. It shows an external arm: a variant that
 # runs another pipeline instead of MetaWrap2 under different flags.
 #
-# metaWRAP 1.3.0 is the baseline the benchmarks compare MetaWrap2 against. As an arm it runs on
+# MetaWrap1 is the baseline the benchmarks compare MetaWrap2 against. As an arm it runs on
 # the same inputs and samples as the native arms, and its cost is measured the same way.
 #
 # To use it, uncomment it and run `metawrap2 benchmark run cami2_gi binner_set --max-samples 3`.
@@ -532,12 +544,12 @@ and with sample count at only 0.924."""
 #
 # [[binner_set.variants]]
 # name = "mw1"
-# note = """metaWRAP 1.3.0's own binning and refinement, the baseline in docs/benchmarks.md. Its
+# note = """MetaWrap1's own binning and refinement, the baseline in docs/benchmarks.md. Its
 # trio is metaBAT2 + MaxBin2 + CONCOCT, refined at 70/10 by CheckM 1.0.18. The arm's bins are
 # re-scored with CheckM2 like every other arm; its own CheckM 1 tables are not used."""
 #
 # [binner_set.variants.external]
-# # Run through `mamba run -n <env>`, the same wrapper as every MetaWrap2 tool. metaWRAP 1.3.0
+# # Run through `mamba run -n <env>`, the same wrapper as every MetaWrap2 tool. MetaWrap1
 # # pins Python 2.7 and CheckM 1.0.18, so it needs its own env.
 # env = "metawrap-1.3.0"
 # version = "1.3.0"

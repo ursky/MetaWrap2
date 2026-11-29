@@ -6,7 +6,7 @@ table: for each hit's semicolon-separated staxids (column 6, 0-indexed 5) it kee
 first id that has one of the standard ranks (species..superkingdom) and drops lines with no
 ranked id. Column 6 is collapsed to that single id.
 
-Ported from metaWRAP's ``prune_blast_hits.py``.
+Ported from MetaWrap1's ``prune_blast_hits.py``.
 """
 
 from __future__ import annotations

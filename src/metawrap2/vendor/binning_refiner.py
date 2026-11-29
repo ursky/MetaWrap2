@@ -18,9 +18,9 @@
 # along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 
-# metaWRAP author notes:
+# MetaWrap1 author notes:
 # I thank the original creator of this script! This is a great idea! To make
-# this script more usable as part of the metaWRAP binning pipeline, I
+# this script more usable as part of the MetaWrap1 binning pipeline, I
 # removed unnecessary visual aaspects of the original Bin_refiner script
 # and made it python2 compatible.
 

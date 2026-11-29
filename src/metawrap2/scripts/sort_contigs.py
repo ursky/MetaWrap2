@@ -1,6 +1,6 @@
 """Sort FASTA contigs by descending sequence length and rewrap at a fixed column width.
 
-Ported from metaWRAP's ``sort_contigs.py``. Reading is gz-transparent via
+Ported from MetaWrap1's ``sort_contigs.py``. Reading is gz-transparent via
 :mod:`metawrap2.io.seqio`; output is plain FASTA.
 """
 

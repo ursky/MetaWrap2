@@ -1,6 +1,6 @@
 # Modules
 
-MetaWrap2 keeps metaWRAP's modules and adds new ones. `metawrap2 <module> -h` lists every option
+MetaWrap2 keeps MetaWrap1's modules and adds new ones. `metawrap2 <module> -h` lists every option
 for a module; this page covers what each module does, its main options and defaults, and measured
 behaviour where it helps choose an option. Comparisons between tools are in
 [Benchmarks](benchmarks.md).
@@ -138,6 +138,120 @@ has no default binner and needs at least one binner flag or a preset; `metawrap2
 and SemiBin2 (as of 2026-10-09), which needs the `metawrap2-learned` environment (~1.5 GB of
 pytorch, built by `quickstart`).
 
+`--near-threshold-margin C,X` keeps bins that fall short of `-c`/`-x` by up to C completeness
+points and X contamination points, for example `--near-threshold-margin 10,0` with `-c 90 -x 5`.
+Bins meeting `-c`/`-x` are still chosen first and **the set of them is identical to the same run
+without the margin**: candidates are ranked in two tiers, the requested tier is packed before any
+near-threshold candidate is considered, and the lookahead guard only ever compares a candidate with
+alternatives of its own tier. The extra bins can only use contigs that nothing in the requested tier
+claimed, and both `work_files/consolidated_bins.tsv` and the delivered
+`metawrap_<c>_<x>_bins.stats.tsv` carry a `tier` column reading `requested` or `near_threshold`, so
+a downstream step can keep or drop the extra tier without re-scoring anything. The `tier` column is
+written only when a margin was asked for.
+
+Why it exists: the thresholds are applied to CheckM2's estimate and the comparison is strict, so
+without a margin a bin the estimator puts at 89.4% complete, or at exactly 90.0%, is discarded by
+`-c 90` even when it is in truth more complete than that. The margin makes estimation error near the
+boundary cost a ranking position instead of the bin. It is off by default because it changes the
+recovered genomes.
+
+Prefer a completeness-only margin. Measured against the CAMI gold standards at `-c 90 -x 5`, a
+`10,5` margin on four datasets added 12 to 51 bins, of which only 1 to 4 were genuinely
+near-complete genomes; `10,0` keeps most of that gain while admitting far fewer genuinely dirty
+bins, because the contamination the estimator under-reports is exactly the contamination widening
+`-x` lets through ([Benchmarks](benchmarks.md#near-threshold-margin)).
+
+**The default consolidator changed.** The default is now `--consolidator refiner`, which selects
+by score and sequence novelty. The method gated on `-c`/`-x` that was the default in 2.1.6 is
+unchanged and still selectable as `--consolidator strict-refiner`, and `--contamination-weight` and
+`--near-threshold-margin` belong to it. Every run records the method it used in `run_config.json`
+and in `work_files/consolidator.txt`, and `--resume` refuses to continue a run of one method as
+another; a run recorded under an older name resumes as the method it used.
+
+Older spellings all still work and are not listed in `--help`: `--consolidator coverage` and
+`--consolidator default` mean `refiner`, `--consolidator metawrap2`, `--consolidator strict` and
+`--consolidator hybrid` mean `strict-refiner`, `--coverage-consolidator` asks for the refiner,
+and `--coverage-protect`, `--coverage-max-covered` and `--coverage-min-length` are the former
+spellings of `--max-recall`, `--max-covered` and `--min-bin-length`.
+
+The module delivers its full set either way. `metawrap2 run` and `metawrap2 cohort` pass only the
+bins meeting `-c`/`-x` on to the steps after refinement, so a pipeline run's MAG set does not change
+with the default ([Usage](usage.md#what-the-pipeline-passes-on)).
+
+Both built-in methods build the same candidate pool, intersections, unions and differences over
+cliques of overlapping input bins, each scored with CheckM2. They differ in the selection. The
+refiner ranks candidates on CheckM2 completeness minus a weighted CheckM2 contamination term and
+admits a candidate only while most of its sequence is still novel against the bins already kept,
+which replaces pairwise contig dereplication: pairwise containment normalises by the smaller of two
+bins, so it cannot see sequence a candidate shares with several kept bins at once.
+
+**`-c` is deliberately not a gate under the refiner.** A gate on the candidate pool deletes a genome
+before selection can reach it whenever the estimator misjudges its only good bin, and on CAMI3 toy
+the estimator puts the best input bin of a truly near-complete genome at a median 12.2%
+completeness, which a 90/5 gate cannot see at all. The post-consolidation cleanup follows the
+method, so `-c` is not reapplied at the last step either.
+
+**A run that chooses nothing stops.** If the candidate pool is not empty and the chosen set is, the
+run is refused rather than written as an empty bin set, because a count of zero cannot be told apart
+from a sample that holds no recoverable genome and every consumer reads the count rather than the
+exit code. The message names the cause: no candidate carried a score, or every candidate measured
+0 bp because the assembly given with `-a` does not share contig names with the bin sets, or the
+chosen-set limits removed everything, in which case it prints `--min-bin-length` and the
+contamination ceiling that applied. This applies to the refiner only: `--consolidator
+strict-refiner`, `--consolidator dastool` and `--mw1-refinement` gate on `-c` and `-x`, so an empty
+set under them means nothing met the thresholds and they write an empty final bin set.
+
+**`-x` is honoured.** It sets a ceiling on the chosen set, where it cannot remove a genome that is
+already represented, and the post-consolidation cleanup applies the same ceiling, so the two cannot
+disagree. The limit is the stricter of `-x` and the method's own 50% ceiling: `-x 5` delivers nothing
+above 5% contaminated, and `-x 60` does not relax past 50. Completeness is the threshold this method
+does not apply; to gate the delivered bins on `-c` as well, use `--consolidator strict-refiner`, or
+filter the stats table.
+
+**The published arms were measured with the 50% ceiling alone in force**, with no `-x` narrowing it,
+so a run at a strict `-x` delivers fewer bins than the tables below and in
+[Benchmarks](benchmarks.md#the-refiner) show. Those numbers are measurements and are
+not restated for the shipped limit; read them as the method's recall at its own ceiling.
+
+**What the change is based on.** Nine arms were scored in one AMBER run per cohort against one gold
+standard on the four CAMI cohorts, counting distinct genomes recovered rather than bins
+([Benchmarks](benchmarks.md#the-refiner)). At the shipped setting, with `--max-recall` off, the
+method recovers more distinct genomes at both 90/5 and 70/10 than Binette, DAS Tool, MAGScoT, UniteM
+and each of the three input binners on three of the four cohorts; on CAMI2 skin it is one
+near-complete genome behind the best competing arm and ahead of all of them at the high-quality
+tier. Its near-complete bin count equals its near-complete genome count on all four cohorts, so no
+clean bin it delivers duplicates a genome it already recovered. That is why this setting ships and
+`--max-recall` does not: it recovers 7 to 11 more near-complete genomes per cohort and takes total
+bins per near-complete genome to 2.3-4.8x.
+
+**Three caveats travel with the refiner.**
+
+- The method as measured also carried a marker-gene contamination term, from duplicated single-copy
+  markers and weighted separately from CheckM2's. Nothing in MetaWrap2 computes marker genes for
+  candidate bins, so what ships is the CheckM2-only variant of the measured method. The API keeps
+  the marker term, so a caller that supplies it reproduces the measured configuration.
+- On real datasets, where there is no gold standard and clean MAGs are counted per bin, the
+  advantage largely disappears once the method's own output is dereplicated, and it loses
+  high-quality MAGs on two of the four datasets. Run `dereplicate` on its output if one bin per
+  genome is what you want.
+- It has never been scored against `--consolidator strict-refiner` through one gold standard. The
+  table says it beats every competing tool that could be put through the same gold standard; it does
+  not yet say what it does against the method it replaces. The `consolidator` comparison
+  (`metawrap2 benchmark run <dataset> consolidator`) now has an arm for each method, which is how
+  that cell gets filled.
+
+| flag | default | what it does |
+|---|---|---|
+| `--consolidator refiner` | the default | selects by score and sequence novelty instead of by `-c`/`-x` gating |
+| `--max-covered F` | 0.20 | largest share of a candidate's base pairs that may already be covered before it is passed over |
+| `--max-recall` | off | also keep a high-quality candidate whose coverers are dirtier, the signature of a chimera that absorbed a clean genome; recovers 7 to 11 more near-complete genomes per CAMI cohort and takes total bins per near-complete genome to 2.3-4.8x |
+| `--min-bin-length BP` | 500000 | smallest bin kept, applied to the chosen set and never to the pool |
+
+The refiner's three flags are refused with `--consolidator strict-refiner`, `--consolidator dastool`
+and `--mw1-refinement` rather than ignored, and `--contamination-weight` and
+`--near-threshold-margin` are refused with the refiner for the same reason; each message names the
+method to use instead.
+
 `--preset {default,deep,exhaustive}` picks a binner set. `deep` adds COMEBin and trains it and
 SemiBin2 on a GPU (`--device cuda` unless `--device` is given); on a CPU COMEBin costs about 33x
 more per training epoch ([Benchmarks](benchmarks.md#3-end-to-end-pipelines)). `gpu` and `slow` are
@@ -168,7 +282,7 @@ The message is printed once, after `--device auto` has resolved, so it also cove
 named without a preset. SemiBin2 and VAMB have no such message: their CPU runs cost hours.
 
 A preset never overrides a binner you named. On real per-sample assemblies the tiers are closer
-together; end to end, `default` gives 53 clean MAGs against metaWRAP 1's 48 for 43.8 CPU-hours
+together; end to end, `default` gives 53 clean MAGs against MetaWrap1's 48 for 43.8 CPU-hours
 against 52.5, and `deep` 60 against COMEBin alone's 57. See [Benchmarks](benchmarks.md#5-binning) for both
 designs and the choice of third binner.
 
@@ -223,7 +337,7 @@ Other options:
   `metawrap2 --gpu-strict` or `[limits] gpu_strict = true`.
 - `--min-identity PERCENT` - minimum alignment identity for a read to count toward depth (default
   90). `jgi_summarize_bam_contig_depths` uses 97, which on CAMI2 GI discards half the mapped bases.
-  `--min-identity 97` reproduces a jgi table (for comparison with metaWRAP 1 or metaBAT2's published
+  `--min-identity 97` reproduces a jgi table (for comparison with MetaWrap1 or metaBAT2's published
   validation); `0` disables the filter. One set of alignments, metaBAT2 on each table:
 
   | floor | mean depth | bins | AMBER F1 | purity | HQ | clean HQ |
@@ -298,21 +412,28 @@ group's assembly:
 
 | grouping | groups | peak RSS | clean HQ MAGs | clean NC MAGs |
 |---|---:|---:|---:|---:|
-| `--grouper anneal` (default) | 5 | 19.3 GB | 89 | 45 |
+| the default | 5 | 27.2 GB | 113 | 55 |
+| the default | 2 | 41.5 GB | 110 | 42 |
+| the default | 10 | 31.4 GB | 103 | 48 |
+| `--grouper anneal -k 5` | 5 | 19.3 GB | 89 | 45 |
 | MAGNETO, its best arm | 2 | 28.1 GB | 82 | 30 |
 | `--grouper linkage -k 2` | 2 | 29.8 GB | 82 | 33 |
 | MAGNETO at the same k | 5 | 17.5 GB | 73 | 34 |
 | `--grouper linkage -k 10` | 10 | 8.5 GB | 67 | 36 |
+| MAGNETO at the same k | 10 | 8.5 GB | 57 | 27 |
 | random partition, 3 seeds | 5 | 8.8-9.6 GB | 50, 52, 50 | 20-27 |
-| one assembly per sample | 50 | 1.8 GB | 22 | 13 |
+| one assembly per sample | 50 | | 22 | 13 |
 
 Assembly CPU-hours are flat across every arm (38 to 57, plus 11 to 15 for binning and scoring),
 because the total input is fixed however it is partitioned. Grouping spends memory, not CPU.
 
-This is an intermediate result. Every method decision above was made on this one cohort, whose 50
-runs come from only 18 donors, so grouping by similarity partly means grouping by donor, and the
-held-out cohort has not reported yet. The full set of 17 arms, the effect of dereplication on the
-ranking and the rest of the caveats are in
+Every method decision above was made on this one cohort, whose 50 runs come from only 18 donors, so
+grouping by similarity partly means grouping by donor. Three further cohorts have since reported,
+including two with a gold standard and one real cohort with no replicate structure, and they are
+what the comparisons now rest on: at a matched memory budget this grouping leads every competing arm
+by 5 to 103 genomes or ties it, several apparent margins turn out to be one partition scored twice,
+and a margin of 4 genomes or fewer is run-to-run noise. Those tables, the matched-k results, the
+effect of dereplication on the ranking and the rest of the caveats are in
 [Benchmarks](benchmarks.md#4-co-assembly-grouping-for-cohorts).
 
 - `--grouper anneal` (default) - maximises the objective by simulated annealing and by plain hill
@@ -427,11 +548,17 @@ metawrap2 bin_refinement -o BIN_REFINEMENT -t 32 -c 70 -x 10 \
 
 - `-b/--bin-sets DIR1,DIR2,...` - the bin sets, as folders of bins from the same assembly:
   comma-separated, or `-b` repeated once per folder. The order names them `binsA`, `binsB` and so
-  on. The default consolidator and `dastool` take any number of sets, `--mw1-refinement` 2 to 6. A
+  on. Both built-in consolidators and `dastool` take any number of sets, `--mw1-refinement` 2 to 6. A
   single set is not consolidated, and `-c`/`-x` are applied to it. A folder whose name contains a
   comma can be given with `-b` on its own.
-- `-c`/`-x` - minimum completeness and maximum contamination (default 70 and 10). With the default
-  consolidator they are the target it selects for, not a filter applied to its output: a run at
+- `-c`/`-x` - minimum completeness and maximum contamination (default 70 and 10). What they do
+  depends on the consolidator, and they always name the output directory (`metawrap_<c>_<x>_bins`).
+  Under the default, `refiner`, `-c` is not applied at all, so the delivered set holds bins below
+  it; filter the stats table, or run `--consolidator strict-refiner`, if you need every delivered bin
+  to meet `-c`. `-x` is honoured, as a ceiling on the chosen set, at the stricter of `-x` and the
+  method's own 50%. `metawrap2 run` passes only the bins meeting both on to the steps after
+  refinement ([Usage](usage.md#what-the-pipeline-passes-on)).
+  Under `strict-refiner` they are the target it selects for, not a filter applied to its output: a run at
   `-c 90 -x 5` chooses different versions of the bins from a run at 70/10. For near-complete
   genomes, run with `-c 90 -x 5` instead of filtering a 70/10 run. This gave more clean VHQ MAGs
   (≥90%, ≤5%, passes GUNC) than the 70/10 run on all six benchmark datasets: 153 against 143 on a
@@ -439,7 +566,16 @@ metawrap2 bin_refinement -o BIN_REFINEMENT -t 32 -c 70 -x 10 \
   ([Benchmarks](benchmarks.md#consolidators)). With `--consolidator dastool`, DAS Tool does not
   receive them; they filter the consolidated set after it is re-scored.
 - `--consolidator` - how the sets are combined:
-    - `metawrap2` (default) adds unions and differences of overlapping input bins to the
+    - `refiner` (default) builds the same candidate pool as `strict-refiner` and selects from it
+      without a completeness gate, ranking on CheckM2 completeness minus a weighted CheckM2
+      contamination term and admitting a candidate only while most of its sequence is still novel
+      against the bins already kept. It emits more bins than `strict-refiner`, including bins below
+      `-c`, and recovers more distinct genomes against the CAMI gold standards. The measurement,
+      the three caveats that travel with it and its three flags are described above, and
+      the tables are in [Benchmarks](benchmarks.md#the-refiner). `coverage`, `default` and
+      `--coverage-consolidator` are older spellings of it, still accepted. Needs no `-a` and no
+      extra env.
+    - `strict-refiner` (the default in 2.1.6) adds unions and differences of overlapping input bins to the
       Binning_refiner intersections. Two input bins are linked when they share contigs; for each
       group of bins all linked to each other (a clique) it builds their union and the difference of
       each bin and the others. Every candidate is scored with CheckM2, and candidates are picked from
@@ -450,29 +586,31 @@ metawrap2 bin_refinement -o BIN_REFINEMENT -t 32 -c 70 -x 10 \
       `bins_candidates_union` and `bins_candidates_difference`; the candidate pool is in
       `work_files/consolidation_pool.json`, and which candidate became each final bin in
       `work_files/consolidated_bins.tsv`. On the consolidator benchmark it recovered 267 clean HQ
-      MAGs against 230 for metaWRAP 1.3.0 and 260 for Binette on the Hadza sample, and 115 against
+      MAGs against 230 for MetaWrap1 and 260 for Binette on the Hadza sample, and 115 against
       99 and 104 on the faecal-transplant series. On CAMI2 it used 26.7-51.7 CPU-hours, less than
-      metaWRAP 1.3.0 (48.6-72.9) and 12-17x Binette (2.2-3.1), which scores candidates in process
+      MetaWrap1 (48.6-72.9) and 12-17x Binette (2.2-3.1), which scores candidates in process
       ([Benchmarks](benchmarks.md#consolidators)).
     - `dastool` scores input bins once on single-copy genes and aggregates in one pass. Needs
       `-a/--assembly` and its own env (`metawrap2 install-env binqc`; no database).
       `--dastool-score` is its quality floor (default 0.5); `work_files/dastool_bin_names.tsv` maps
       renumbered bins to DAS_Tool's names, which show the input set.
 
-  Both share the plots, layout and GUNC. The `consolidator` comparison
-  (`metawrap2 benchmark run cami2_gi consolidator`) prefers DAS_Tool, which is 7× cheaper, on a
-  tie. See [Benchmarks](benchmarks.md#7-refinement).
-- `--mw1-refinement` - metaWRAP 1's method, the default up to 2.1.5. Binning_refiner hybridises
+  All of them share the plots, layout and GUNC; the post-consolidation cut follows the method. The
+  `consolidator` comparison (`metawrap2 benchmark run cami2_gi consolidator`) prefers DAS_Tool,
+  which is 7× cheaper, on a tie between `strict-refiner` and MetaWrap1's method; it now carries a
+  `refiner` arm as well, which has not been run. See [Benchmarks](benchmarks.md#7-refinement).
+- `--mw1-refinement` - MetaWrap1's method, the default up to 2.1.5. Binning_refiner hybridises
   every combination of the input sets, CheckM2 scores each of the 2^n-1 hybrid sets, and the sets
   are consolidated two at a time: for each bin, the best-scoring version among the bins sharing at
   least 80% of its length is kept. Every output bin is an input bin or an intersection of input
-  bins. With `--checkm1` it returns the same bins as metaWRAP 1.3.0's `bin_refinement`.
+  bins. With `--checkm1` it returns the same bins as MetaWrap1's `bin_refinement`.
   `--skip-checkm`, `--skip-refinement`, `--skip-consolidation` and the `--refine-combinations`,
   `--keep-ambiguous` and `--remove-ambiguous` options belong to this method; given without
   `--consolidator`, they run it.
-- `--contamination-weight W` - the weight in the default consolidator's selection score
+- `--contamination-weight W` - the weight in `--consolidator strict-refiner`'s selection score
   completeness − W × contamination (default 5). Higher values favour cleaner, less complete bins.
-  Not used by `--mw1-refinement` or `dastool`.
+  It belongs to that method and is refused with every other, including the refiner, each of which
+  ranks on its own terms.
 - `--skip-gunc` - GUNC scores the final bins for chimerism and adds `gunc_css`/`gunc_pass` to their
   `.stats.tsv`; bins are annotated, never dropped. Skipping avoids its 6.7 GB database and 3.20
   CPU-hours on a 60-bin set (~32% on top of refinement). On the `metabat2_concoct` arm, 4 of 60 final

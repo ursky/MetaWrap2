@@ -142,7 +142,10 @@ def test_binning_and_refinement_and_dereplication_are_keyed_by_group(tmp_path):
     # One -b per group, not per sample, so one organism recovered twice is collapsed once.
     assert derep.count("-b") == 2
     for group in ("G00", "G01"):
-        assert layout.sample_refined_bins(group, comp, cont) in derep
+        # Each group's refined set gated on -c/-x, which is what the steps after refinement read
+        # (driver.gate_refined_bins); the module's own folder keeps the full set.
+        assert layout.sample_passing_bins(group, comp, cont) in derep
+        assert layout.sample_refined_bins(group, comp, cont) not in derep
 
 
 def test_an_ungrouped_cohort_plans_exactly_what_it_planned_before(tmp_path):

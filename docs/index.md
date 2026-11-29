@@ -6,16 +6,17 @@ quantification and classification, and genome annotation: functional and pathway
 resistance and virulence genes, viruses, strains, pangenomes, phylogenies and differential
 abundance. Each module runs on its own.
 
-MetaWrap2 succeeds metaWRAP. Its first release reproduced metaWRAP's pipeline with the same
+MetaWrap2 succeeds MetaWrap1. Its first release reproduced MetaWrap1's pipeline with the same
 algorithms, tools and thresholds, so existing analyses could be migrated and checked against it.
 Golden tests still pin that baseline. Six defaults have since changed, each based on a benchmark.
-The default configuration recovers more near-complete bins than metaWRAP 1 on the three CAMI2 sites
+The default configuration recovers more near-complete bins than MetaWrap1 on the three CAMI2 sites
 and more clean MAGs on all four real datasets, but fewer near-complete bins on the CAMI3 toy dataset
 and on the three-sample real dataset. `--preset deep` recovers more on every dataset. On the CAMI
-gold assemblies and the 50-sample gut and 36-sample water datasets, the metaWRAP 1 arm is metaWRAP
+gold assemblies and the 50-sample gut and 36-sample water datasets, the MetaWrap1 arm is MetaWrap1
 1.3.0's refinement of metaBAT2, MaxBin2 and CONCOCT bins made through MetaWrap2. Except for
 `--preset deep` on the one- and three-sample gut datasets, MetaWrap2 was measured with the 2.1.5
-bin consolidator, now `--mw1-refinement`.
+bin consolidator, now `--mw1-refinement`. The current default is `--consolidator refiner`, which no
+cell above was measured with ([Benchmarks](benchmarks.md#the-refiner)).
 
 Against four other end-to-end pipelines on six datasets, each arm assembling the same reads,
 MetaWrap2 2.1.2 recovered the most clean high-quality MAGs on all six and had the lowest share of
@@ -54,4 +55,4 @@ near-complete MAGs on four of six
 - `metawrap2 doctor` checks each module's environment, tools and databases. `--fix` rebuilds what
   is broken.
 
-Bins are named `bin_001.fasta` and statistics tables `*.stats.tsv`. The contents match metaWRAP's.
+Bins are named `bin_001.fasta` and statistics tables `*.stats.tsv`. The contents match MetaWrap1's.

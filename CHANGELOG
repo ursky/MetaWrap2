@@ -1,3 +1,115 @@
+MetaWrap2 v=2.1.8
+	A new default consolidator for bin_refinement that applies no completeness gate to the candidate
+		pool, a near-threshold margin for the gated method, -x honoured as a ceiling on the new
+		method's delivered bins, a gated bin set for every step after refinement, one conda
+		activation per tool call instead of two, and the co-assembly grouping benchmark finished
+		over four cohorts.
+	Changed default - bin_refinement consolidates with --consolidator refiner
+		The method up to 2.1.7, now --consolidator strict-refiner, gates the candidate pool on -c/-x
+			before selecting, so a union or difference that would be the most complete version of a
+			genome is discarded when the estimator puts it under -c. The refiner builds the same pool,
+			applies no completeness gate, ranks on CheckM2 completeness minus a weighted CheckM2
+			contamination term, and admits a candidate only while most of its sequence is still novel
+			against the bins already kept (--max-covered, default 0.20). Its chosen set, never the pool,
+			is then pruned on size and contamination.
+		Scored by AMBER 2.0.7 against one gold standard per cohort, counting distinct genomes at
+			90/5 and 70/10: CAMI2 gastrointestinal 183/204, oral 284/322, skin 227/274, CAMI3 toy
+			254/317. More than DAS Tool, Binette, MAGScoT, UniteM and each input binner at both tiers
+			on three cohorts, and at 70/10 on CAMI2 skin, where Binette leads by one near-complete
+			genome (228). It emits 1.4 to 3.6 bins per near-complete genome against 1.1 to 1.5 for DAS
+			Tool, Binette and MAGScoT, so dereplicate is worth running after it on a cohort.
+		The gated method at 90/5 does not share that gold standard, so the comparison is with competing
+			tools and not with the method being replaced. Every arm was measured with a marker-gene
+			contamination term MetaWrap2 does not compute, so what ships is the CheckM2-only part of the
+			method. --consolidator strict-refiner keeps the older behaviour exactly.
+	Changed default - -x is a ceiling on the refiner's delivered bins
+		The method prunes its chosen set at its own 50% contamination ceiling; a run now gets the
+			stricter of that and -x, so -c 90 -x 5 delivers bins at or below 5% rather than up to 50%,
+			and a strict run delivers fewer bins than the published tables, which were measured with
+			the method's own ceiling alone in force. -c is still not a gate under this method.
+	Changed default - steps after bin_refinement read a gated bin set
+		run and cohort write BIN_REFINEMENT/passing_<c>_<x>_bins beside the module's own output and
+			pass that folder downstream. Identical contents under the gated method; under the refiner
+			the module keeps the bins below -c that it chose deliberately while classification,
+			annotation and quantification see only bins meeting the run's thresholds. bin_refinement
+			run on its own is unchanged.
+	New - bin_refinement --near-threshold-margin C,X
+		With --consolidator strict-refiner, also keeps candidates up to C points less complete and X
+			points more contaminated than -c/-x ask for. Bins meeting -c/-x are chosen first and that
+			set is unchanged; the extra bins use only contigs none of them claimed. Every delivered bin
+			carries a tier column (requested or near_threshold) in the stats table.
+		10,0 is the measured recommendation. Widening -x as well adds mostly genuinely dirty bins,
+			because the contamination the estimator under-reports is the contamination it cannot see.
+			Off by default, since turning it on changes which genomes a run recovers.
+	New - bin_refinement --max-covered, --min-bin-length, --max-recall
+		--max-covered (0.20) is the largest fraction of a candidate's base pairs that may already be
+			covered by kept bins before it is passed over. It replaces pairwise containment, which
+			normalises by the smaller of two bins and cannot see sequence shared with several kept bins
+			at once.
+		--min-bin-length (500 kb) is the smallest bin kept in the chosen set, applied after selection
+			and never to the pool; lower it for genuinely small genomes, since the rest of
+			bin_refinement keeps candidates from 200 kb.
+		--max-recall also keeps a candidate that is itself high quality when the bins covering it are
+			more contaminated, the signature of a chimera that has absorbed a clean genome: 7 to 11 more
+			near-complete genomes per CAMI cohort, at 2.3 to 4.8 total bins per near-complete genome, so
+			it is off by default.
+		All three are refused with the methods that have no novelty test rather than being ignored.
+	Changed - --consolidator takes refiner, strict-refiner and dastool
+		coverage, default, metawrap2, strict, hybrid and metawrap are still accepted and resolve as
+			before, so no existing command changes meaning; they are not listed in --help.
+			--mw1-refinement still selects metaWRAP 1's method. The names say what each method does
+			rather than which release it shipped in, and default is left to mean the binning preset.
+	Changed - one conda activation per tool call instead of two
+		CommandRunner.in_env() runs a tool's own binary when the environment holds it, with that
+			environment's bin first on PATH and CONDA_PREFIX set, and falls back to the environment
+			manager otherwise. The PATH and CONDA_PREFIX are what make this safe for tools that shell
+			out to another tool inside their own environment (CheckM2 to diamond, GTDB-Tk to prodigal).
+			Provenance records and --dry-run keep the portable run -n form.
+		A cost change and not a fix: a run that appeared to hang on the environment manager was
+			investigated and the cause was one work directory killed and restarted repeatedly.
+	Fixed - a consolidation that chooses nothing now stops instead of writing an empty result
+		A bin count of zero cannot be told apart from a sample that holds no recoverable genome, it
+			exits 0, and every consumer reads the count rather than the exit code. Two mechanisms
+			reached that state with nothing else visibly wrong: a scorer that wrote no usable rows,
+			which leaves every candidate unscored and the selection with nothing to rank, and an
+			assembly whose contig names do not match the bin sets, which gives every candidate a
+			length of zero so the minimum-size prune empties the chosen set.
+		Both now refuse the run and name which of the two it is, with the candidate count, the number
+			scored and the limits that applied. Scoped to --consolidator refiner: the gated methods take
+			-c and -x as a gate, so an empty set there is the honest answer to a threshold nothing met
+			and they keep writing an empty final bin set.
+	Documentation - the co-assembly grouping benchmark, finished
+		Four cohorts, 119 arms, 17,101 CPU-hours. Comparisons at an unmatched group count are gone,
+			because a lopsided and a balanced partition at the same group count can differ fourfold in
+			peak memory; arms are compared at a matched group count or a matched memory budget, and the
+			matched-memory table states that it is a band (this work at or below the competitor's peak
+			on 11 of 22 pairs, above by up to 11.7% on the rest, one pairing unanswerable).
+		A margin of 4 distinct genomes or fewer is not a result: four independent pipeline runs of one
+			identical partition returned 127, 128, 129 and 131.
+		Two claims withdrawn. On the designed cohort at 4 groups the annealed partition, the published
+			competitor at its paper's distance, the designed optimum and Ward linkage are one partition
+			byte for byte, so the search neither beats the designed optimum nor leads the competitor
+			there; and the frontier is now stated as measured, with ties at lower memory and no arm of
+			this work below 6.1 GB, rather than as a lead at every memory level.
+		One competitor's gut-cohort arm measures a precondition and not the tool: its marker window
+			needs an open reading frame of at least 72 nt in one read, and 21 of the 50 samples are
+			44 bp, so it was blind to 42% of the cohort.
+	Documentation - the refiner, the tier column, and two limitations
+		Benchmarks section 7 gains the one-gold-standard table, what each setting was measured to do,
+			the eight approaches tried and rejected, the GUNC pass rates of the method's own output
+			(65.9% to 88.1% over four datasets), its cost and what the shipped flag omits. Modules
+			documents the tier column, the refiner's flag table and the contract that -c is not a gate.
+			Usage reports 113 clean MAGs on the 50-sample gut cohort rather than 89, the best arm at
+			each group count rather than one arm's series.
+		Two limitations added. CheckM2's completeness tracks truth and its contamination does not: 864
+			bins read more than 20 points below their true contamination and none above it, and 818 of
+			3,500 bins it calls clean are in truth more than 20% dirty, of which GUNC catches 33 of 359
+			truly chimeric bins. The second bounds the refiner's claim to the nine arms that share a
+			gold standard.
+		Usage records that bin_refinement reads bins ending .fa or .fasta and always writes .fasta, so
+			a wrapper globbing *.fa over an output folder finds nothing for a run that delivered
+			hundreds, with two ways to count a delivered set correctly.
+
 MetaWrap2 v=2.1.7
 	Co-assembly grouping for cohorts, a binning preset that runs every binner, a comparison with four
 		other end-to-end metagenomics pipelines on six datasets, a correction to the claim that

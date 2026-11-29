@@ -15,7 +15,7 @@ pre-refinement bins have taxonomy.
 fraction (0.412), not a percentage. Three genomes:
 
 * `bin_001` is ordinary.
-* `bin.2` is the metaWRAP-era spelling that `os.path.splitext` turns into `bin`. Its contamination
+* `bin.2` is the MetaWrap1-era spelling that `os.path.splitext` turns into `bin`. Its contamination
   is a measured `0.0`, which must appear in the table as `0.0`.
 * `bin_003` has empty completeness and contamination: CheckM wrote the row but did not score it.
   The file tests a blank and a `0.0` in the same column.

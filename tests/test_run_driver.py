@@ -178,9 +178,9 @@ def test_refinement_inputs_follow_the_selected_binners(tmp_path):
 
 
 def test_the_default_binners_are_the_pair_the_benchmark_chose():
-    """The default is metaBAT2+SemiBin2, chosen on cami2_gi 2026-10-09 against metaWRAP 1.
+    """The default is metaBAT2+SemiBin2, chosen on cami2_gi 2026-10-09 against MetaWrap1.
 
-    53 clean high-quality MAGs against metaWRAP 1's 48, for 43.8 CPU-hours against 52.5, the first
+    53 clean high-quality MAGs against MetaWrap1's 48, for 43.8 CPU-hours against 52.5, the first
     configuration measured to beat the baseline on both. The previous default, metaBAT2+MaxBin2,
     gave 41 for 13.8 CPU-hours and was chosen on quality per cost.
 

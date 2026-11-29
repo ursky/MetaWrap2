@@ -13,7 +13,7 @@ metawrap2 score -t 32 -o SCORED --checkm1 published_mags/
 ## Purpose
 
 Use `score` to compare bin sets from different pipelines or publications with one scorer.
-metaWRAP 1 refines with CheckM1 and MetaWrap2 with CheckM2, and the two disagree most in the
+MetaWrap1 refines with CheckM1 and MetaWrap2 with CheckM2, and the two disagree most in the
 high-completeness tail, where the 90/5 near-complete line sits. Bin sets that carry their own
 pipelines' scores cannot be compared on near-complete counts. `score` rescores every bin set with
 one tool, conda env and database.
@@ -50,8 +50,8 @@ from its own row.
 
 `-x` is the FASTA extension here, as in CheckM, GUNC and GTDB-Tk, and not the contamination ceiling
 as in `bin_refinement`. `-c` means completeness in both commands. The contamination ceiling has only
-the long form, `--contamination`. metaWRAP 1 writes `.fa` and MetaWrap2 writes `.fasta`, so pass
-`-x .fa` for metaWRAP 1 bin sets. A number after `-x` (`-x 10`) is refused with a pointer to
+the long form, `--contamination`. MetaWrap1 writes `.fa` and MetaWrap2 writes `.fasta`, so pass
+`-x .fa` for MetaWrap1 bin sets. A number after `-x` (`-x 10`) is refused with a pointer to
 `--contamination`.
 
 When no input directory holds a genome with the extension, `score` warns for each one and exits 1

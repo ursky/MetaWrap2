@@ -6,16 +6,16 @@
 ![Python](https://img.shields.io/badge/python-3.10%E2%80%933.14-blue)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
-MetaWrap2 is the successor to the widely used and cited [metaWRAP](https://github.com/bxlab/metaWRAP) metagenomics data analysis pipeline. It is completely new software, with a modern Python implementation, automated installation, provenance tracking, and many more user-friendly features. It keeps and modernizes metaWRAP's main modules while also adding learned binners, chimera filtering, cohort-scale workflows and in-depth hierarchical functional annotation. The MetaWrap2 pipeline not only represents the state-of-the-art for recovering and post-processing metagenome-assembled genomes (MAGs) from Illumina short reads, but it also goes further, bringing functional and taxonomic insights and cross-sample analysis for microbiome research projects.
+MetaWrap2 is the successor to the widely used and cited [MetaWrap1](https://github.com/bxlab/metaWRAP) metagenomics data analysis pipeline. It is completely new software, with a modern Python implementation, automated installation, provenance tracking, and many more user-friendly features. It keeps and modernizes MetaWrap1's main modules while also adding learned binners, chimera filtering, cohort-scale workflows and in-depth hierarchical functional annotation. The MetaWrap2 pipeline not only represents the state-of-the-art for recovering and post-processing metagenome-assembled genomes (MAGs) from Illumina short reads, but it also goes further, bringing functional and taxonomic insights and cross-sample analysis for microbiome research projects.
 
 ![MetaWrap2 modules](docs/figures/metawrap2_overview.png)
 
 ## Why MetaWrap2
 
-- **More genomes.** `--preset deep` recovers more near-complete genomes than metaWRAP 1 on every
+- **More genomes.** `--preset deep` recovers more near-complete genomes than MetaWrap1 on every
   dataset tested: 23% to 95% more on CAMI2 and CAMI3, and 8% to 69% more clean MAGs on four real
   datasets.
-- **Faster.** On the metaWRAP 1 paper's own gut samples the default recovers 17% more clean genomes
+- **Faster.** On the MetaWrap1 paper's own gut samples the default recovers 17% more clean genomes
   in 1.5 hours instead of 36.5 hours. These speed gains become even more prominent with large samples or multi-sample co-assemblies.
 - **Cleaner bins.** Every final bin is checked for chimeras with GUNC and tagged with its MIMAG
   quality tier. Bins are scored with CheckM2 by default.
@@ -66,34 +66,37 @@ on the catalogue, the bins or the assemblies.
 
 Each pipeline bins the dataset's gold assembly, and AMBER compares every bin with the known
 contig-to-genome answer, so completeness and contamination are measured instead of estimated.
-The metaWRAP 1 bars are metaWRAP 1.3.0's refinement of metaBAT2, MaxBin2 and CONCOCT bins made
+The MetaWrap1 bars are MetaWrap1's refinement of metaBAT2, MaxBin2 and CONCOCT bins made
 through MetaWrap2.
 
 ![Synthetic communities: CAMI2 and CAMI3](docs/figures/synthetic_benchmarks.png)
 
 ### Real samples
 
-Four datasets: the metaWRAP 1 paper's 50 gut and 36 water samples, one deeply sequenced gut
+Four datasets: the MetaWrap1 paper's 50 gut and 36 water samples, one deeply sequenced gut
 sample (Hadza) and a three-sample faecal-transplant series. Every final bin set is scored with
-CheckM2 and GUNC. On gut and water the metaWRAP 1 bars are metaWRAP 1.3.0's refinement of bins made
-through MetaWrap2; on the other two metaWRAP 1.3.0 ran its own binning and refinement.
+CheckM2 and GUNC. On gut and water the MetaWrap1 bars are MetaWrap1's refinement of bins made
+through MetaWrap2; on the other two MetaWrap1 ran its own binning and refinement.
 
 ![Real samples](docs/figures/real_samples_binning.png)
 
 A clean MAG is ≥70% complete, ≤10% contaminated and passes GUNC. Wall-clock time is binning plus
 refinement, with SemiBin2 and COMEBin on a GPU.
 
-The `deep` results on the single sample and the three-sample series use the 2.1.6 default
-consolidator: the same `deep` bin sets were consolidated again, and its extra refinement time is
-estimated from partly cached runs. The other results, and the CAMI results, were measured with the
-2.1.5 consolidator, now `--mw1-refinement`. The consolidator comparison is in
-[Benchmarks](docs/benchmarks.md#consolidators).
+The `deep` results on the single sample and the three-sample series use the consolidator that was
+the default in 2.1.6 and 2.1.7, now `--consolidator strict-refiner`: the same `deep` bin sets were
+consolidated again, and its extra refinement time is estimated from partly cached runs. The other
+results, and the CAMI results, were measured with the 2.1.5 consolidator, now `--mw1-refinement`.
+None of them use `--consolidator refiner`, the default from 2.1.8, which has not been run end to
+end on these datasets. The consolidator comparison is in
+[Benchmarks](docs/benchmarks.md#consolidators), and the refiner's own measurements are in
+[Benchmarks](docs/benchmarks.md#the-refiner).
 
-- The default is faster than metaWRAP 1 everywhere and recovers more genomes on CAMI2 and on all
+- The default is faster than MetaWrap1 everywhere and recovers more genomes on CAMI2 and on all
   four real datasets. It recovers fewer near-complete bins on CAMI3 (161 against 175) and on the
   three-sample dataset (32 against 41 clean MAGs at ≥90% / ≤5%).
 - `deep` recovers the most on every dataset.
-- The margin is largest on a single sample: metaWRAP 1's binners rely on coverage across samples,
+- The margin is largest on a single sample: MetaWrap1's binners rely on coverage across samples,
   while SemiBin2 and COMEBin also learn from sequence composition.
 
 ### Other end-to-end pipelines
@@ -112,9 +115,15 @@ all four synthetic datasets. VEBA recovers more clean near-complete MAGs on four
 nf-core/mag and ATLAS each edge MetaWrap2 on AMBER purity on one dataset, within one standard error.
 MetaWrap2 used the most CPU of any arm, mostly binning and almost all of that COMEBin on CPU;
 removing COMEBin brings it to VEBA's cost, and nf-core/mag is the most expensive per dataset. The
-MetaWrap2 arm ran 2.1.2, which consolidates with the metaWRAP method (now `--mw1-refinement`); the
-same bin sets re-consolidated with the current default gain 3 and 9 clean HQ MAGs on the two real
-datasets, tie on CAMI3 toy and lose 1 to 2 on each CAMI2 site. Tables, cost per stage and the capability matrix
+MetaWrap2 arm ran 2.1.2, which consolidates with the MetaWrap1 method (now `--mw1-refinement`); the
+same bin sets re-consolidated with `--consolidator strict-refiner`, the default in 2.1.6, gain 3 and
+9 clean HQ MAGs on the two real datasets, tie on CAMI3 toy and lose 1 to 2 on each CAMI2 site. The
+default has since moved to `--consolidator refiner`, which is not an arm in that comparison. Given
+the same bin sets and scored against one gold standard per cohort, the refiner recovers more
+distinct genomes than DAS Tool, Binette, MAGScoT, UniteM and each input binner at both quality
+tiers on three of the four CAMI cohorts, and at the high-quality tier on the fourth, emitting 1.4
+to 3.6 bins per near-complete genome, so `dereplicate` is worth running after it on a cohort
+([Benchmarks](docs/benchmarks.md#the-refiner)). Tables, cost per stage and the capability matrix
 are in [Benchmarks](docs/benchmarks.md#3-end-to-end-pipelines).
 
 Methods, AMBER F1 scores, results on each pipeline's own assemblies and the refinement speed-up
@@ -131,7 +140,7 @@ are in [docs/benchmarks.md](docs/benchmarks.md).
 | Genomes | `binning` | metaBAT2, MaxBin2, CONCOCT, SemiBin2, VAMB and COMEBin; long-read and multi-split modes |
 | | `group_samples` | Which samples of a cohort get co-assembled together, under a memory ceiling |
 | | `coverage` | One depth table across all samples of a cohort |
-| | `bin_refinement` | Combines several bin sets into a better one, joining bins split between binners, and checks for chimeras |
+| | `bin_refinement` | Combines several bin sets into a better one, joining bins split between binners, and checks for chimeras; selects by sequence novelty rather than by `-c`/`-x` gating, with the gated method still available as `--consolidator strict-refiner` |
 | | `reassemble_bins` | Reassembles each bin from its own reads |
 | | `dereplicate` | Collapses bins from many samples into one non-redundant catalogue |
 | | `quant_bins` | Bin abundance in each sample (sylph, salmon, CoverM or the depth table) |
@@ -184,8 +193,8 @@ Measured memory per step, GPU memory per binner and the full database table are 
 - [Usage](docs/usage.md): whole studies with `run` and `cohort`, resource limits, utilities
 - [Modules](docs/modules.md): every module's options
 - [Benchmarks](docs/benchmarks.md): every measurement behind the defaults
-- [Coming from metaWRAP 1](docs/metawrap1.md): changed defaults and how to restore each, file renames
-- [Release notes](releases/index.md): the current release is [2.1.7](releases/2.1.7.md)
+- [Coming from MetaWrap1](docs/metawrap1.md): changed defaults and how to restore each, file renames
+- [Release notes](releases/index.md): the current release is [2.1.8](releases/2.1.8.md)
 
 ## Help and contributing
 
@@ -200,7 +209,7 @@ MetaWrap2 is released under the [MIT License](LICENSE).
 MetaWrap2 is developed by [Gherman Uritskiy](https://www.linkedin.com/in/gherman-uritskiy-phd-978075b8/)
 and [Michael Schatz](http://schatz-lab.org/) (Johns Hopkins University).
 
-There is no MetaWrap2 paper yet. Until there is, please cite metaWRAP:
+There is no MetaWrap2 paper yet. Until there is, please cite MetaWrap1:
 Uritskiy GV, DiRuggiero J, Taylor J. *MetaWRAP — a flexible pipeline for genome-resolved metagenomic
 data analysis.* Microbiome (2018).
 [doi:10.1186/s40168-018-0541-1](https://microbiomejournal.biomedcentral.com/articles/10.1186/s40168-018-0541-1)

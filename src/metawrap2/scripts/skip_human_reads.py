@@ -1,6 +1,6 @@
 """Remove bmtagger-flagged host reads from a FASTQ file and keep the non-host reads.
 
-Ported from metaWRAP's ``skip_human_reads.py``. Given the bmtagger read-id list and the
+Ported from MetaWrap1's ``skip_human_reads.py``. Given the bmtagger read-id list and the
 original FASTQ, every read whose id is not in the list is written out. Reading is
 gz-transparent via :mod:`metawrap2.io.seqio`.
 

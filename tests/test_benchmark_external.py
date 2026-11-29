@@ -15,7 +15,7 @@ from metawrap2.benchmark.registry import Comparison, External, RegistryError, Va
 
 FIXTURES = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "benchmarks")
 
-#: One step, so a test can read the resolved argv without a shell. The metaWRAP 1 example at the
+#: One step, so a test can read the resolved argv without a shell. The MetaWrap1 example at the
 #: end of configurations.toml is two steps inside one ``bash -c``.
 MW1_COMMAND = "metawrap binning -o {output}/out -t {threads} -m {memory} -a {assembly} {reads}"
 
@@ -255,7 +255,7 @@ def test_an_external_arm_cannot_be_the_incumbent(tmp_path):
 
 
 def test_the_shipped_example_declaration_loads_when_uncommented(tmp_path):
-    """The commented-out metaWRAP 1.3.0 example in configurations.toml loads once uncommented.
+    """The commented-out MetaWrap1 example in configurations.toml loads once uncommented.
 
     The declaration starts at the example's `[[binner_set.variants]]` line.
     """
@@ -279,7 +279,7 @@ def test_the_shipped_example_declaration_loads_when_uncommented(tmp_path):
     assert arm.external.env == "metawrap-1.3.0"
     assert arm.external.version == "1.3.0"
     assert arm.external.bins == "refine/metawrap_70_10_bins"
-    # One `bash -c`, so the two metaWRAP steps are one measured process tree.
+    # One `bash -c`, so the two MetaWrap1 steps are one measured process tree.
     assert arm.external.command.startswith("bash -c")
     assert arm.external.placeholders == ("output", "threads", "assembly", "reads")
 
@@ -287,7 +287,7 @@ def test_the_shipped_example_declaration_loads_when_uncommented(tmp_path):
 def test_the_shipped_registry_has_no_live_external_arm():
     """The shipped registry declares no live external arm.
 
-    metaWRAP 1 needs an env this repository does not build.
+    MetaWrap1 needs an env this repository does not build.
     """
     comparisons = registry.load_configurations(os.path.join(FIXTURES, "configurations.toml"))
     live = [
@@ -438,13 +438,13 @@ def test_an_external_arm_that_wrote_no_bins_is_a_failed_arm_not_an_empty_row(tmp
 
 def test_a_version_that_cannot_be_read_stops_the_comparison_before_it_starts(tmp_path, monkeypatch):
     """``version_command`` is run in the env before any arm starts; no answer stops the run."""
-    answers = {"metawrap --version": "metaWRAP v=1.3.0\n"}
+    answers = {"metawrap --version": "MetaWrap1 v=1.3.0\n"}
     monkeypatch.setattr(
         runner_mod, "_capture_in_env", lambda _env, argv: answers.get(" ".join(argv), "")
     )
 
     probed = _external_variant(version="", version_command="metawrap --version")
-    assert runner_mod.external_version(probed) == "metaWRAP v=1.3.0"
+    assert runner_mod.external_version(probed) == "MetaWrap1 v=1.3.0"
     # A dry run does not probe, since the env may not be installed yet.
     assert runner_mod.external_version(probed, probe=False) == ""
 

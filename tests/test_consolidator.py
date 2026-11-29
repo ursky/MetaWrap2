@@ -1,7 +1,12 @@
-"""Tests for bin_refinement's default consolidator (metawrap2) and its algorithm in metawrap2.consolidation.
+"""Tests for bin_refinement's two built-in consolidators and their algorithms in metawrap2.consolidation.
 
-Also covers how --consolidator, --mw1-refinement and the options only metaWRAP 1's method uses
-select the method.
+``refiner`` is the default: no completeness gate, ranking on CheckM2 completeness minus a weighted
+CheckM2 contamination term, admission on novel sequence. ``strict-refiner`` is the method gated on
+-c/-x, the default up to 2.1.6, and is what --contamination-weight and --near-threshold-margin
+belong to; a test of those asks for it by name through `GATED`.
+
+Also covers how --consolidator, its older spellings, --coverage-consolidator, --mw1-refinement and
+the options only MetaWrap1's method uses select the method.
 
 The algorithm tests use small synthetic bins and made-up scores with a known right answer. The
 module tests run bin_refinement with CheckM replaced by a stand-in that scores a bin against the
@@ -525,6 +530,7 @@ def test_the_default_joins_two_halves_of_a_genome_that_mw1_refinement_cannot(tmp
         "completeness",
         "contamination",
         "score",
+        "tier",
         "candidate",
     ]
     assert [(r[0], r[1], r[2], r[3]) for r in rows[1:]] == [
@@ -544,7 +550,7 @@ def test_the_default_joins_two_halves_of_a_genome_that_mw1_refinement_cannot(tmp
     assert header[: len(checkm_mod.STATS_HEADER)] == list(checkm_mod.STATS_HEADER)
     assert [r[0] for r in body] == ["bin_001", "bin_002"] and body[0][1] == "100.00"
 
-    # --skip-refinement keeps the metaWRAP 1 run fast; its bins are still subsets of input bins.
+    # --skip-refinement keeps the MetaWrap1 run fast; its bins are still subsets of input bins.
     mw1 = _run(tmp_path / "mw1", ["--mw1-refinement", "--skip-refinement"])
     assert max(len(c) for c in _final_bins(mw1).values()) < len(GENOMES["g1"])
     assert _layout(out) == _layout(mw1)
@@ -561,12 +567,13 @@ def test_a_resumed_run_rescores_nothing_and_gives_the_same_bins(tmp_path, scored
 
 
 def test_the_weight_reaches_the_selection_and_the_record(tmp_path, scored_dirs):
-    out = _run(tmp_path, ["--contamination-weight", "2"])
+    """--contamination-weight belongs to the gated method, so the run asks for it by name."""
+    out = _run(tmp_path, ["--consolidator", "strict-refiner", "--contamination-weight", "2"])
     with open(os.path.join(out, "metawrap2.log")) as fh:
         assert "at contamination weight 2;" in fh.read()
     with open(os.path.join(out, "run_config.json")) as fh:
         text = fh.read()
-    assert '"contamination_weight": 2.0' in text and '"consolidator": "metawrap2"' in text
+    assert '"contamination_weight": 2.0' in text and '"consolidator": "strict-refiner"' in text
 
 
 def test_a_second_weight_reuses_every_score_from_the_shared_cache(tmp_path, monkeypatch):
@@ -588,10 +595,11 @@ def test_a_second_weight_reuses_every_score_from_the_shared_cache(tmp_path, monk
     monkeypatch.setattr(checkm_mod, "run_checkm", counting)
     monkeypatch.setattr(_common, "_require_env_manager", lambda env: None)
 
-    first = _run(tmp_path / "w5", ["--checkm-jobs", "3"])
+    gated = ["--consolidator", "strict-refiner"]
+    first = _run(tmp_path / "w5", [*gated, "--checkm-jobs", "3"])
     assert calls
     del calls[:]
-    second = _run(tmp_path / "w2", ["--contamination-weight", "2"])
+    second = _run(tmp_path / "w2", [*gated, "--contamination-weight", "2"])
     assert calls == [], "the pool is the same, so every candidate was scored by the first run"
     assert _final_bins(first) == _final_bins(second)
 
@@ -606,7 +614,7 @@ def _resolved(extra, capsys=None):
 
 def test_no_flag_gives_the_default_with_no_note(capsys):
     chosen, args, said = _resolved([], capsys)
-    assert chosen == "metawrap2" == bin_refinement.DEFAULT_CONSOLIDATOR
+    assert chosen == "refiner" == bin_refinement.DEFAULT_CONSOLIDATOR
     assert args.contamination_weight == CONTAMINATION_WEIGHT
     assert args.refine_combinations == bin_refinement.DEFAULT_COMBINATIONS
     assert "older name" not in said and "applies to" not in said
@@ -615,12 +623,30 @@ def test_no_flag_gives_the_default_with_no_note(capsys):
 @pytest.mark.parametrize(
     "extra, chosen, note",
     [
-        (["--consolidator", "metawrap2"], "metawrap2", None),
-        (["--consolidator", "hybrid"], "metawrap2", "older name; using --consolidator metawrap2"),
-        (["--consolidator", "metawrap"], "metawrap1", "older name; using --mw1-refinement"),
-        (["--mw1-refinement"], "metawrap1", None),
-        (["--consolidator", "metawrap", "--mw1-refinement"], "metawrap1", "older name"),
+        (["--consolidator", "refiner"], "refiner", None),
+        (["--consolidator", "strict-refiner"], "strict-refiner", None),
         (["--consolidator", "dastool"], "dastool", None),
+        (["--mw1-refinement"], "metawrap1", None),
+        # Every spelling these methods have had, each still accepted with a one-line note.
+        (["--consolidator", "coverage"], "refiner", "older name; using --consolidator refiner"),
+        (["--consolidator", "default"], "refiner", "older name; using --consolidator refiner"),
+        (
+            ["--consolidator", "metawrap2"],
+            "strict-refiner",
+            "older name; using --consolidator strict-refiner",
+        ),
+        (
+            ["--consolidator", "strict"],
+            "strict-refiner",
+            "older name; using --consolidator strict-refiner",
+        ),
+        (
+            ["--consolidator", "hybrid"],
+            "strict-refiner",
+            "older name; using --consolidator strict-refiner",
+        ),
+        (["--consolidator", "metawrap"], "metawrap1", "older name; using --mw1-refinement"),
+        (["--consolidator", "metawrap", "--mw1-refinement"], "metawrap1", "older name"),
     ],
 )
 def test_consolidator_names_and_aliases(capsys, extra, chosen, note):
@@ -630,6 +656,46 @@ def test_consolidator_names_and_aliases(capsys, extra, chosen, note):
         assert note in said
     else:
         assert "older name" not in said
+
+
+def test_every_alias_resolves_and_none_of_them_is_an_error(capsys):
+    """A published run request uses the old spellings, so each one has to keep running.
+
+    The table is read from the module rather than repeated here, so a new alias is covered by this
+    test the moment it is added.
+    """
+    for alias, method in bin_refinement.CONSOLIDATOR_ALIASES.items():
+        got, _args, _said = _resolved(["--consolidator", alias], capsys)
+        assert got == method, alias
+    assert set(bin_refinement.CONSOLIDATOR_ALIASES.values()) == {
+        bin_refinement.REFINER_CONSOLIDATOR,
+        bin_refinement.STRICT_CONSOLIDATOR,
+        bin_refinement.MW1_CONSOLIDATOR,
+    }
+
+
+def test_the_old_flag_spellings_parse_to_the_new_ones():
+    """The three renamed flags keep their former spellings, writing the same namespace."""
+    base = ["-o", "o", "-A", "a"]
+    old = bin_refinement._parse_args(
+        base
+        + ["--coverage-protect", "--coverage-max-covered", "0.5", "--coverage-min-length", "1000"]
+    )
+    new = bin_refinement._parse_args(
+        base + ["--max-recall", "--max-covered", "0.5", "--min-bin-length", "1000"]
+    )
+    assert (old.max_recall, old.max_covered, old.min_bin_length) == (True, 0.5, 1000)
+    assert (new.max_recall, new.max_covered, new.min_bin_length) == (
+        old.max_recall,
+        old.max_covered,
+        old.min_bin_length,
+    )
+    plain = bin_refinement._parse_args(base)
+    assert (plain.max_recall, plain.max_covered, plain.min_bin_length) == (
+        False,
+        0.20,
+        bin_refinement.REFINER_MIN_BIN_LENGTH,
+    )
 
 
 @pytest.mark.parametrize(
@@ -646,7 +712,7 @@ def test_consolidator_names_and_aliases(capsys, extra, chosen, note):
 def test_an_option_only_mw1_uses_falls_back_to_it_with_a_note(capsys, extra, flag):
     chosen, _args, said = _resolved(extra, capsys)
     assert chosen == bin_refinement.MW1_CONSOLIDATOR
-    assert "%s applies to metaWRAP 1's refinement, so this run uses it" % flag in said
+    assert "%s applies to MetaWrap1's refinement, so this run uses it" % flag in said
     # With --mw1-refinement given, there is nothing to say.
     chosen, _args, said = _resolved(extra + ["--mw1-refinement"], capsys)
     assert chosen == bin_refinement.MW1_CONSOLIDATOR and "applies to" not in said
@@ -655,12 +721,21 @@ def test_an_option_only_mw1_uses_falls_back_to_it_with_a_note(capsys, extra, fla
 @pytest.mark.parametrize(
     "extra, message",
     [
-        (["--consolidator", "metawrap2", "--skip-checkm"], "metawrap2 and --skip-checkm cannot"),
-        (["--consolidator", "hybrid", "--skip-refinement"], "metawrap2 and --skip-refinement"),
-        (["--consolidator", "metawrap2", "--keep-ambiguous"], "and --keep-ambiguous cannot"),
-        (["--consolidator", "metawrap2", "--refine-combinations", "all"], "--refine-combinations"),
+        (
+            ["--consolidator", "strict-refiner", "--skip-checkm"],
+            "strict-refiner and --skip-checkm cannot",
+        ),
+        (["--consolidator", "hybrid", "--skip-refinement"], "strict-refiner and --skip-refinement"),
+        (["--consolidator", "strict-refiner", "--keep-ambiguous"], "and --keep-ambiguous cannot"),
+        (
+            ["--consolidator", "strict-refiner", "--refine-combinations", "all"],
+            "--refine-combinations",
+        ),
         (["--mw1-refinement", "--consolidator", "dastool"], "--consolidator dastool cannot"),
-        (["--mw1-refinement", "--consolidator", "metawrap2"], "--consolidator metawrap2 cannot"),
+        (
+            ["--mw1-refinement", "--consolidator", "strict-refiner"],
+            "--consolidator strict-refiner cannot",
+        ),
         (
             ["--mw1-refinement", "--contamination-weight", "2"],
             "--contamination-weight cannot be used with --mw1-refinement",
@@ -686,8 +761,20 @@ def test_the_old_names_are_accepted_but_not_listed(capsys):
     with pytest.raises(SystemExit):
         bin_refinement._parse_args(["-h"])
     text = capsys.readouterr().out
-    assert "{metawrap2,dastool}" in text and "--mw1-refinement" in text
-    assert "hybrid" not in text.split("--consolidator", 1)[1].split("--mw1-refinement", 1)[0]
+    assert "{refiner,strict-refiner,dastool}" in text and "--mw1-refinement" in text
+    choices = text.split("--consolidator", 1)[1].split("--mw1-refinement", 1)[0]
+    for alias in bin_refinement.CONSOLIDATOR_ALIASES:
+        assert alias not in choices, alias
+    # The current spelling of each renamed flag is advertised; the former one is not.
+    for flag in ("--max-recall", "--max-covered", "--min-bin-length"):
+        assert flag in text, flag
+    for flag in (
+        "--coverage-consolidator",
+        "--coverage-protect",
+        "--coverage-max-covered",
+        "--coverage-min-length",
+    ):
+        assert flag not in text, flag
     with pytest.raises(SystemExit):
         bin_refinement._parse_args(["-o", "o", "-A", "a", "--consolidator", "nonsense"])
     assert "invalid choice" in capsys.readouterr().err
@@ -705,7 +792,7 @@ def test_dastool_still_needs_an_assembly_and_the_default_does_not(tmp_path, scor
 def test_a_mw1_run_cannot_be_resumed_with_the_default_and_the_reverse(
     tmp_path, scored_dirs, capsys
 ):
-    # A metaWRAP 1 run, including any run from before 2.1.6, is known by its finished
+    # A MetaWrap1 run, including any run from before 2.1.6, is known by its finished
     # Binning_refiner step and writes no consolidator file.
     from argparse import Namespace
 
@@ -716,10 +803,10 @@ def test_a_mw1_run_cannot_be_resumed_with_the_default_and_the_reverse(
     resumed = Checkpoint(old, resume=True)
     with pytest.raises(SystemExit):
         bin_refinement._check_resumed_consolidator(
-            old, Namespace(consolidator="metawrap2"), resumed
+            old, Namespace(consolidator="strict-refiner"), resumed
         )
     captured = capsys.readouterr()
-    assert "started with metaWRAP 1's refinement" in unbanner(captured.out + captured.err)
+    assert "started with MetaWrap1's refinement" in unbanner(captured.out + captured.err)
     bin_refinement._check_resumed_consolidator(old, Namespace(consolidator="metawrap1"), resumed)
     assert not os.path.exists(os.path.join(old, "work_files", bin_refinement.CONSOLIDATOR_FILE))
 
@@ -727,4 +814,669 @@ def test_a_mw1_run_cannot_be_resumed_with_the_default_and_the_reverse(
     with pytest.raises(SystemExit):
         _run(tmp_path / "new", ["--mw1-refinement"], resume=True)
     captured = capsys.readouterr()
-    assert "started with the default consolidator" in unbanner(captured.out + captured.err)
+    assert "started with --consolidator refiner" in unbanner(captured.out + captured.err)
+
+
+@pytest.mark.parametrize(
+    "recorded, resumes_as, refuses",
+    [
+        ("coverage", "refiner", "strict-refiner"),
+        ("metawrap2", "strict-refiner", "refiner"),
+        ("hybrid", "strict-refiner", "refiner"),
+        ("refiner", "refiner", "strict-refiner"),
+        ("strict-refiner", "strict-refiner", "refiner"),
+    ],
+)
+def test_a_run_recorded_under_an_older_name_still_resumes(
+    tmp_path, capsys, recorded, resumes_as, refuses
+):
+    """A run started before the rename recorded the name of the day; --resume maps it forward.
+
+    Without this, every run in flight at the rename would refuse to continue under its own method.
+    The mapping only renames: resuming as the other method is still refused.
+    """
+    from argparse import Namespace
+
+    from metawrap2.checkpoint import Checkpoint
+
+    out = str(tmp_path / recorded)
+    work = os.path.join(out, "work_files")
+    os.makedirs(work)
+    with open(os.path.join(work, bin_refinement.CONSOLIDATOR_FILE), "w") as fh:
+        fh.write(recorded + "\n")
+    Checkpoint(out, resume=False).done("candidate_pool")
+    resumed = Checkpoint(out, resume=True)
+
+    bin_refinement._check_resumed_consolidator(out, Namespace(consolidator=resumes_as), resumed)
+    with pytest.raises(SystemExit):
+        bin_refinement._check_resumed_consolidator(out, Namespace(consolidator=refuses), resumed)
+    said = unbanner(" ".join(capsys.readouterr()))
+    assert "was started with --consolidator %s" % resumes_as in said, said
+    # The file is left as the run wrote it, so it stays the record of what that run was.
+    with open(os.path.join(work, bin_refinement.CONSOLIDATOR_FILE)) as fh:
+        assert fh.read().strip() == recorded
+
+
+def _toy_pool():
+    """Four input bins over disjoint-ish contigs, with scores that straddle a 90/5 request."""
+    import metawrap2.consolidation as c
+
+    bins = {
+        "a": ["c1", "c2", "c3"],  # 95.0 / 1.0 -> meets 90/5
+        "b": ["c4", "c5"],  # 89.4 / 1.0 -> only inside a 10,5 margin
+        "c": ["c6"],  # 70.0 / 1.0 -> outside even the margin
+        "d": ["c7", "c8"],  # 92.0 / 7.0 -> only inside the margin, on contamination
+    }
+    pool = {}
+    for name, contigs in bins.items():
+        cand = c.Candidate(
+            contigs=frozenset(contigs), kind=c.ORIGINAL, parents=(name,), signature=name
+        )
+        pool[name] = cand
+    scores = {"a": (95.0, 1.0), "b": (89.4, 1.0), "c": (70.0, 1.0), "d": (92.0, 7.0)}
+    return pool, scores
+
+
+def test_a_margin_admits_near_threshold_bins_and_marks_their_tier():
+    import metawrap2.consolidation as c
+
+    pool, scores = _toy_pool()
+    plain = c.select(pool, scores, 90.0, 5.0)
+    assert [s.candidate.signature for s in plain.chosen] == ["a"]
+
+    widened = c.select(pool, scores, 90.0, 5.0, completeness_margin=10.0, contamination_margin=5.0)
+    picked = {s.candidate.signature: s.tier for s in widened.chosen}
+    assert picked == {"a": 0, "b": 1, "d": 1}, picked
+    assert "c" not in picked, "a bin outside the margin is still discarded"
+
+
+def test_the_requested_tier_is_exactly_what_no_margin_returns():
+    """The point of the tier sort: a margin can only add bins, never change the primary output."""
+    import metawrap2.consolidation as c
+
+    pool, scores = _toy_pool()
+    plain = c.select(pool, scores, 90.0, 5.0)
+    widened = c.select(pool, scores, 90.0, 5.0, completeness_margin=10.0, contamination_margin=5.0)
+    tier0 = [s for s in widened.chosen if s.tier == 0]
+    assert [s.candidate.signature for s in tier0] == [s.candidate.signature for s in plain.chosen]
+    assert [s.score for s in tier0] == [s.score for s in plain.chosen]
+
+
+def test_a_margin_bin_cannot_take_a_contig_a_requested_bin_wanted():
+    """A near-threshold bin that overlaps a requested bin loses, however high it would score."""
+    import metawrap2.consolidation as c
+
+    small = c.Candidate(contigs=frozenset(["c1"]), kind=c.ORIGINAL, parents=("hi",), signature="hi")
+    big = c.Candidate(
+        contigs=frozenset(["c1", "c2", "c3", "c4"]),
+        kind=c.ORIGINAL,
+        parents=("near",),
+        signature="near",
+    )
+    pool = {"hi": small, "near": big}
+    # the near-threshold bin scores far higher, so only the tier can keep it from winning
+    scores = {"hi": (90.5, 0.0), "near": (89.9, 0.0)}
+    out = c.select(pool, scores, 90.0, 5.0, completeness_margin=10.0, contamination_margin=5.0)
+    assert [s.candidate.signature for s in out.chosen] == ["hi"]
+
+
+def test_zero_margins_are_the_same_as_no_margin():
+    import metawrap2.consolidation as c
+
+    pool, scores = _toy_pool()
+    a = c.select(pool, scores, 90.0, 5.0)
+    b = c.select(pool, scores, 90.0, 5.0, completeness_margin=0.0, contamination_margin=0.0)
+    assert [x.candidate.signature for x in a.chosen] == [x.candidate.signature for x in b.chosen]
+
+
+#: A third genome both binners only partially recover, on contigs no other bin touches, so its
+#: best candidate sits between the requested and the widened completeness and nothing blocks it.
+PARTIAL = {"g3": ["c13", "c14", "c15", "c16", "c17", "c18"]}
+
+
+def _inputs_with_a_partial_genome(root):
+    """binsA and binsB as usual, plus one bin each holding 4 of g3's 6 contigs."""
+    for name, contigs in PARTIAL.items():
+        GENOMES.setdefault(name, contigs)
+        for c in contigs:
+            CONTIGS.setdefault(c, "ACGT" * 60000)
+            GENOME_OF.setdefault(c, name)
+    dirs = []
+    for letter, extra_bin in (("A", ["c13", "c14", "c15", "c16"]), ("B", ["c13", "c14", "c15"])):
+        directory = root / ("partial_%s" % letter)
+        directory.mkdir(parents=True, exist_ok=True)
+        bins = dict(BIN_SETS[letter])
+        bins["bin.9"] = extra_bin
+        for bin_name, contigs in bins.items():
+            with open(directory / ("%s.fa" % bin_name), "w") as fh:
+                fh.writelines(">%s\n%s\n" % (c, CONTIGS[c]) for c in contigs)
+        dirs.append(str(directory))
+    return dirs
+
+
+#: --consolidator strict-refiner spelled out. The gated method stopped being the default after
+#: 2.1.6, so a test of -c/-x gating, of --contamination-weight or of the near-threshold tier has to
+#: ask for it by name instead of relying on the default.
+GATED = ["--consolidator", "strict-refiner"]
+
+
+def _run_at(root, comp, cont, extra=(), out_name="strict"):
+    """Run a consolidator at explicit thresholds and return (out dir, final dir)."""
+    dirs = _inputs_with_a_partial_genome(root)
+    out = root / out_name
+    argv = ["-o", str(out), "-t", "1", "-m", "8", "-c", str(comp), "-x", str(cont), "--skip-gunc"]
+    argv += ["-A", dirs[0], "-B", dirs[1], *extra]
+    assert bin_refinement.main(argv) == 0
+    final = os.path.join(str(out), "metawrap_%d_%d_bins" % (comp, cont))
+    return str(out), final
+
+
+def test_a_near_threshold_bin_survives_to_the_output_directory(tmp_path, scored_dirs):
+    """The margin is worthless if a later filter deletes what it admitted.
+
+    The post-dereplication cleanup re-scores the consolidated bins and removes any that now fail
+    the thresholds. Applied at the requested thresholds it deletes every near-threshold bin by
+    construction, so the flag parses, tiers and selects correctly and then has no effect at all.
+    This test fails if that filter stops honouring the margin.
+    """
+    _, strict_dir = _run_at(tmp_path, 90, 5, extra=GATED, out_name="strict")
+    strict = sorted(f for f in os.listdir(strict_dir) if f.endswith(BIN_EXTENSION))
+
+    _, margin_dir = _run_at(
+        tmp_path, 90, 5, extra=[*GATED, "--near-threshold-margin", "30,5"], out_name="margin"
+    )
+    kept = sorted(f for f in os.listdir(margin_dir) if f.endswith(BIN_EXTENSION))
+
+    assert len(kept) > len(strict), (
+        "the margin admitted bins that a later filter then deleted: %d kept against %d without "
+        "the margin" % (len(kept), len(strict))
+    )
+
+
+def test_the_output_stats_keep_the_near_threshold_bins_too(tmp_path, scored_dirs):
+    """A bin on disk with no row in the stats file would be invisible to every downstream step."""
+    _, margin_dir = _run_at(
+        tmp_path, 90, 5, extra=[*GATED, "--near-threshold-margin", "30,5"], out_name="margin"
+    )
+    on_disk = {os.path.splitext(f)[0] for f in os.listdir(margin_dir) if f.endswith(BIN_EXTENSION)}
+    with open(margin_dir + STATS_SUFFIX) as fh:
+        rows = [line.rstrip("\n").split("\t") for line in fh][1:]
+    scored = {r[0] for r in rows if r}
+    assert on_disk == scored, "bins on disk and rows in the stats file disagree"
+    assert any(float(r[1]) < 90 for r in rows if r), "no near-threshold bin reached the stats file"
+
+
+def _stats_rows(stats_path):
+    with open(stats_path) as fh:
+        rows = [line.rstrip("\n").split("\t") for line in fh if line.strip()]
+    return rows[0], rows[1:]
+
+
+def test_the_delivered_stats_name_the_tier_of_every_bin(tmp_path, scored_dirs):
+    """A consumer reading only the delivered stats must be able to drop the extra tier.
+
+    Without a `tier` column the distinction lives only in work_files/consolidated_bins.tsv, which
+    nothing downstream reads, so a near-threshold bin is indistinguishable from a requested one.
+    """
+    _, margin_dir = _run_at(
+        tmp_path, 90, 5, extra=[*GATED, "--near-threshold-margin", "30,5"], out_name="margin"
+    )
+    header, rows = _stats_rows(margin_dir + STATS_SUFFIX)
+    assert bin_refinement.TIER_COLUMN in header, header
+    at = header.index(bin_refinement.TIER_COLUMN)
+    tiers = {r[0]: r[at] for r in rows}
+    assert tiers, "no rows in the delivered stats"
+    assert set(tiers.values()) <= {
+        bin_refinement.REQUESTED_TIER,
+        bin_refinement.NEAR_THRESHOLD_TIER,
+    }, tiers
+    assert bin_refinement.NEAR_THRESHOLD_TIER in tiers.values(), (
+        "no bin is marked near_threshold, so the column cannot be used to drop the extra tier: %s"
+        % tiers
+    )
+    # Every bin the column calls requested meets the thresholds that were asked for; every bin it
+    # calls near_threshold does not. That is the claim the column makes.
+    comp_at, cont_at = header.index("completeness"), header.index("contamination")
+    for row in rows:
+        meets = float(row[comp_at]) > 90 and float(row[cont_at]) < 5
+        if row[at] == bin_refinement.REQUESTED_TIER:
+            assert meets, "a requested bin does not meet the thresholds: %s" % row
+        else:
+            assert not meets, "a near_threshold bin meets the thresholds: %s" % row
+
+
+def test_a_run_without_a_margin_has_no_tier_column(tmp_path, scored_dirs):
+    """Nothing to distinguish, so nothing is added: the stats format is unchanged by default."""
+    _, strict_dir = _run_at(tmp_path, 90, 5, extra=GATED, out_name="plain")
+    header, _ = _stats_rows(strict_dir + STATS_SUFFIX)
+    assert bin_refinement.TIER_COLUMN not in header, header
+
+
+def test_annotating_tiers_twice_does_not_append_the_column_twice(tmp_path):
+    """--resume re-runs the final steps; the column is overwritten, not duplicated."""
+    stats = tmp_path / "bins.stats.tsv"
+    stats.write_text("bin\tcompleteness\tcontamination\nbin_001\t95.0\t1.0\nbin_002\t88.0\t1.0\n")
+    tiers = {"bin_002": bin_refinement.NEAR_THRESHOLD_TIER}
+    assert bin_refinement.annotate_tier(str(stats), tiers) == 2
+    assert bin_refinement.annotate_tier(str(stats), tiers) == 2
+    header, rows = _stats_rows(str(stats))
+    assert header.count(bin_refinement.TIER_COLUMN) == 1, header
+    at = header.index(bin_refinement.TIER_COLUMN)
+    assert [r[at] for r in rows] == [
+        bin_refinement.REQUESTED_TIER,
+        bin_refinement.NEAR_THRESHOLD_TIER,
+    ]
+
+
+def test_the_refiner_delivers_bins_below_the_requested_completeness(tmp_path, scored_dirs):
+    """`-c` is deliberately not a gate under this method, and the output has to show that.
+
+    The point of the method is that a gate on the candidate pool deletes a genome before it can be
+    chosen whenever the estimator misjudges its only good bin. If the delivered set still held only
+    bins above `-c`, the flag would be doing nothing.
+    """
+    _, strict_dir = _run_at(tmp_path, 90, 5, extra=GATED, out_name="gated")
+    _, cov_dir = _run_at(tmp_path, 90, 5, extra=["--consolidator", "refiner"], out_name="refiner")
+    header, rows = _stats_rows(cov_dir + STATS_SUFFIX)
+    comp_at = header.index("completeness")
+    assert rows, "the refiner delivered no bins"
+    assert any(
+        float(r[comp_at]) < 90 for r in rows
+    ), "every delivered bin meets -c, so the gate is still being applied: %s" % [
+        r[comp_at] for r in rows
+    ]
+    gated = len([f for f in os.listdir(strict_dir) if f.endswith(BIN_EXTENSION)])
+    kept = len([f for f in os.listdir(cov_dir) if f.endswith(BIN_EXTENSION)])
+    assert kept >= gated, "%d bins against the gated run's %d" % (kept, gated)
+
+
+def test_the_refiners_flags_are_refused_where_they_would_be_ignored(tmp_path, scored_dirs):
+    """A flag that silently does nothing is worse than an error."""
+    dirs = _inputs_with_a_partial_genome(tmp_path)
+    base = [
+        "-t",
+        "1",
+        "-m",
+        "8",
+        "-c",
+        "70",
+        "-x",
+        "10",
+        "--skip-gunc",
+        "-A",
+        dirs[0],
+        "-B",
+        dirs[1],
+    ]
+    for extra in (
+        ["--coverage-consolidator", "--mw1-refinement"],
+        ["--coverage-consolidator", "--consolidator", "dastool"],
+        ["--coverage-consolidator", "--consolidator", "strict-refiner"],
+        ["--coverage-consolidator", "--near-threshold-margin", "10,0"],
+        # The refiner's flags apply to it and are refused with the other methods, under either
+        # spelling.
+        [*GATED, "--max-recall"],
+        [*GATED, "--max-covered", "0.5"],
+        [*GATED, "--min-bin-length", "100"],
+        [*GATED, "--coverage-protect"],
+        [*GATED, "--coverage-max-covered", "0.5"],
+        [*GATED, "--coverage-min-length", "100"],
+        ["--mw1-refinement", "--max-recall"],
+        ["--consolidator", "refiner", "--max-covered", "1.5"],
+    ):
+        out = tmp_path / ("refuse_%d" % abs(hash(tuple(extra))))
+        with pytest.raises(SystemExit):
+            bin_refinement.main(["-o", str(out), *base, *extra])
+
+
+# --- the default is the refiner ---------------------------------------------------------------
+
+
+def _contigs_by_bin(final_dir):
+    """``{bin file: sorted contig names}`` for a delivered bin directory."""
+    return {
+        name: sorted(contig_id(h) for h, _ in iter_fasta(os.path.join(final_dir, name)))
+        for name in sorted(os.listdir(final_dir))
+        if name.endswith(BIN_EXTENSION)
+    }
+
+
+def test_a_plain_run_uses_the_refiner(tmp_path, scored_dirs):
+    """No flag at all selects the refiner, and the run records which method it was.
+
+    The method is legible in three places a later reader has: the provenance record, the log line
+    the selection prints, and the file --resume reads to refuse continuing the run as another
+    method.
+    """
+    out = _run(tmp_path)
+    with open(os.path.join(out, "run_config.json")) as fh:
+        record = json.load(fh)
+    assert record["parameters"]["consolidator"] == "refiner"
+    # The record names the method and the refiner's controls as the CLI spells them now.
+    for key in ("max_recall", "max_covered", "min_bin_length"):
+        assert key in record["parameters"], key
+    for key in ("coverage_protect", "coverage_max_covered", "coverage_min_length"):
+        assert key not in record["parameters"], key
+    with open(os.path.join(out, "metawrap2.log")) as fh:
+        log = fh.read()
+    assert "--consolidator refiner" in log
+    assert "by score and sequence novelty" in log
+    assert "at contamination weight" not in log, "the gated method's line in a refiner run"
+    with open(os.path.join(out, "work_files", bin_refinement.CONSOLIDATOR_FILE)) as fh:
+        assert fh.read().strip() == "refiner"
+
+
+def test_c_is_not_a_gate_under_the_refiner_and_is_one_under_the_strict_refiner(
+    tmp_path, scored_dirs
+):
+    """The point of the new default, asserted on the delivered bins of both methods.
+
+    `--consolidator refiner` was already tested this way. This one passes no flag, because the
+    cleanup after consolidation has to follow the method when the method is in force by being the
+    default and not by being asked for.
+    """
+    _, plain = _run_at(tmp_path, 90, 5, out_name="plain_default")
+    _, gated = _run_at(tmp_path, 90, 5, extra=GATED, out_name="gated_default")
+
+    header, rows = _stats_rows(plain + STATS_SUFFIX)
+    comp_at = header.index("completeness")
+    assert rows, "the refiner delivered no bins"
+    assert any(
+        float(r[comp_at]) < 90 for r in rows
+    ), "every delivered bin meets -c, so -c is still being applied as a gate: %s" % [
+        r[comp_at] for r in rows
+    ]
+
+    gheader, grows = _stats_rows(gated + STATS_SUFFIX)
+    gcomp, gcont = gheader.index("completeness"), gheader.index("contamination")
+    assert grows, "the gated consolidator delivered no bins"
+    assert all(float(r[gcomp]) > 90 and float(r[gcont]) < 5 for r in grows), (
+        "--consolidator strict-refiner delivered a bin outside -c/-x: %s" % grows
+    )
+    assert len(rows) >= len(grows), "%d bins against the gated run's %d" % (len(rows), len(grows))
+
+
+def test_the_old_flag_and_the_new_name_are_the_same_run(tmp_path, scored_dirs):
+    """--coverage-consolidator keeps working as a way to ask for the refiner explicitly."""
+    assert _resolved(["--coverage-consolidator"])[0] == bin_refinement.DEFAULT_CONSOLIDATOR
+    assert _resolved(["--consolidator", "coverage"])[0] == bin_refinement.DEFAULT_CONSOLIDATOR
+    assert _resolved(["--consolidator", "refiner"])[0] == bin_refinement.DEFAULT_CONSOLIDATOR
+    _, flagged = _run_at(tmp_path, 90, 5, extra=["--coverage-consolidator"], out_name="by_flag")
+    _, named = _run_at(tmp_path, 90, 5, extra=["--consolidator", "refiner"], out_name="by_name")
+    _, aliased = _run_at(tmp_path, 90, 5, extra=["--consolidator", "coverage"], out_name="alias")
+    assert _contigs_by_bin(flagged) == _contigs_by_bin(named) == _contigs_by_bin(aliased)
+
+
+def test_the_strict_refiner_restores_the_gated_behaviour(tmp_path, scored_dirs):
+    """--consolidator strict-refiner is the method that was the default, not a variant of it.
+
+    Pinned on what distinguishes it: the weighted score with the lookahead guard, its own log line,
+    the name it records for --resume, and the bins it chooses on the fixture that has one genome
+    split between the two binners.
+    """
+    out = _run(tmp_path / "gated", GATED)
+    with open(os.path.join(out, "metawrap2.log")) as fh:
+        log = fh.read()
+    assert "at contamination weight 5;" in log
+    assert "refused by the lookahead check" in log
+    assert "by score and sequence novelty" not in log
+    with open(os.path.join(out, "run_config.json")) as fh:
+        assert '"consolidator": "strict-refiner"' in fh.read()
+    with open(os.path.join(out, "work_files", bin_refinement.CONSOLIDATOR_FILE)) as fh:
+        assert fh.read().strip() == "strict-refiner"
+    assert sorted(_final_bins(out).values()) == [GENOMES["g1"], GENOMES["g2"]]
+    with open(os.path.join(out, "work_files", bin_refinement.CONSOLIDATED_BINS_FILE)) as fh:
+        rows = [line.rstrip("\n").split("\t") for line in fh][1:]
+    assert [(r[0], r[1], r[2]) for r in rows] == [
+        ("bin_001", "original", "binsA/bin.2"),
+        ("bin_002", "union", "binsA/bin.1,binsB/bin.1"),
+    ]
+
+
+def test_the_contamination_limit_is_the_stricter_of_x_and_the_methods_ceiling():
+    """One expression for the limit, so the selection and the cleanup cannot disagree.
+
+    The limit is the stricter of the requested -x and the method's own ceiling: -x narrows the
+    chosen set, and a -x looser than the ceiling does not relax it. -c is still not a gate; this is
+    the one threshold the method applies.
+    """
+    ceiling = bin_refinement.REFINER_CONTAMINATION_CEILING
+    limit = bin_refinement.refiner_contamination_limit
+    assert limit(5.0) == 5.0, "a strict -x must narrow the ceiling"
+    assert limit(10.0) == 10.0
+    assert limit(ceiling) == ceiling
+    assert limit(70.0) == ceiling, "a -x looser than the ceiling must not relax it"
+    assert limit(20.0, 10.0) == 10.0, "the ceiling argument is honoured when it is the stricter"
+
+
+def test_x_is_a_ceiling_on_the_chosen_set_under_the_refiner():
+    """-x limits the chosen set, through the limit above, and the method's ceiling caps it.
+
+    Applied to the CHOSEN set rather than the candidate pool, so it cannot remove a genome before
+    selection can reach it. This test is the record of the rule, so a change to either side has to
+    change it here too.
+    """
+    limit = bin_refinement.refiner_contamination_limit
+    pool, scores, lengths = {}, {}, {}
+    for name, contamination in (("clean", 2.0), ("middling", 20.0), ("dirty", 60.0)):
+        contigs = ["%s_%d" % (name, i) for i in range(4)]
+        pool[name] = consolidation.Candidate(
+            signature=name,
+            contigs=frozenset(contigs),
+            kind=consolidation.ORIGINAL,
+            parents=(name,),
+        )
+        scores[name] = (95.0, contamination)
+        lengths.update({contig: 300_000 for contig in contigs})
+
+    def chosen(requested):
+        out = consolidation.select_coverage(
+            pool, scores, lengths, max_contamination=limit(requested), min_length=500_000
+        )
+        return sorted(s.candidate.signature for s in out.chosen)
+
+    assert chosen(5.0) == ["clean"], "-x 5 must deliver nothing above 5% contaminated"
+    assert chosen(30.0) == ["clean", "middling"], "a looser -x admits the middling bin"
+    assert chosen(70.0) == ["clean", "middling"], "-x past the ceiling must not admit the dirty bin"
+
+
+def test_the_refiners_cleanup_uses_the_same_ceiling_as_the_selection(tmp_path):
+    """The cleanup must not delete what the selection admitted, and -x reaches it the same way."""
+    ceiling = bin_refinement.REFINER_CONTAMINATION_CEILING
+    stats = tmp_path / "bins.stats.tsv"
+    stats.write_text(
+        "bin\tcompleteness\tcontamination\n"
+        "bin_001\t12.2\t1.0\n"  # far below any -c, and kept, because -c is not a gate here
+        "bin_002\t95.0\t20.0\n"
+        "bin_003\t95.0\t60.0\n"
+    )
+    assert bin_refinement.good_bins_refiner(str(stats), 5.0, ceiling) == ["bin_001"]
+    assert bin_refinement.good_bins_refiner(str(stats), 30.0, ceiling) == ["bin_001", "bin_002"]
+    # Past the method's own ceiling, -x stops widening: bin_003 is never delivered.
+    assert bin_refinement.good_bins_refiner(str(stats), 70.0, ceiling) == ["bin_001", "bin_002"]
+
+
+@pytest.mark.parametrize(
+    "extra, message, points_at",
+    [
+        # The strict refiner's flags, refused with the refiner, however the refiner was selected.
+        (
+            ["--contamination-weight", "2"],
+            "--contamination-weight cannot be used with --consolidator refiner",
+            "--consolidator strict-refiner",
+        ),
+        (
+            ["--consolidator", "refiner", "--contamination-weight", "2"],
+            "--contamination-weight cannot be used with --consolidator refiner",
+            "--consolidator strict-refiner",
+        ),
+        (
+            ["--consolidator", "coverage", "--contamination-weight", "2"],
+            "--contamination-weight cannot be used with --consolidator refiner",
+            "--consolidator strict-refiner",
+        ),
+        (
+            ["--coverage-consolidator", "--contamination-weight", "2"],
+            "--contamination-weight cannot be used with --consolidator refiner",
+            "--consolidator strict-refiner",
+        ),
+        (
+            ["--near-threshold-margin", "10,0"],
+            "--near-threshold-margin cannot be used with --consolidator refiner",
+            "--consolidator strict-refiner",
+        ),
+        # The refiner's flags, refused with every method that cannot apply them. The message names
+        # the current spelling whichever one was typed.
+        (
+            ["--consolidator", "strict-refiner", "--max-recall"],
+            "--max-recall only applies to --consolidator refiner",
+            "--consolidator refiner",
+        ),
+        (
+            ["--consolidator", "strict-refiner", "--coverage-protect"],
+            "--max-recall only applies to --consolidator refiner",
+            "--consolidator refiner",
+        ),
+        (
+            ["--consolidator", "strict-refiner", "--max-covered", "0.5"],
+            "--max-covered only applies to --consolidator refiner",
+            "--consolidator refiner",
+        ),
+        (
+            ["--consolidator", "dastool", "--min-bin-length", "100"],
+            "--min-bin-length only applies to --consolidator refiner",
+            "--consolidator refiner",
+        ),
+        (
+            ["--consolidator", "dastool", "--coverage-min-length", "100"],
+            "--min-bin-length only applies to --consolidator refiner",
+            "--consolidator refiner",
+        ),
+        (
+            ["--mw1-refinement", "--max-recall"],
+            "--max-recall only applies to --consolidator refiner",
+            "--consolidator refiner",
+        ),
+    ],
+)
+def test_each_methods_flags_are_refused_with_the_other(capsys, extra, message, points_at):
+    """A flag of one method under another is an error that names the method it belongs to."""
+    with pytest.raises(SystemExit):
+        _resolved(extra)
+    captured = capsys.readouterr()
+    said = " ".join((captured.out + captured.err).replace("*", " ").split())
+    assert message in said
+    assert points_at in said, "the message does not say which method to use: %s" % said
+
+
+#: A cohort whose delivered set straddles -x: one clean genome split between the binners, one bin
+#: 6.25% contaminated and one 56.25% contaminated. The genomes and the foreign ("f") contigs are
+#: named so the stand-in scorer below can read the truth out of the contig names, which keeps the
+#: expected scores exact instead of approximate. The dirty bins are identical in both bin sets, so
+#: the candidate pool holds no cleaner version of them and the contamination limit is the only
+#: thing that can decide whether they are delivered.
+STRADDLE_SIZES = {"g1": 6, "g2": 16, "g3": 16}
+STRADDLE_SETS = {
+    "A": {
+        "bin.1": ["g1_1", "g1_2", "g1_3", "g1_4"],
+        "bin.2": ["g2_%d" % i for i in range(1, 17)] + ["f_1"],
+        "bin.3": ["g3_%d" % i for i in range(1, 17)] + ["f_%d" % i for i in range(2, 11)],
+    },
+    "B": {
+        "bin.1": ["g1_3", "g1_4", "g1_5", "g1_6"],
+        "bin.2": ["g2_%d" % i for i in range(1, 17)] + ["f_1"],
+        "bin.3": ["g3_%d" % i for i in range(1, 17)] + ["f_%d" % i for i in range(2, 11)],
+    },
+}
+
+
+def _straddle_scores(contigs):
+    """Completeness against the genome a bin mostly holds, and contamination from the rest."""
+    counts = {}
+    for name in contigs:
+        genome = name.rsplit("_", 1)[0]
+        if genome in STRADDLE_SIZES:
+            counts[genome] = counts.get(genome, 0) + 1
+    if not counts:
+        return 0.0, 100.0
+    main = max(sorted(counts), key=counts.get)
+    size = STRADDLE_SIZES[main]
+    return 100.0 * counts[main] / size, 100.0 * (len(contigs) - counts[main]) / size
+
+
+@pytest.fixture
+def straddle_dirs(tmp_path, monkeypatch):
+    """The bin sets above on disk, with CheckM replaced by `_straddle_scores`."""
+
+    def fake(bins_dir, **kwargs):
+        rows = []
+        for name in sorted(os.listdir(bins_dir)):
+            if not name.endswith(BIN_EXTENSION):
+                continue
+            records = list(iter_fasta(os.path.join(bins_dir, name)))
+            comp, cont = _straddle_scores([contig_id(h) for h, _ in records])
+            rows.append(
+                [
+                    os.path.splitext(name)[0],
+                    "%.2f" % comp,
+                    "%.2f" % cont,
+                    "0.500",
+                    "Bacteria",
+                    str(max(len(s) for _, s in records)),
+                    str(sum(len(s) for _, s in records)),
+                ]
+            )
+        stats_path = bins_dir + STATS_SUFFIX
+        checkm_mod.write_stats(rows, stats_path)
+        return stats_path
+
+    monkeypatch.setattr(checkm_mod, "run_checkm", fake)
+    monkeypatch.setattr(_common, "_require_env_manager", lambda env: None)
+
+    dirs = []
+    for letter in "AB":
+        directory = tmp_path / ("straddle_%s" % letter)
+        directory.mkdir(parents=True, exist_ok=True)
+        for bin_name, contigs in STRADDLE_SETS[letter].items():
+            with open(directory / ("%s.fa" % bin_name), "w") as fh:
+                fh.writelines(">%s\n%s\n" % (c, "ACGT" * 50000) for c in contigs)
+        dirs.append(str(directory))
+    return dirs
+
+
+def _run_straddle(root, dirs, cont, extra=()):
+    """Run bin_refinement on the straddle sets at -c 50 -x *cont*; return the delivered stats."""
+    out = root / ("x%d" % cont)
+    argv = ["-o", str(out), "-t", "1", "-m", "8", "-c", "50", "-x", str(cont), "--skip-gunc"]
+    argv += ["-A", dirs[0], "-B", dirs[1], *extra]
+    assert bin_refinement.main(argv) == 0
+    final = os.path.join(str(out), "metawrap_50_%d_bins" % cont)
+    header, rows = _stats_rows(final + STATS_SUFFIX)
+    at = header.index("contamination")
+    return sorted(float(r[at]) for r in rows)
+
+
+def test_a_stricter_x_narrows_the_delivered_set(tmp_path, straddle_dirs):
+    """-x is a real limit on what the default delivers, not a name on the output directory.
+
+    The pool holds one bin at 6.25% contamination with no cleaner version of itself, so -x 5 has to
+    drop it and -x 10 has to keep it. If -x stopped reaching the chosen set, both runs would
+    deliver the same bins.
+    """
+    loose = _run_straddle(tmp_path, straddle_dirs, 10)
+    strict = _run_straddle(tmp_path, straddle_dirs, 5)
+    assert loose == [0.0, 6.25]
+    assert strict == [0.0], "-x 5 delivered a bin above 5%% contamination: %s" % strict
+    assert len(strict) < len(loose)
+
+
+def test_a_looser_x_does_not_widen_past_the_methods_own_ceiling(tmp_path, straddle_dirs):
+    """The method's own ceiling caps -x, so a bin at 56.25% is never delivered.
+
+    -x 50 and -x 70 both resolve to the 50% ceiling, so they deliver the same bins.
+    """
+    at_ceiling = _run_straddle(tmp_path, straddle_dirs, 50)
+    past_ceiling = _run_straddle(tmp_path, straddle_dirs, 70)
+    assert at_ceiling == [0.0, 6.25]
+    assert past_ceiling == at_ceiling, "-x past the ceiling widened the delivered set"
+    assert all(c <= bin_refinement.REFINER_CONTAMINATION_CEILING for c in past_ceiling)

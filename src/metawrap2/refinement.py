@@ -1,6 +1,6 @@
 """Core bin-refinement algorithms: consolidation and contig dereplication.
 
-The algorithms behind the bin_refinement module, with the original metaWRAP behaviour except:
+The algorithms behind the bin_refinement module, with the original MetaWrap1 behaviour except:
 
 * Contigs are identified from the FASTA header and lengths come from the sequence. The old
   code parsed a length from the header with ``line.split('_')[3]``, which only works for
@@ -74,7 +74,7 @@ def passes(
 ) -> bool:
     """Return whether a bin passes the quality thresholds.
 
-    Both comparisons are strict, as in the original metaWRAP and all benchmark runs. Every code
+    Both comparisons are strict, as in the original MetaWrap1 and all benchmark runs. Every code
     path uses this function so a bin exactly on a threshold is treated the same everywhere.
     """
     return completeness > min_completion and contamination < max_contamination
@@ -105,6 +105,44 @@ def select_passing(
     for bin_ct, name in enumerate(keeping, start=1):
         shutil.copy(os.path.join(folder, name), os.path.join(out_folder, bin_filename(bin_ct)))
         summary.append("%s\t%s" % (bin_stem(bin_ct), "\t".join(raw[name].split("\t")[1:])))
+
+    with open(out_folder + STATS_SUFFIX, "w") as fh:
+        fh.write("".join(summary))
+    return len(keeping)
+
+
+def copy_passing(
+    folder: str,
+    stats_path: str,
+    out_folder: str,
+    min_completion: float,
+    max_contamination: float,
+) -> int:
+    """Copy the bins that pass the thresholds into ``out_folder``, keeping their names.
+
+    `select_passing` renumbers, which is right when it is producing a module's final set. This one
+    keeps each name, so a bin here is the same bin under the same name in the folder it came from.
+    `metawrap2 run` uses it to hand the steps after refinement only the bins meeting -c/-x, while
+    bin_refinement's own folder keeps everything its consolidator chose.
+
+    *out_folder* is replaced, so a re-run or a resume cannot leave a bin behind that no longer
+    passes. The thresholds go through :func:`passes`, the comparison every other path uses.
+    """
+    header, raw, stats = _read_stats(stats_path)
+    keeping = sorted(
+        name
+        for name, v in stats.items()
+        if passes(v[0], v[1], min_completion, max_contamination)
+        and os.path.isfile(os.path.join(folder, name))
+    )
+
+    if os.path.isdir(out_folder):
+        shutil.rmtree(out_folder)
+    os.makedirs(out_folder, exist_ok=True)
+    summary = [header] if header else []
+    for name in keeping:
+        shutil.copy(os.path.join(folder, name), os.path.join(out_folder, name))
+        summary.append(raw[name])
 
     with open(out_folder + STATS_SUFFIX, "w") as fh:
         fh.write("".join(summary))

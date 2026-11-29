@@ -5,7 +5,7 @@ Reads a tab-separated abundance table (bins x samples, as produced by
 ``split_salmon_out_into_bins``), standardizes each column to counts-per-million, log-scales,
 and writes a clustered heatmap PNG.
 
-Ported from metaWRAP's ``make_heatmap.py``. Kept as a standalone script because it pulls in
+Ported from MetaWrap1's ``make_heatmap.py``. Kept as a standalone script because it pulls in
 numpy/pandas/matplotlib/seaborn, which live in the module's conda environment; invoke it via
 ``python -m metawrap2.scripts.make_heatmap <table> <png>``.
 """

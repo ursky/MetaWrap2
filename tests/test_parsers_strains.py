@@ -115,7 +115,7 @@ def test_a_blank_cell_is_none_and_not_a_zero(tmp_path):
     assert profile.breadth == 0.0
 
 
-# ── identifiers: the dot in a metaWRAP bin name ───────────────────────────────────────────────
+# ── identifiers: the dot in a MetaWrap1 bin name ───────────────────────────────────────────────
 
 
 def test_a_metawrap_bin_name_keeps_its_numeric_suffix():

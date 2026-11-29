@@ -178,7 +178,7 @@ note = "the unfixed mapping, pinned only so a run can show the two agree where i
 # samples; this checks whether it holds on a different community. Same deposit, licence and truth
 # format as cami2_gi.
 #
-# Three samples, not ten, to match the metaWRAP 1 comparison this extends (gastrointestinal
+# Three samples, not ten, to match the MetaWrap1 comparison this extends (gastrointestinal
 # samples 0, 1 and 10).
 # --------------------------------------------------------------------------------------------
 [cami2_oral]

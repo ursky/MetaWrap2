@@ -1,6 +1,6 @@
 """Collapse a translated KRAKEN2 file into the tab-delimited weight/taxonomy KRONA format.
 
-Ported from metaWRAP's ``kraken_to_krona.py``. Contigs (SPAdes-style headers carrying
+Ported from MetaWrap1's ``kraken_to_krona.py``. Contigs (SPAdes-style headers carrying
 ``length`` and having more than five ``_``-split fields) are weighted by length*coverage;
 everything else (reads) is weighted 1. The taxonomy lineage is expanded from ``;`` to tab
 separators as ``ktImportText`` expects.

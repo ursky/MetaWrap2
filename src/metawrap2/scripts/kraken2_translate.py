@@ -1,6 +1,6 @@
 """Translate KRAKEN2 taxid annotations into full taxonomy-string annotations.
 
-Ported from metaWRAP's ``kraken2_translate.py``. Uses the NCBI ``names.dmp`` / ``nodes.dmp``
+Ported from MetaWrap1's ``kraken2_translate.py``. Uses the NCBI ``names.dmp`` / ``nodes.dmp``
 files inside the KRAKEN2 database to walk each taxid up to the root and build a
 ``;``-joined lineage. Run standalone
 (``python -m metawrap2.scripts.kraken2_translate <db> <in.krak2> <out.kraken2>``) or import

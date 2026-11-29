@@ -1,17 +1,27 @@
 """MetaWrap2 bin_refinement module: consolidate several bin sets into one refined set.
 
 Given any number of folders of bins produced from the same assembly (e.g. metaBAT2, SemiBin2,
-COMEBin outputs), the default consolidator (:mod:`metawrap2.consolidation`) builds intersection, union and
-difference candidates from overlapping bins, scores every candidate with CheckM2 (CheckM1 with
-``--checkm1``), and keeps the best set of bins that share no contig.
+COMEBin outputs), the two built-in consolidators (:mod:`metawrap2.consolidation`) build
+intersection, union and difference candidates from overlapping bins and score every candidate with
+CheckM2 (CheckM1 with ``--checkm1``). They differ in how they select from that pool:
 
-``--mw1-refinement`` uses metaWRAP 1's method instead, the default up to 2.1.5: it hybridizes the
+``--consolidator refiner`` (the default) applies no completeness gate to the pool, ranks candidates
+on CheckM2 completeness minus a weighted CheckM2 contamination term, admits a candidate only while
+most of its sequence is still novel against the bins already kept, and prunes the chosen set rather
+than the pool. ``--consolidator strict-refiner`` (the default up to 2.1.6) uses ``-c``/``-x`` as a
+gate on the candidate pool, ranks what survives on ``completeness - 5 * contamination`` and packs
+greedily with a lookahead guard.
+
+``--mw1-refinement`` uses MetaWrap1's method instead, the default up to 2.1.5: it hybridizes the
 bin sets with Binning_refiner, scores every combined set, consolidates the best version of each bin
 and dereplicates shared contigs. Its algorithms are in :mod:`metawrap2.refinement`.
 ``--consolidator dastool`` hands the input bin sets to DAS_Tool, which decides from single-copy
 genes in one pass. Every route leaves one bin set in ``binsO``, and the remaining steps (re-scoring,
-the -c/-x cut, plots, final layout, GUNC) are the same, so the routes can be compared on NC MAGs
-recovered and cost. CheckM is in :mod:`metawrap2.checkm`.
+the post-dereplication cut, plots, final layout, GUNC) are the same, so the routes can be compared
+on NC MAGs recovered and cost. The cut follows the method: the gated routes apply ``-c``/``-x``, the
+refiner applies no completeness gate and takes contamination from
+`refiner_contamination_limit`, the stricter of ``-x`` and its own ceiling (`good_bins_refiner`).
+CheckM is in :mod:`metawrap2.checkm`.
 
 External tool commands are in the COMMANDS block below and tunable numbers in the CONSTANTS block.
 """
@@ -109,7 +119,7 @@ MIN_SIZE = MIN_BIN_SIZE  # 50 kb
 MAX_SIZE = MAX_BIN_SIZE  # 20 Mb
 #: Upper limit on input bin sets for --mw1-refinement. It refines and scores combinations of the
 #: sets, so cost grows quickly; this guards against accidental large runs and is not an algorithmic
-#: limit. The default consolidator and dastool take any number of sets.
+#: limit. Both candidate-pool consolidators and dastool take any number of sets.
 MAX_BIN_SETS = 6
 MW1_MAX_BIN_SETS = MAX_BIN_SETS
 #: Which bin-set combinations to build. "pairs-and-all" matches the original 2- and 3-set
@@ -118,27 +128,51 @@ COMBINATION_MODES = ("pairs-and-all", "pairs", "all")
 DEFAULT_COMBINATIONS = "pairs-and-all"
 #: How the bin sets are merged into one.
 #:
-#: "metawrap2" (default): intersection, union and difference candidates over cliques of
-#: overlapping bins, all scored with CheckM, then disjoint bins selected by score with a lookahead
-#: guard (metawrap2.consolidation). Unions let a bin be more complete than any input version of it.
+#: "refiner" (default): the same candidate pool as "strict-refiner", selected without a completeness
+#: gate, ranked on CheckM2 completeness minus a weighted CheckM2 contamination term, and admitted
+#: only while most of a candidate's sequence is still novel against the bins already kept
+#: (metawrap2.consolidation.select_coverage). Scored against one gold standard per cohort on the
+#: four CAMI cohorts it recovers more distinct genomes at 90/5 and 70/10 than DAS Tool, Binette,
+#: MAGScoT, UniteM and each input binner on three of four cohorts, and at one tier on the fourth.
 #:
-#: "metawrap1" (--mw1-refinement): metaWRAP 1's method, the default up to 2.1.5. Binning_refiner
+#: "strict-refiner" (the default up to 2.1.6): the same candidate pool, gated on the requested
+#: -c/-x, then disjoint bins selected on completeness - W * contamination with a lookahead guard
+#: (metawrap2.consolidation.select). Unions let a bin be more complete than any input version of it.
+#:
+#: "metawrap1" (--mw1-refinement): MetaWrap1's method, the default up to 2.1.5. Binning_refiner
 #: intersections of every bin-set combination, each scored with CheckM, then the best version of
 #: each bin chosen by pairwise 80% overlap, and shared contigs dereplicated.
 #:
 #: "dastool": score the input bins on single-copy genes and aggregate in one pass, a different
-#: accuracy/cost trade-off. On per-sample bins, metaWRAP 1's method recovered 13 NC MAGs to DAS
+#: accuracy/cost trade-off. On per-sample bins, MetaWrap1's method recovered 13 NC MAGs to DAS
 #: Tool's 10, for 4.52 CPU-hours against 0.62.
-CONSOLIDATORS = ("metawrap2", "dastool")
-#: metaWRAP 1's method, selected with --mw1-refinement and not listed among --consolidator's choices.
+CONSOLIDATORS = ("refiner", "strict-refiner", "dastool")
+#: Selection by score and sequence novelty, the default from this version.
+REFINER_CONSOLIDATOR = "refiner"
+#: Selection gated on -c/-x, the default up to 2.1.6. The --contamination-weight and
+#: --near-threshold-margin flags belong to this method and are refused with any other.
+STRICT_CONSOLIDATOR = "strict-refiner"
+#: MetaWrap1's method, selected with --mw1-refinement and not listed among --consolidator's choices.
 MW1_CONSOLIDATOR = "metawrap1"
-DEFAULT_CONSOLIDATOR = "metawrap2"
-#: Older --consolidator values, still accepted: "hybrid" was the opt-in name of the default in
-#: development builds, and "metawrap" named metaWRAP 1's method when it was the default.
-CONSOLIDATOR_ALIASES = {"hybrid": "metawrap2", "metawrap": MW1_CONSOLIDATOR}
-#: The default consolidator's candidate pool (see metawrap2.consolidation): graph edge at 10% shared
-#: contigs, partners within 4x of each other's length, cliques of up to 3 bins, and derived candidates
-#: between 200 kb and 20 Mb.
+DEFAULT_CONSOLIDATOR = REFINER_CONSOLIDATOR
+#: The methods that build and score the candidate pool and then select from it. They share every
+#: step except the selection itself, so a run of one cannot be resumed as the other.
+CANDIDATE_CONSOLIDATORS = (REFINER_CONSOLIDATOR, STRICT_CONSOLIDATOR)
+#: Older --consolidator values, still accepted and not listed in --help, because a published run
+#: request already uses them: "coverage" and "default" named the refiner before it was renamed,
+#: "metawrap2" and "strict" named the gated method and "hybrid" was its opt-in name in development
+#: builds, and "metawrap" named MetaWrap1's method when it was the default.
+CONSOLIDATOR_ALIASES = {
+    "coverage": REFINER_CONSOLIDATOR,
+    "default": REFINER_CONSOLIDATOR,
+    "metawrap2": STRICT_CONSOLIDATOR,
+    "strict": STRICT_CONSOLIDATOR,
+    "hybrid": STRICT_CONSOLIDATOR,
+    "metawrap": MW1_CONSOLIDATOR,
+}
+#: The candidate pool both built-in consolidators select from (see metawrap2.consolidation): graph
+#: edge at 10% shared contigs, partners within 4x of each other's length, cliques of up to 3 bins,
+#: and derived candidates between 200 kb and 20 Mb.
 CANDIDATE_MIN_OVERLAP = _consolidation.MIN_OVERLAP_FRACTION
 CANDIDATE_MAX_LENGTH_RATIO = _consolidation.MAX_LENGTH_RATIO
 CANDIDATE_MAX_COMBO = _consolidation.MAX_COMBO
@@ -149,6 +183,14 @@ CANDIDATE_SET_PREFIX = "bins_candidates_"
 #: Under work_files: the candidate pool, and which candidate became each consolidated bin.
 POOL_FILE = "consolidation_pool.json"
 CONSOLIDATED_BINS_FILE = "consolidated_bins.tsv"
+#: The refiner's own contamination ceiling on its chosen set, and the ceiling the
+#: post-dereplication cleanup uses under that method. The effective ceiling is the STRICTER of this
+#: and the requested -x; see `refiner_contamination_limit`. The published arms of the method were
+#: measured with this ceiling alone in force (no -x narrowing it), so a run at a strict -x delivers
+#: fewer bins than those tables show.
+REFINER_CONTAMINATION_CEILING = 50.0
+#: Smallest bin the refiner keeps in its chosen set, the value its sweeps used.
+REFINER_MIN_BIN_LENGTH = 500_000
 #: DAS_Tool's default score threshold, a quality floor on the bins it keeps (like -c/-x).
 DEFAULT_DASTOOL_SCORE = 0.5
 # ───────────────────────────────────────────────────────────────────────────────────────────
@@ -284,34 +326,107 @@ def _parse_args(argv: List[str]) -> argparse.Namespace:
         "--consolidator",
         default=None,
         metavar="{%s}" % ",".join(CONSOLIDATORS),
-        help="how to merge the bin sets into one set: 'metawrap2' (default) adds unions and "
-        "differences of overlapping bins to their intersections, scores every candidate with "
-        "CheckM and keeps the best non-overlapping set; 'dastool' scores the input bins on "
-        "single-copy genes and aggregates in one pass, and needs -a and the metawrap2-binqc env "
-        "(created by `metawrap2 install-env bin_refinement`)",
+        help="how to merge the bin sets into one set. Both built-in methods add unions and "
+        "differences of overlapping bins to their intersections and score every candidate with "
+        "CheckM; they differ in how they select. 'refiner' (default) applies no completeness "
+        "gate, ranks on CheckM2 completeness minus a weighted CheckM2 contamination term and "
+        "admits a candidate only while most of its sequence is still novel against the bins "
+        "already kept; 'strict-refiner' (the default up to 2.1.6) uses -c/-x as a gate on the "
+        "candidate pool, ranks what survives on completeness - W * contamination and packs "
+        "greedily with a lookahead guard; 'dastool' scores the input bins on single-copy genes and "
+        "aggregates in one pass, and needs -a and the metawrap2-binqc env (created by `metawrap2 "
+        "install-env bin_refinement`)",
     )
     p.add_argument(
         "--mw1-refinement",
         action="store_true",
-        help="consolidate with metaWRAP 1's method, the default up to 2.1.5: Binning_refiner "
+        help="consolidate with MetaWrap1's method, the default up to 2.1.5: Binning_refiner "
         "intersections of every bin-set combination, the best version of each bin chosen by "
         "80%% overlap, and shared contigs dereplicated",
+    )
+    p.add_argument(
+        "--near-threshold-margin",
+        metavar="C,X",
+        default=None,
+        help="with --consolidator strict-refiner, also keep bins up to C percentage points less "
+        "complete and X points more "
+        "contaminated than -c/-x ask for; '10,0' is the measured recommendation. Bins meeting "
+        "-c/-x are still chosen first and the set of them is unchanged; the extra bins only use "
+        "contigs none of them claimed, and carry tier=near_threshold in the stats. The thresholds "
+        "are applied to an estimate, so without a margin a bin the estimator puts just under -c "
+        "is discarded even when it is in truth above it. Widening -x as well ('10,5') adds mostly "
+        "bins that are genuinely dirty, since the contamination the estimator under-reports is "
+        "the contamination it cannot see, so the completeness margin is the one that pays. "
+        "Refused with every other method: the refiner applies no -c gate to widen, and "
+        "--mw1-refinement and --consolidator dastool have no candidate ranking to tier",
+    )
+    # --coverage-consolidator asked for this method by name before it became the default and was
+    # renamed. It still does, and like the value aliases above it is not advertised. Its dest
+    # follows the new name, so the run record carries no older vocabulary.
+    p.add_argument(
+        "--coverage-consolidator", dest="ask_refiner", action="store_true", help=argparse.SUPPRESS
+    )
+    p.add_argument(
+        "--max-covered",
+        type=float,
+        default=0.20,
+        metavar="F",
+        help="with --consolidator refiner (the default), the largest fraction of a candidate's "
+        "base pairs that "
+        "may already be covered by kept bins before it is passed over (default 0.20). Raising it "
+        "emits more, more redundant bins; lowering it is stricter. This replaces pairwise "
+        "containment, which normalises by the smaller of two bins and so cannot see sequence a "
+        "candidate shares with several kept bins at once. Refused with --consolidator "
+        "strict-refiner, --consolidator dastool and --mw1-refinement, which have no novelty test",
+    )
+    p.add_argument(
+        "--min-bin-length",
+        type=int,
+        default=REFINER_MIN_BIN_LENGTH,
+        metavar="BP",
+        help="with --consolidator refiner (the default), the smallest bin kept in the chosen set "
+        "(default "
+        "%d). It is applied after selection, never to the candidate pool, so it cannot remove a "
+        "genome before the method can reach it. The default is the value the method's sweeps used; "
+        "lower it for a cohort with genuinely small genomes, since the rest of bin_refinement "
+        "keeps candidates from 200 kb. Refused with --consolidator strict-refiner, --consolidator "
+        "dastool and --mw1-refinement, which prune no chosen set" % REFINER_MIN_BIN_LENGTH,
+    )
+    p.add_argument(
+        "--max-recall",
+        action="store_true",
+        help="with --consolidator refiner (the default), also keep a candidate that is itself high "
+        "quality when "
+        "the bins covering it are more contaminated, the signature of a chimera that has absorbed "
+        "a clean genome. Recovers 7 to 11 more near-complete genomes per CAMI cohort and takes "
+        "total bins per near-complete genome to 2.3-4.8x, against one near-complete bin per "
+        "near-complete genome without it, so it is off by default. Refused with --consolidator "
+        "strict-refiner, --consolidator dastool and --mw1-refinement, which have no novelty test "
+        "to override",
+    )
+    # The spellings these three flags had up to 2.1.7, still accepted and not advertised, because a
+    # published run request already uses them. Added after the current spellings so the defaults
+    # above are the ones argparse keeps.
+    p.add_argument("--coverage-max-covered", dest="max_covered", type=float, help=argparse.SUPPRESS)
+    p.add_argument("--coverage-min-length", dest="min_bin_length", type=int, help=argparse.SUPPRESS)
+    p.add_argument(
+        "--coverage-protect", dest="max_recall", action="store_true", help=argparse.SUPPRESS
     )
     p.add_argument(
         "--contamination-weight",
         type=bounded_float(0, None),
         default=None,
         metavar="W",
-        help="rank candidate bins by completeness - W * contamination (default %g). A lower W "
-        "favours more complete bins over cleaner ones. Refused with --mw1-refinement and "
-        "--consolidator dastool, which rank with the fixed weight %g"
-        % (CONTAMINATION_WEIGHT, CONTAMINATION_WEIGHT),
+        help="with --consolidator strict-refiner, rank candidate bins by completeness - W * "
+        "contamination (default %g). A lower W favours more complete bins over cleaner ones. "
+        "Refused with every other method, including the refiner, which rank on their own terms: "
+        "add --consolidator strict-refiner to use it" % CONTAMINATION_WEIGHT,
     )
     p.add_argument(
         "-a",
         "--assembly",
         help="assembly the bins came from (required by --consolidator dastool, which reads the "
-        "contigs itself; the default and --mw1-refinement do not need it)",
+        "contigs itself; the refiner and --mw1-refinement do not need it)",
     )
     p.add_argument(
         "--dastool-score",
@@ -332,7 +447,7 @@ def _parse_args(argv: List[str]) -> argparse.Namespace:
 
 
 def _mw1_only_options(args) -> List[str]:
-    """The options given in *args* that only metaWRAP 1's method uses."""
+    """The options given in *args* that only MetaWrap1's method uses."""
     found = []
     if not args.run_checkm:
         found.append("--skip-checkm")
@@ -349,72 +464,162 @@ def _mw1_only_options(args) -> List[str]:
     return found
 
 
+def _method_label(given: str) -> str:
+    """How to name a resolved consolidator in a message, as the user would have asked for it."""
+    return "--mw1-refinement" if given == MW1_CONSOLIDATOR else "--consolidator " + given
+
+
 def resolve_consolidator(args) -> str:
     """Set ``args.consolidator`` to the method this run uses, and return it.
 
-    The result is ``metawrap2`` (the default), ``metawrap1`` (metaWRAP 1's method) or ``dastool``.
+    The result is ``refiner`` (the default), ``strict-refiner`` (the gated method, the default up to
+    2.1.6), ``metawrap1`` (MetaWrap1's method) or ``dastool``.
 
-    * An old name in --consolidator is mapped (``hybrid`` to metawrap2, ``metawrap`` to metaWRAP 1's
-      method), with a note.
-    * --mw1-refinement selects metaWRAP 1's method. It conflicts with --consolidator metawrap2 or
-      dastool.
-    * Without --consolidator, an option that only metaWRAP 1's method uses (--skip-checkm,
+    * An old name in --consolidator is mapped (``coverage`` and ``default`` to the refiner,
+      ``metawrap2``, ``strict`` and ``hybrid`` to the strict refiner, ``metawrap`` to MetaWrap1's
+      method), with a one-line note.
+    * --mw1-refinement selects MetaWrap1's method. It conflicts with any --consolidator value.
+    * --coverage-consolidator asks for the refiner by name. It conflicts with any other
+      --consolidator value and with --mw1-refinement, since it is a method rather than an option
+      of one.
+    * Without --consolidator, an option that only MetaWrap1's method uses (--skip-checkm,
       --skip-refinement, --skip-consolidation, --refine-combinations, --keep-ambiguous,
       --remove-ambiguous) selects it, with a note, so those options work as they did up to 2.1.5.
-      With an explicit --consolidator metawrap2 they are an error.
-    * --contamination-weight is an error with any method other than metawrap2.
+      With an explicit --consolidator refiner or strict-refiner they are an error.
+    * --contamination-weight and --near-threshold-margin belong to the strict refiner and are an
+      error with any other, including the refiner. --max-covered, --max-recall and --min-bin-length
+      belong to the refiner and are an error with any other.
     """
     given = args.consolidator
     if given in CONSOLIDATOR_ALIASES:
         mapped = CONSOLIDATOR_ALIASES[given]
-        comm(
-            "--consolidator %s is an older name; using %s."
-            % (
-                given,
-                "--mw1-refinement" if mapped == MW1_CONSOLIDATOR else "--consolidator " + mapped,
-            )
-        )
+        comm("--consolidator %s is an older name; using %s." % (given, _method_label(mapped)))
         given = mapped
     if args.mw1_refinement:
         if given in CONSOLIDATORS:
             error(
                 "--mw1-refinement and --consolidator %s cannot be used together: each picks a "
                 "consolidator.\n"
-                "Drop --consolidator to use metaWRAP 1's method, or drop --mw1-refinement to use "
+                "Drop --consolidator to use MetaWrap1's method, or drop --mw1-refinement to use "
                 "%s." % (given, given)
             )
         given = MW1_CONSOLIDATOR
+    if bool(getattr(args, "ask_refiner", False)):
+        # The flag that opted into this method before it was the default and renamed still asks
+        # for it by name.
+        if given is None:
+            given = REFINER_CONSOLIDATOR
+        elif given != REFINER_CONSOLIDATOR:
+            label = _method_label(given)
+            error(
+                "--coverage-consolidator cannot be used with %s: it is a different selection "
+                "method, not an option of that one.\n"
+                "Drop --coverage-consolidator, or drop %s to use --consolidator %s (the "
+                "default)." % (label, label, REFINER_CONSOLIDATOR)
+            )
     mw1_options = _mw1_only_options(args)
     if given is None:
         if mw1_options:
             comm(
-                "%s applies to metaWRAP 1's refinement, so this run uses it (--mw1-refinement)."
+                "%s applies to MetaWrap1's refinement, so this run uses it (--mw1-refinement)."
                 % " and ".join(mw1_options)
             )
             given = MW1_CONSOLIDATOR
         else:
             given = DEFAULT_CONSOLIDATOR
-    elif given == "metawrap2" and mw1_options:
+    elif given in CANDIDATE_CONSOLIDATORS and mw1_options:
         error(
-            "--consolidator metawrap2 and %s cannot be used together: %s applies to metaWRAP 1's "
+            "--consolidator %s and %s cannot be used together: %s applies to MetaWrap1's "
             "refinement only.\n"
-            "Drop --consolidator metawrap2 to use metaWRAP 1's method, or drop %s."
-            % (mw1_options[0], mw1_options[0], mw1_options[0])
+            "Drop --consolidator %s to use MetaWrap1's method, or drop %s."
+            % (given, mw1_options[0], mw1_options[0], given, mw1_options[0])
         )
-    if args.contamination_weight is not None and given != "metawrap2":
-        label = "--mw1-refinement" if given == MW1_CONSOLIDATOR else "--consolidator " + given
+    if args.contamination_weight is not None and given != STRICT_CONSOLIDATOR:
+        label = _method_label(given)
+        reason = (
+            "which ranks candidates on CheckM2 completeness minus its own weighted CheckM2 "
+            "contamination term"
+            if given == REFINER_CONSOLIDATOR
+            else "which ranks bins with the fixed weight %g" % CONTAMINATION_WEIGHT
+        )
         error(
-            "--contamination-weight cannot be used with %s, which ranks bins with the fixed "
-            "weight %g.\n"
-            "Drop --contamination-weight, or drop %s to use the default consolidator."
-            % (label, CONTAMINATION_WEIGHT, label)
+            "--contamination-weight cannot be used with %s, %s.\n"
+            "Use --consolidator %s instead of %s to rank with a weight you choose, or drop "
+            "--contamination-weight." % (label, reason, STRICT_CONSOLIDATOR, label)
         )
+    margin = getattr(args, "near_threshold_margin", None)
+    if margin is not None and given != STRICT_CONSOLIDATOR:
+        label = _method_label(given)
+        reason = (
+            "which applies no -c gate to widen, so there is no near-threshold tier"
+            if given == REFINER_CONSOLIDATOR
+            else "which has no candidate ranking to tier"
+        )
+        error(
+            "--near-threshold-margin cannot be used with %s, %s.\n"
+            "Use --consolidator %s instead of %s, or drop --near-threshold-margin."
+            % (label, reason, STRICT_CONSOLIDATOR, label)
+        )
+    args.near_threshold_margins = _parse_margin(margin)
+    max_covered = float(getattr(args, "max_covered", 0.20))
+    if not 0.0 <= max_covered <= 1.0:
+        error("--max-covered takes a fraction between 0 and 1 (got %g)." % max_covered)
+    min_length = int(getattr(args, "min_bin_length", REFINER_MIN_BIN_LENGTH))
+    if min_length < 0:
+        error("--min-bin-length cannot be negative (got %d)." % min_length)
+    if given != REFINER_CONSOLIDATOR:
+        label = _method_label(given)
+        for flag, value, default in (
+            ("--max-covered", max_covered, 0.20),
+            ("--max-recall", bool(getattr(args, "max_recall", False)), False),
+            ("--min-bin-length", min_length, REFINER_MIN_BIN_LENGTH),
+        ):
+            if value != default:
+                error(
+                    "%s only applies to --consolidator %s, and this run uses %s.\n"
+                    "Drop %s to use %s as it is, or drop %s to use --consolidator %s (the "
+                    "default)."
+                    % (
+                        flag,
+                        REFINER_CONSOLIDATOR,
+                        label,
+                        flag,
+                        label,
+                        label,
+                        REFINER_CONSOLIDATOR,
+                    )
+                )
     if args.contamination_weight is None:
         args.contamination_weight = CONTAMINATION_WEIGHT
     if args.refine_combinations is None:
         args.refine_combinations = DEFAULT_COMBINATIONS
     args.consolidator = given
     return given
+
+
+def _parse_margin(value: Optional[str]) -> Tuple[float, float]:
+    """``"C,X"`` as (completeness points, contamination points); ``None`` as no margin.
+
+    Both must be at least 0, and a margin of 0,0 is the same as no margin at all.
+    """
+    if value is None:
+        return (0.0, 0.0)
+    parts = [p.strip() for p in str(value).split(",")]
+    if len(parts) != 2:
+        error(
+            "--near-threshold-margin takes two numbers separated by a comma, the completeness "
+            "points and the contamination points, for example '10,5'. Got %r." % value
+        )
+    out = []
+    for part, name in zip(parts, ("completeness", "contamination")):
+        try:
+            number = float(part)
+        except ValueError:
+            error("--near-threshold-margin %s must be a number, not %r." % (name, part))
+        if number < 0:
+            error("--near-threshold-margin %s cannot be negative (got %g)." % (name, number))
+        out.append(number)
+    return (out[0], out[1])
 
 
 def _split_bin_sets(values: Sequence[str]) -> List[str]:
@@ -465,6 +670,65 @@ def collect_bin_sets(args) -> List[str]:
                 "and be given with -b on its own." % ", ".join(missing)
             )
     return ordered
+
+
+def _refuse_empty_consolidation(
+    candidates: int,
+    scored: int,
+    assembly_bp: int,
+    refiner: bool,
+    completeness: float,
+    contamination: float,
+    min_length: Optional[int],
+    out: str,
+) -> None:
+    """Stop a run whose candidate pool is not empty but whose chosen set is.
+
+    A zero that is really a failure is the worst thing a consolidation can emit: it exits 0, it
+    reads as a sample that holds no recoverable genome, and every consumer reads the bin count
+    rather than the exit code. Two mechanisms reach here with nothing else visibly wrong:
+
+    * **Nothing carries a score.** With no usable scorer output every candidate is unscored and the
+      selection has nothing to rank. The run warns once per candidate, but a warning inside a long
+      log is not a stop.
+    * **Every candidate measures zero length.** Bin sizes are summed from the assembly by contig
+      name, and a name the assembly does not hold contributes nothing, so a naming mismatch between
+      the assembly and the bin sets puts every candidate under the minimum size and the prune
+      empties the chosen set.
+
+    The message says which of the two it is, so the next step is not a bisection.
+    """
+    lines = [
+        "consolidation chose no bins from %d candidate(s)." % candidates,
+        "This is refused rather than written as an empty result, because a bin count of zero",
+        "cannot be told apart from a sample that holds no recoverable genome.",
+        "",
+    ]
+    if not scored:
+        lines += [
+            "Cause: not one candidate carries a %s score." % ("CheckM2" if refiner else "CheckM"),
+            "Read the scorer's own log and the .stats.tsv files in %s." % out,
+        ]
+    elif assembly_bp == 0:
+        lines += [
+            "Cause: every contig length read from the assembly is zero, so every candidate",
+            "measures 0 bp and the minimum-size prune removes all of them. The usual reason is a",
+            "naming mismatch between the assembly given with -a and the bin sets.",
+        ]
+    elif refiner and min_length is not None:
+        lines += [
+            "%d candidate(s) were scored, so the chosen set was emptied by the limits that apply"
+            % scored,
+            "to it: minimum size %d bp (--min-bin-length) and a contamination ceiling of %.1f%%,"
+            % (min_length, contamination),
+            "the stricter of -x and this method's own 50%. Raise -x or lower --min-bin-length if",
+            "that is what you intend, and check that -a names the assembly the bin sets came from.",
+        ]
+    else:
+        lines += [
+            "%d candidate(s) were scored and none survived selection." % scored,
+        ]
+    error("\n".join(lines))
 
 
 def drop_empty_bin_sets(bin_sets: Sequence[str]) -> List[str]:
@@ -710,7 +974,8 @@ def _run_dastool(args, env: Optional[str], out: str, labels: Sequence[str]) -> N
     """Consolidate the bin sets in *out* with DAS_Tool, leaving the result as ``binsO``.
 
     binsO is where the built-in consolidation also writes, so the later steps (CheckM re-scoring,
-    the -c/-x cut, ranking plots, final layout, GUNC) are the same for both consolidators.
+    the post-consolidation cut, ranking plots, final layout, GUNC) are the same for every
+    consolidator. The cut itself follows the method; see `good_bins_refiner`.
     """
     work = os.path.join(out, "work_files")
     ensure_dir(work)
@@ -773,7 +1038,7 @@ def _run_dastool(args, env: Optional[str], out: str, labels: Sequence[str]) -> N
 
 
 def _candidate_set_dirs(out: str) -> List[str]:
-    """The derived-candidate sets of a default-consolidator run present in *out*, sorted."""
+    """The derived-candidate sets of a candidate-pool run present in *out*, sorted."""
     return [
         name
         for name in sorted(listdir(out))
@@ -782,7 +1047,7 @@ def _candidate_set_dirs(out: str) -> List[str]:
 
 
 def _build_candidate_pool(out: str, labels: Sequence[str]) -> None:
-    """Build the default consolidator's candidate pool from the input bin sets in *out*.
+    """Build the candidate pool from the input bin sets in *out*.
 
     The input bins are candidates where they are, in binsA, binsB, ... Each kind of derived
     candidate is written as its own bin set (``bins_candidates_union`` and so on) so the CheckM step
@@ -866,12 +1131,29 @@ def _read_stats_rows(stats_path: str) -> Dict[str, List[str]]:
     return rows
 
 
-def _consolidate_candidates(out: str, comp: float, cont: float, weight: float) -> None:
-    """Select the default consolidator's bins into ``binsO`` from the scored candidate pool.
+def _consolidate_candidates(
+    out: str,
+    comp: float,
+    cont: float,
+    weight: float,
+    margins: Tuple[float, float] = (0.0, 0.0),
+    refiner: bool = False,
+    max_covered: float = 0.20,
+    protect: bool = False,
+    refiner_contamination_weight: float = 2.0,
+    min_bin_length: int = REFINER_MIN_BIN_LENGTH,
+    refiner_contamination_ceiling: float = REFINER_CONTAMINATION_CEILING,
+) -> None:
+    """Select bins into ``binsO`` from the scored candidate pool.
 
-    Each candidate's score is read from the ``.stats.tsv`` of the set its file is in. The selected
-    bins share no contig, so they are not dereplicated. ``work_files/consolidated_bins.tsv`` records the
-    candidate behind each bin, how it was made and the score it was chosen on.
+    With *refiner* false this is the strict refiner (``--consolidator strict-refiner``): -c/-x gate
+    the pool and the chosen bins share no contig, so they are not dereplicated. With *refiner* true
+    this is the default (``--consolidator refiner``): nothing gates the pool, candidates are
+    admitted on novel sequence, and the limits apply to the chosen set.
+
+    Each candidate's score is read from the ``.stats.tsv`` of the set its file is in.
+    ``work_files/consolidated_bins.tsv`` records the candidate behind each bin, how it was made
+    and the score it was chosen on.
     """
     work = os.path.join(out, "work_files")
     with open(os.path.join(work, POOL_FILE)) as fh:
@@ -899,20 +1181,63 @@ def _consolidate_candidates(out: str, comp: float, cont: float, weight: float) -
     if unscored:
         warning("%d candidate bin(s) have no CheckM score and are not considered" % unscored)
 
-    result = _consolidation.select(
-        pool, scores, comp, cont, weight=weight, lookahead=True, lengths=lengths
-    )
+    comp_margin, cont_margin = margins
+    if refiner:
+        # The refiner does not take -c as a gate. A gate on the candidate pool
+        # deletes a genome before it can be chosen whenever the estimator misjudges its only good
+        # bin: on CAMI3 toy the estimator puts the best input bin of a truly near-complete genome
+        # at a median 12.2% completeness, which a 90/5 gate cannot see. The requested
+        # contamination sets a ceiling on the CHOSEN set, where it cannot remove a genome that is
+        # already represented; refiner_contamination_limit takes the stricter of it and the
+        # method's own ceiling, and the cleanup after dereplication applies the same limit.
+        result = _consolidation.select_coverage(
+            pool,
+            scores,
+            lengths,
+            contamination_weight=refiner_contamination_weight,
+            max_covered=max_covered,
+            protect=protect,
+            min_length=min_bin_length,
+            max_contamination=refiner_contamination_limit(cont, refiner_contamination_ceiling),
+        )
+    else:
+        result = _consolidation.select(
+            pool,
+            scores,
+            comp,
+            cont,
+            weight=weight,
+            lookahead=True,
+            lengths=lengths,
+            completeness_margin=comp_margin,
+            contamination_margin=cont_margin,
+        )
+    # Only under the refiner. The gated methods take -c/-x as a gate, so an empty chosen set there
+    # is the honest answer to a threshold nothing met, and writing the empty result is their
+    # documented contract. Under the refiner -c is not a gate, so an empty set cannot be explained
+    # by what was asked for and always means something upstream went wrong.
+    if refiner and pool and not result.chosen:
+        _refuse_empty_consolidation(
+            len(pool),
+            len(scores),
+            sum(lengths.values()),
+            refiner,
+            comp,
+            refiner_contamination_limit(cont, refiner_contamination_ceiling) if refiner else cont,
+            min_bin_length if refiner else None,
+            out,
+        )
     binsO = os.path.join(out, "binsO")
     ensure_dir(binsO)
     stats_lines = ["\t".join(_checkm.STATS_HEADER) + "\n"]
-    table = ["bin\tkind\tparents\tcompleteness\tcontamination\tscore\tcandidate\n"]
+    table = ["bin\tkind\tparents\tcompleteness\tcontamination\tscore\ttier\tcandidate\n"]
     for number, picked in enumerate(result.chosen, start=1):
         key = picked.candidate.signature
         shutil.copy(os.path.join(out, files[key]), os.path.join(binsO, bin_filename(number)))
         stem = os.path.splitext(bin_filename(number))[0]
         stats_lines.append("\t".join([stem] + rows[key][1:]) + "\n")
         table.append(
-            "%s\t%s\t%s\t%s\t%s\t%.4f\t%s\n"
+            "%s\t%s\t%s\t%s\t%s\t%.4f\t%s\t%s\n"
             % (
                 stem,
                 picked.candidate.kind,
@@ -920,6 +1245,7 @@ def _consolidate_candidates(out: str, comp: float, cont: float, weight: float) -
                 rows[key][1],
                 rows[key][2],
                 picked.score,
+                "requested" if picked.tier == 0 else "near_threshold",
                 files[key],
             )
         )
@@ -928,17 +1254,31 @@ def _consolidate_candidates(out: str, comp: float, cont: float, weight: float) -
     with open(os.path.join(work, CONSOLIDATED_BINS_FILE), "w") as fh:
         fh.writelines(table)
     kinds = _consolidation.count_kinds(result.chosen)
-    comm(
-        "selected %d bins (%s) at contamination weight %g; %d candidate(s) overlapped a "
-        "better one, %d derived candidate(s) were refused by the lookahead check"
-        % (
-            len(result.chosen),
-            ", ".join("%d %s" % (n, k) for k, n in kinds.items()),
-            weight,
-            result.blocked,
-            result.rejected_by_lookahead,
+    if refiner:
+        # No lookahead and no -c gate under this method, so neither count would mean anything.
+        comm(
+            "selected %d bins (%s) by score and sequence novelty at most %.0f%% already covered; "
+            "%d candidate(s) were passed over for offering too little novel sequence or for "
+            "failing the limits on the chosen set"
+            % (
+                len(result.chosen),
+                ", ".join("%d %s" % (n, k) for k, n in kinds.items()),
+                100.0 * max_covered,
+                result.blocked,
+            )
         )
-    )
+    else:
+        comm(
+            "selected %d bins (%s) at contamination weight %g; %d candidate(s) overlapped a "
+            "better one, %d derived candidate(s) were refused by the lookahead check"
+            % (
+                len(result.chosen),
+                ", ".join("%d %s" % (n, k) for k, n in kinds.items()),
+                weight,
+                result.blocked,
+                result.rejected_by_lookahead,
+            )
+        )
 
 
 def _refine(out: str, env: Optional[str], inputs: Sequence[str], dest: str) -> None:
@@ -982,6 +1322,154 @@ def _normalize_bin_extensions(bin_set_dir: str) -> None:
             os.replace(
                 os.path.join(bin_set_dir, f), os.path.join(bin_set_dir, stem + BIN_EXTENSION)
             )
+
+
+def _tier_map(out: str) -> Dict[str, str]:
+    """bin stem -> "requested" | "near_threshold", from the selector's own table.
+
+    Read rather than recomputed, so the cleanup cannot disagree with the selection about which
+    tier a bin is in.
+    """
+    path = os.path.join(out, "work_files", CONSOLIDATED_BINS_FILE)
+    tiers: Dict[str, str] = {}
+    if not os.path.isfile(path):
+        return tiers
+    with open(path) as fh:
+        header = fh.readline().rstrip("\n").split("\t")
+        try:
+            i_bin, i_tier = header.index("bin"), header.index("tier")
+        except ValueError:
+            return tiers
+        for line in fh:
+            cut = line.rstrip("\n").split("\t")
+            if len(cut) > max(i_bin, i_tier):
+                tiers[cut[i_bin]] = cut[i_tier]
+    return tiers
+
+
+TIER_COLUMN = "tier"
+REQUESTED_TIER = "requested"
+NEAR_THRESHOLD_TIER = "near_threshold"
+
+
+def annotate_tier(stats_path: str, tiers: Dict[str, str]) -> int:
+    """Add a ``tier`` column to a ``.stats.tsv``; return how many rows were annotated.
+
+    Without this, a consumer reading only the delivered `metawrap_*_bins.stats.tsv` cannot tell a
+    bin that met -c/-x from one a `--near-threshold-margin` admitted: the distinction lived only in
+    `work_files/consolidated_bins.tsv`, which a downstream tool has no reason to read. A bin the
+    selector did not tier - every bin of a run without a margin, and any bin that reached the final
+    set another way - is written as "requested", which is what it is.
+    """
+    if not os.path.isfile(stats_path):
+        return 0
+    with open(stats_path) as fh:
+        rows = [line.rstrip("\n").split("\t") for line in fh if line.strip()]
+    if not rows:
+        return 0
+
+    header = rows[0]
+    if TIER_COLUMN in header:
+        # Already annotated (a --resume re-ran this step): overwrite rather than append twice.
+        tier_at = header.index(TIER_COLUMN)
+    else:
+        tier_at = len(header)
+        header = header + [TIER_COLUMN]
+
+    width = len(header)
+    out: List[List[str]] = [header]
+    annotated = 0
+    for row in rows[1:]:
+        row = row + [""] * (width - len(row))
+        row[tier_at] = tiers.get(row[0], REQUESTED_TIER)
+        annotated += 1
+        out.append(row)
+    with open(stats_path, "w") as fh:
+        fh.writelines("\t".join(row) + "\n" for row in out)
+    return annotated
+
+
+def good_bins_tiered(
+    stats_path: str, comp: float, cont: float, margins, tiers: Dict[str, str]
+) -> List[str]:
+    """`good_bins`, but a near-threshold bin is judged against the WIDENED gate.
+
+    The post-consolidation cleanup exists to drop bins that fell below the thresholds after contig
+    dereplication. Applied with the requested comp/cont to every bin it deletes every bin a
+    `--near-threshold-margin` admitted, by construction, since those bins are defined as not
+    meeting the requested gate. That made the flag a no-op on the delivered bin set: on cami2_oral
+    the selector picked 278 bins and marked 27 near_threshold, and the cleanup removed exactly
+    those 27, leaving the output byte-identical to a no-margin run.
+
+    Tier 0 is judged against the requested thresholds exactly as before, so the guarantee that the
+    requested tier is unchanged is preserved here too. Only tier 1 gets the wider gate.
+    """
+    comp_margin, cont_margin = margins
+    good: List[str] = []
+    if not os.path.isfile(stats_path):
+        return good
+    with open(stats_path) as fh:
+        for line in fh:
+            if "completeness" in line or "compl" in line:
+                continue
+            cut = line.rstrip("\n").split("\t")
+            if len(cut) < 3:
+                continue
+            lo, hi = comp, cont
+            if tiers.get(cut[0]) == "near_threshold":
+                lo, hi = comp - comp_margin, cont + cont_margin
+            if lo <= float(cut[1]) <= 100 and 0 <= float(cut[2]) <= hi:
+                good.append(cut[0])
+    return good
+
+
+def refiner_contamination_limit(
+    cont: float, ceiling: float = REFINER_CONTAMINATION_CEILING
+) -> float:
+    """The contamination ceiling the refiner applies to its CHOSEN set.
+
+    The stricter of the requested -x and the method's own ceiling, so -x narrows the delivered set
+    and a -x looser than the ceiling does not relax it. One function for both the selection and
+    the post-dereplication cleanup, so the two cannot disagree about which bins are allowed.
+
+    Contamination is the one threshold this method does apply. -c is not a gate here (a gate on
+    the candidate pool deletes a genome before selection can reach it), and the ceiling runs on
+    the chosen set rather than the pool, where it cannot remove a genome that is already
+    represented. The arms in the published tables ran with the method's own ceiling alone, so a
+    run at a strict -x delivers fewer bins than those tables show.
+    """
+    return min(cont, ceiling)
+
+
+def good_bins_refiner(stats_path: str, cont: float, ceiling: float) -> List[str]:
+    """`good_bins`, but completeness is never a gate.
+
+    The post-consolidation cleanup under ``--consolidator refiner``, the default, whether it was
+    asked for by name, by ``--coverage-consolidator`` or by being the default. That method exists
+    because a completeness gate on the candidate pool deletes a genome before it can be chosen.
+    Re-applying `-c` to the consolidated set afterwards would undo that at the last step and leave
+    the method with no effect on the delivered bins: on a 90/5 run of the test fixture the
+    delivered set was two bins, both already above 90%.
+
+    Contamination is still honoured, as the stricter of `-x` and the method's own ceiling, where it
+    cannot remove a genome that is already represented. The limit comes from
+    `refiner_contamination_limit`, which the selection uses too, so the cleanup and the selection
+    cannot disagree.
+    """
+    limit = refiner_contamination_limit(cont, ceiling)
+    good: List[str] = []
+    if not os.path.isfile(stats_path):
+        return good
+    with open(stats_path) as fh:
+        for line in fh:
+            if "completeness" in line or "compl" in line:
+                continue
+            cut = line.rstrip("\n").split("\t")
+            if len(cut) < 3:
+                continue
+            if 0 <= float(cut[2]) <= limit:
+                good.append(cut[0])
+    return good
 
 
 def good_bins(stats_path: str, comp: float, cont: float) -> List[str]:
@@ -1097,16 +1585,20 @@ def _check_resumed_scorer(out: str, args, resume: bool) -> None:
             fh.write(wanted + "\n")
 
 
-#: Written under work_files by a default-consolidator run, so ``--resume`` can tell its output from
-#: metaWRAP 1's method, whose runs (including all runs from before 2.1.6) never write it.
+#: Written under work_files by a candidate-pool run (the refiner or the strict refiner), naming
+#: which of them it was, so ``--resume`` can tell those two apart and tell either from MetaWrap1's
+#: method, whose runs (including all runs from before 2.1.6) never write it. A new run writes the
+#: current name; a name an older run recorded is mapped through CONSOLIDATOR_ALIASES on read, so a
+#: run recorded as "coverage" or "metawrap2" resumes as the method it actually used.
 CONSOLIDATOR_FILE = "consolidator.txt"
 
 
 def _check_resumed_consolidator(out: str, args, ckpt) -> None:
-    """Stop a ``--resume`` that would continue a run with the other consolidation method.
+    """Stop a ``--resume`` that would continue a run with another consolidation method.
 
-    The two methods build different candidate sets, so continuing one with the other mixes them.
-    A metaWRAP 1 run is recognised by its finished Binning_refiner step.
+    MetaWrap1's method builds a different candidate set, and the two candidate-pool methods
+    select differently from the same pool, so continuing one as another mixes them. A MetaWrap1
+    run is recognised by its finished Binning_refiner step.
     """
     path = os.path.join(out, "work_files", CONSOLIDATOR_FILE)
     if ckpt.resume:
@@ -1114,24 +1606,28 @@ def _check_resumed_consolidator(out: str, args, ckpt) -> None:
         if os.path.isfile(path):
             with open(path) as fh:
                 recorded = fh.read().strip() or None
+            # A run started before the methods were renamed recorded the name of the day.
+            if recorded is not None:
+                recorded = CONSOLIDATOR_ALIASES.get(recorded, recorded)
         elif ckpt.finished("refine"):
             recorded = MW1_CONSOLIDATOR
         if recorded and recorded != args.consolidator and args.consolidator != "dastool":
             if recorded == MW1_CONSOLIDATOR:
                 error(
-                    "%s was started with metaWRAP 1's refinement (the default up to 2.1.5).\n"
+                    "%s was started with MetaWrap1's refinement (the default up to 2.1.5).\n"
                     "Resume with --mw1-refinement, or start again with --force to use the "
                     "current default." % out
                 )
             error(
-                "%s was started with the default consolidator (metawrap2).\n"
-                "Resume without --mw1-refinement, or start again with --force." % out
+                "%s was started with --consolidator %s.\n"
+                "Resume with --consolidator %s, or start again with --force."
+                % (out, recorded, recorded)
             )
     if dry_run():
         return
-    if args.consolidator != DEFAULT_CONSOLIDATOR:
+    if args.consolidator not in CANDIDATE_CONSOLIDATORS:
         if not ckpt.resume and os.path.isfile(path):
-            os.remove(path)  # left by a default-consolidator run this one replaces (--force)
+            os.remove(path)  # left by a candidate-pool run this one replaces (--force)
         return
     if not ckpt.resume or not os.path.isfile(path):
         os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -1290,14 +1786,15 @@ def main(argv: List[str]) -> int:
     # An external consolidator needs the assembly; check before copying bins or running prodigal.
     # DAS Tool is installed with CheckM1, so its env needs no separate check.
     external = args.consolidator == "dastool"
-    candidates = args.consolidator == "metawrap2"
+    candidates = args.consolidator in CANDIDATE_CONSOLIDATORS
+    refiner = args.consolidator == REFINER_CONSOLIDATOR
     external_env = env if external else None
     if external and not args.assembly:
         error(
             "--consolidator %s reads the assembly contigs, so it needs -a/--assembly.\n"
-            "Pass the assembly the bins were made from. The default consolidator "
-            "(--consolidator metawrap2) uses only the bins and does not need -a."
-            % args.consolidator
+            "Pass the assembly the bins were made from. The built-in consolidators "
+            "(--consolidator %s and --consolidator %s) use only the bins and do not need -a."
+            % (args.consolidator, REFINER_CONSOLIDATOR, STRICT_CONSOLIDATOR)
         )
     if external and not args.consolidate:
         # Reported as a conflict instead of resolved by precedence.
@@ -1311,7 +1808,7 @@ def main(argv: List[str]) -> int:
     if args.consolidator == MW1_CONSOLIDATOR and len(given) > MW1_MAX_BIN_SETS:
         error(
             "%d bin sets given, but --mw1-refinement takes at most %d.\n"
-            "metaWRAP 1's method refines and scores combinations of the bin sets with CheckM, so "
+            "MetaWrap1's method refines and scores combinations of the bin sets with CheckM, so "
             "its cost grows quickly with more sets. The default consolidator (without "
             "--mw1-refinement) takes any number of bin sets. Or refine in groups: consolidate "
             "the first few, then consolidate that result with the rest."
@@ -1508,7 +2005,7 @@ def main(argv: List[str]) -> int:
             # external consolidator scores bins itself. It would add the module's largest cost.
             comm(
                 "Skipping CheckM on the input bin sets: %s scores the bins itself. The "
-                "consolidated set is scored with CheckM below, as with the default consolidator."
+                "consolidated set is scored with CheckM below, as with the built-in methods."
                 % args.consolidator
             )
         elif args.run_checkm:
@@ -1556,7 +2053,14 @@ def main(argv: List[str]) -> int:
             announcement(
                 "CONSOLIDATING ALL BIN SETS FROM INTERSECTION, UNION AND DIFFERENCE CANDIDATES"
             )
-            if dry_run():
+            comm("selecting from the candidate pool with --consolidator %s" % args.consolidator)
+            if dry_run() and refiner:
+                comm(
+                    "(dry run) would select candidates into binsO by score and sequence novelty, "
+                    "at most %.0f%% of a candidate already covered"
+                    % (100.0 * float(getattr(args, "max_covered", 0.20)))
+                )
+            elif dry_run():
                 comm(
                     "(dry run) would select non-overlapping candidates into binsO by completeness "
                     "- %g * contamination" % args.contamination_weight
@@ -1565,7 +2069,17 @@ def main(argv: List[str]) -> int:
                 binsO = os.path.join(out, "binsO")
                 # A crashed attempt leaves a partial binsO.
                 shutil.rmtree(binsO, ignore_errors=True)
-                _consolidate_candidates(out, comp, cont, args.contamination_weight)
+                _consolidate_candidates(
+                    out,
+                    comp,
+                    cont,
+                    args.contamination_weight,
+                    getattr(args, "near_threshold_margins", (0.0, 0.0)),
+                    refiner=refiner,
+                    max_covered=float(getattr(args, "max_covered", 0.20)),
+                    protect=bool(getattr(args, "max_recall", False)),
+                    min_bin_length=int(getattr(args, "min_bin_length", REFINER_MIN_BIN_LENGTH)),
+                )
                 ckpt.done("consolidate")
             else:
                 comm("skipping consolidation (already done; --resume)")
@@ -1667,6 +2181,20 @@ def main(argv: List[str]) -> int:
             if rescore:
                 binsO = os.path.join(out, "binsO")
                 if _checkm.count_bins(binsO) == 0:
+                    if refiner:
+                        error(
+                            "Consolidation produced no bins: no candidate offered enough novel "
+                            "sequence, or none cleared the limits on the chosen set (at least "
+                            "%d bp and at most %g%% contamination).\n"
+                            "The per-bin-set scores are in %s/bins*.stats. --min-bin-length "
+                            "lowers the length floor, which is the limit a cohort of genuinely "
+                            "small genomes hits first."
+                            % (
+                                int(getattr(args, "min_bin_length", REFINER_MIN_BIN_LENGTH)),
+                                refiner_contamination_limit(cont),
+                                out,
+                            )
+                        )
                     error(
                         "Consolidation produced no bins: no bin from any bin set met "
                         "the quality thresholds of >%s%% completeness and <%s%% "
@@ -1692,7 +2220,16 @@ def main(argv: List[str]) -> int:
                     ttable=args.checkm2_ttable,
                 )
                 comm("Removing bins below the quality thresholds...")
-                good = set(good_bins(stats, comp, cont))
+                _margins = getattr(args, "near_threshold_margins", (0.0, 0.0))
+                _tiers = _tier_map(out) if any(_margins) else {}
+                if refiner:
+                    # The cleanup follows the method: under the refiner -c was never a gate, so
+                    # re-applying it here would undo the selection at the last step.
+                    good = set(good_bins_refiner(stats, cont, REFINER_CONTAMINATION_CEILING))
+                elif _tiers:
+                    good = set(good_bins_tiered(stats, comp, cont, _margins, _tiers))
+                else:
+                    good = set(good_bins(stats, comp, cont))
                 for f in list(os.listdir(binsO)):
                     if f.endswith(BIN_EXTENSION) and os.path.splitext(f)[0] not in good:
                         print(
@@ -1707,11 +2244,10 @@ def main(argv: List[str]) -> int:
                     fh.write(lines[0])
                     for line in lines[1:]:
                         cut = line.rstrip("\n").split("\t")
-                        if (
-                            len(cut) >= 3
-                            and comp <= float(cut[1]) <= 100
-                            and 0 <= float(cut[2]) <= cont
-                        ):
+                        # The same tier-aware decision as the removal above, reused rather than
+                        # recomputed, so the stats file and the bin directory cannot disagree
+                        # about which bins survived.
+                        if len(cut) >= 3 and cut[0] in good:
                             fh.write(line)
                 comm(
                     "Bin quality re-scored after contig dereplication: %d bins pass the "
@@ -1876,6 +2412,26 @@ def main(argv: List[str]) -> int:
                 counts = _mimag.tally(assessments)
                 if counts[_mimag.MimagTag.HIGH_UNVERIFIED]:
                     comm(_mimag.NO_EVIDENCE_HINT)
+
+        # ── which tier each delivered bin came from ─────────────────────────────────────────
+        # Only with a margin: a run without one delivers the requested tier and nothing else, and
+        # a column that reads "requested" in every row would be noise. Written last, so the
+        # column order is stable no matter which of the steps above ran.
+        if not dry_run() and os.path.isdir(final_bins):
+            _final_margins = getattr(args, "near_threshold_margins", (0.0, 0.0))
+            if any(_final_margins):
+                _final_tiers = _tier_map(out)
+                n = annotate_tier(final_bins + STATS_SUFFIX, _final_tiers)
+                near = sum(
+                    1
+                    for path in fasta_files(final_bins)
+                    if _final_tiers.get(os.path.splitext(os.path.basename(path))[0])
+                    == NEAR_THRESHOLD_TIER
+                )
+                comm(
+                    "tiered %d bins in %s: %d near_threshold, %d requested"
+                    % (n, os.path.basename(final_bins) + STATS_SUFFIX, near, n - near)
+                )
 
         # Recovery and chimerism caveats for the final set (see metawrap2.recovery).
         if not dry_run() and args.assembly and os.path.isdir(final_bins):

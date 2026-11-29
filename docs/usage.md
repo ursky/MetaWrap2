@@ -39,10 +39,10 @@ metawrap2 cohort samples.toml -o study/ -t 32 -j 4   # assemble and bin each sam
 
 - `group_samples` chooses which samples share an assembly, before the plan is built, and writes
   `SAMPLE_GROUPS/groups.tsv`. On 50 gut metagenomes its grouping recovered 89 dereplicated clean
-  high-quality MAGs at 19.3 GB of peak assembly memory, against 22 at 1.8 GB for one assembly per
-  sample, for the same CPU-hours. That is one cohort, and the method was developed on it: its 50
-  runs come from 18 donors, so grouping by similarity partly means grouping by donor, and the
-  held-out cohort has not reported yet. `--grouper {anneal,linkage,budget,none}` picks how, and
+  high-quality MAGs at 19.3 GB of peak assembly memory, against 22 for one assembly per sample, for
+  the same CPU-hours. The method was developed on that cohort, whose 50 runs come from 18 donors, so
+  grouping by similarity partly means grouping by donor there; three further cohorts, two with a
+  gold standard, have since reported and are what the published comparisons rest on. `--grouper {anneal,linkage,budget,none}` picks how, and
   `--no-grouping` goes back to one assembly per sample. The memory ceiling and the other flags are
   passed under `[modules]`:
 
@@ -81,6 +81,29 @@ metawrap2 cohort samples.toml -o study/ -t 32 -j 4   # assemble and bin each sam
   `--device cuda:N` in the sheet keeps that card for every sample.
 - The sheet is read once, when the run starts, so edits to it take effect on the next `--resume`;
   `[limits]` in `metawrap2.toml` is re-read by every step.
+
+### What the pipeline passes on
+
+`bin_refinement` delivers every bin its consolidator chose. Under the refiner, its default, that is
+not the same as every bin meeting `-c`/`-x`: `-c` is not applied as a gate, by design, so the
+module's folder holds bins below it ([Modules](modules.md#bin_refinement)).
+
+`run` and `cohort` therefore pass on a gated subset. After the refinement stage the driver writes
+`BIN_REFINEMENT/passing_<c>_<x>_bins` (per co-assembly group under `cohort`) holding the bins above
+`-c` and below `-x`, with their own names and their own `.stats.tsv`, and `reassemble_bins`,
+`quant_bins`, `dereplicate`, `blobology`, `classify_bins` and `annotate_bins` read that folder. So a
+pipeline run's MAG set is the one it has always been, whichever consolidator ran.
+
+| folder | holds |
+|---|---|
+| `BIN_REFINEMENT/metawrap_<c>_<x>_bins` | what the module delivered: every bin its consolidator chose, named for the thresholds the run used |
+| `BIN_REFINEMENT/passing_<c>_<x>_bins` | what the next steps read: the subset above `-c` and below `-x` |
+
+The gated folder is rebuilt from the refined set every time the stage is reached, including on a
+`--resume` that skips refinement, so it cannot hold a bin the current scores no longer pass. With
+`--skip-checkm` there are no scores to select on, so the whole set is passed on and the run says so.
+Running `bin_refinement` on its own gives the module's folder and no gated one; filter its
+`.stats.tsv` if you want the same subset.
 
 ## Running on Slurm
 
@@ -512,6 +535,15 @@ For a variant with several binners, ranked metrics come from:
 3. otherwise per-set numbers are recorded under `metric__<bin set>`, and `score` lists which
    variants it did not rank and why (summing overlapping sets would count a genome more than once).
 
+The directory name reports the `-c`/`-x` of the run and, under `bin_refinement`'s refiner, is not a
+claim that every bin in it meets them: that method does not gate on
+completeness ([Modules](modules.md#bin_refinement)). `score` reads the module's own folder, not the
+gated one a pipeline passes on ([What the pipeline passes on](#what-the-pipeline-passes-on)). It
+re-scores the bins and counts the tiers itself, so `bins_near_complete` and `bins_high_quality` are
+unaffected, but `bins_total` on such a set counts more bins than a run of `--consolidator
+strict-refiner` leaves, and a comparison whose arms mix the two methods is comparing bin sets selected on different
+rules.
+
 ## Yes/no columns in tables
 
 `gunc_pass` in a `.stats.tsv`, `provirus` in CheckV's quality summary, `Trusted` in cctyper's
@@ -544,6 +576,12 @@ call reads as supported by zero tools, so a genome's calls would all be reported
 Bins are named `bin_001.fasta` for every binner, from 1, zero-padded. Numbers are per binner:
 `metabat2_bins/bin_001` and `maxbin2_bins/bin_001` are unrelated. For CheckM or GTDB-Tk, use
 `-x fasta`.
+
+Note the asymmetry if you are scripting around a run: `bin_refinement` **reads** a folder of bins
+ending `.fa` or `.fasta`, and always **writes** `.fasta`. A wrapper that globs `*.fa` over an output
+folder therefore finds nothing and reports zero bins for a run that delivered hundreds, which is a
+mistake that has been made in practice. Glob `*.fasta`, or count the rows of the delivered
+`.stats.tsv` instead, which has one row per bin.
 
 ## Other flags
 

@@ -205,7 +205,7 @@ class Dataset:
 
 @dataclass(frozen=True)
 class External:
-    """Another pipeline run in place of MetaWrap2 in one arm of a comparison, such as metaWRAP 1.
+    """Another pipeline run in place of MetaWrap2 in one arm of a comparison, such as MetaWrap1.
 
     The arm is declared in the registry, so it gets the same inputs, samples, budget and cost
     measurement as the native arms.
@@ -214,7 +214,7 @@ class External:
       runner resolved; the arm cannot name inputs of its own.
     * *bins*: where its bins are written under its output directory. The runner publishes them as
       ``<arm name>_bins`` so the scorer finds them.
-    * *env*: the conda env its tools are in. metaWRAP 1.3.0 needs CheckM 1.0.18 and Python 2.7.
+    * *env*: the conda env its tools are in. MetaWrap1 needs CheckM 1.0.18 and Python 2.7.
     * *version* or *version_command*: one is required, and the runner records the version.
     """
 
@@ -396,7 +396,7 @@ def _external(entry: Dict[str, Any], where: str, module: str) -> External:
     if not isinstance(env, str) or not env.strip():
         raise RegistryError(
             "%s: an external arm needs 'env', the conda environment with the pipeline's tools "
-            "(metaWRAP 1.3.0, for example, needs Python 2.7)." % where
+            "(MetaWrap1, for example, needs Python 2.7)." % where
         )
     if not (entry.get("version") or entry.get("version_command")):
         raise RegistryError(

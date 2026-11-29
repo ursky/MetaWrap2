@@ -25,7 +25,7 @@ Usage (``reassemble_bins`` does this for you)::
       | python -m metawrap2.scripts.filter_reads_for_bin_reassembly \\
             original_bins/ reads_for_reassembly/ 2 5
 
-A rewrite of the original metaWRAP script with the same recruitment rules and output. Two
+A rewrite of the original MetaWrap1 script with the same recruitment rules and output. Two
 behaviours differ, both noted at their call sites: SAM flags are tested with bitwise masks
 instead of by indexing into ``bin(flag)`` (which raised IndexError on small flag values), and
 contigs are matched on their id instead of the whole header (so bins with tool-added header
