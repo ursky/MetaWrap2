@@ -1,3 +1,9 @@
+Added - MEGAHIT preset selection for assembly
+	`assembly --megahit-preset` accepts `meta-large` and `meta-sensitive`
+	for paired-read assembly and the MEGAHIT stage of hybrid assembly.
+	Study sheets can select the preset through [modules].assembly.
+	Assembly checks the saved preset before reusing a MEGAHIT output
+	directory and reports a mismatch before starting the assembler.
 MetaWrap2 v=2.1.8
 	A new default consolidator for bin_refinement that applies no completeness gate to the candidate
 		pool, a near-threshold margin for the gated method, -x honoured as a ceiling on the new

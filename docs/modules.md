@@ -37,6 +37,22 @@ libraries use `--trimmer trim-galore` or `--fastp-quality-trim`.
 
 Metagenomic assembly with MEGAHIT (default) or metaSPAdes, plus QC.
 
+- `--megahit-preset {meta-large,meta-sensitive}` selects a MEGAHIT preset.
+  Omit the flag to use MEGAHIT's standard settings. In hybrid mode
+  (`--megahit --metaspades`), the preset applies to the MEGAHIT assembly
+  of reads left over after metaSPAdes.
+
+For a large soil coassembly, add the preset to the study sheet's `[modules]`
+section. If `assembly` already has options, append the preset to that entry.
+
+```toml
+[modules]
+assembly = "--megahit-preset meta-large"
+```
+
+When retrying a failed assembly with a different preset, move the failed
+`ASSEMBLY` directory aside and resume the study. This gives MEGAHIT a fresh
+output directory while keeping the completed read-QC outputs available.
 - `--metaspades` - on three CAMI2 GI samples co-assembled, a 38% longer N50 (12.9 kb vs 9.3 kb) for
   3.2x the CPU-hours, 9.7x the peak memory (140 GB vs 15 GB) and 14% fewer bases assembled. Use it
   when contiguity matters and the memory is available. Re-measure with

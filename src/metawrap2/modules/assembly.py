@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import json
 import os
 import re
 import shutil
@@ -87,8 +88,10 @@ EXTRACT_UNMAPPED = (
     "set -o pipefail; {align}"
     " | " + PY + " -m metawrap2.scripts.sam_to_fastq --unmapped - > {fastq}"
 )
-MEGAHIT_LEFTOVERS = "megahit -r {reads} -o {out} -t {threads} -m {mem} --tmp-dir {tmp}"
-MEGAHIT_PAIRED = "megahit -1 {r1} -2 {r2} -o {out} --tmp-dir {tmp} -t {threads} -m {mem} --continue"
+MEGAHIT_LEFTOVERS = "megahit -r {reads} -o {out} -t {threads} -m {mem} --tmp-dir {tmp}{preset}"
+MEGAHIT_PAIRED = (
+    "megahit -1 {r1} -2 {r2} -o {out} --tmp-dir {tmp} -t {threads} -m {mem} --continue{preset}"
+)
 # MEGAHIT writes no graph: the de Bruijn graph exists only as the per-k contigs in
 # intermediate_contigs/, which MEGAHIT's toolkit converts to FASTG. On an oral sample (117 MB
 # final.contigs.fa), k141.contigs.fa converted to a 235 MB fastg in 1.8 s on one core, so it is done
@@ -187,6 +190,11 @@ def _parse_args(argv: List[str]) -> argparse.Namespace:
         help="minimum length of assembled contigs (default 1000)",
     )
     p.add_argument("--megahit", action="store_true", help="assemble with MEGAHIT (default)")
+    p.add_argument(
+        "--megahit-preset",
+        choices=("meta-large", "meta-sensitive"),
+        help="use a MEGAHIT preset (default: use MEGAHIT's standard settings)",
+    )
     p.add_argument(
         "--metaspades",
         action="store_true",
@@ -305,9 +313,37 @@ def _extract_unmapped(args, env, spades_out):
             os.remove(spent)
 
 
+def _check_megahit_preset(output: str, requested: Optional[str]) -> None:
+    """Check the saved preset before MEGAHIT --continue reloads its options."""
+    directory = os.path.join(output, "megahit")
+    if not os.path.isdir(directory):
+        return
+
+    path = os.path.join(directory, "options.json")
+    if not requested and not os.path.exists(path):
+        return
+
+    try:
+        with open(path) as fh:
+            options = json.load(fh)
+        if not isinstance(options, dict):
+            raise ValueError("expected a JSON object")
+        saved = options.get("presets", "")
+    except (OSError, ValueError) as exc:
+        error(f"Cannot verify MEGAHIT preset in {path}: {exc}. Use a fresh assembly output.")
+
+    if saved != (requested or ""):
+        error(
+            f"MEGAHIT preset in {path} is {saved or 'default'}, "
+            f"but this run requests {requested or 'default'}. "
+            f"Move {output} aside or use a fresh assembly output."
+        )
+
+
 def _run_megahit(args, env, megahit_out, spades_out, hybrid, settings):
     announcement("ASSEMBLING READS WITH MEGAHIT")
     tmp = scratch_dir(settings, args.output, "megahit")
+    preset = Raw(f" --presets {args.megahit_preset}" if args.megahit_preset else "")
     mem = args.memory * MEGAHIT_MEM_BYTES
     if hybrid:
         unused_fastq = os.path.join(args.output, "unused_by_metaspades.fastq")
@@ -315,6 +351,7 @@ def _run_megahit(args, env, megahit_out, spades_out, hybrid, settings):
         run(
             fill_command(
                 MEGAHIT_LEFTOVERS,
+                preset=preset,
                 reads=unused_fastq,
                 out=megahit_out,
                 threads=args.threads,
@@ -330,6 +367,7 @@ def _run_megahit(args, env, megahit_out, spades_out, hybrid, settings):
         run(
             fill_command(
                 MEGAHIT_PAIRED,
+                preset=preset,
                 r1=args.reads_1,
                 r2=args.reads_2,
                 out=megahit_out,
@@ -655,8 +693,10 @@ def main(argv: List[str]) -> int:
         inputs=[p for p in [args.reads_1, args.reads_2, *(args.long_reads or [])] if p],
     )
 
-    ckpt = make_checkpoint(args.output)
     try:
+        if do_megahit:
+            _check_megahit_preset(args.output, args.megahit_preset)
+        ckpt = make_checkpoint(args.output)
 
         if output_existed():
             warning("%s already exists." % args.output)

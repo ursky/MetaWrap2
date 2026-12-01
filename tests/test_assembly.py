@@ -1,8 +1,13 @@
 import io
+import json
+import shlex
 import subprocess
 import sys
 
+import pytest
+
 from metawrap2 import aligners
+from metawrap2.commands import run as study_run
 from metawrap2.modules import assembly
 from metawrap2.scripts import rm_short_contigs, sam_to_fastq
 
@@ -86,3 +91,53 @@ def test_rm_short_contigs_filters_by_actual_sequence_length(tmp_path):
     assert "NODE_1_length_2000" in text
     assert "NODE_3_length_3000" in text  # kept although it follows a short contig
     assert "NODE_2_length_500" not in text
+
+
+@pytest.mark.parametrize("hybrid", [False, True])
+@pytest.mark.parametrize("preset", [None, "meta-large", "meta-sensitive"])
+def test_study_megahit_preset_reaches_assembler(tmp_path, monkeypatch, hybrid, preset):
+    flags = ["--megahit", "--metaspades"] if hybrid else []
+    if preset:
+        flags += ["--megahit-preset", preset]
+
+    sheet = tmp_path / "study.toml"
+    sheet.write_text(
+        '[settings]\nsteps = ["assembly"]\n'
+        '[modules]\n'
+        f'assembly = "{" ".join(flags)}"\n'
+        '[[samples]]\nname = "soil"\nr1 = "r1.fq"\nr2 = "r2.fq"\n'
+    )
+    study = study_run.load_sheet(str(sheet))
+    (step,) = study_run.plan_steps(study, study_run.Layout(str(tmp_path)))
+    args = assembly._parse_args(step.argv + ["-t", "2", "-m", "8"])
+
+    commands = []
+    monkeypatch.setattr(
+        assembly, "run", lambda cmd, **kwargs: commands.append(shlex.split(cmd))
+    )
+    monkeypatch.setattr(assembly, "scratch_dir", lambda *args: str(tmp_path / "scratch"))
+    monkeypatch.setattr(assembly, "fs_move", lambda *args: None)
+    monkeypatch.setattr(assembly, "expect_file", lambda *args: None)
+
+    assembly._run_megahit(
+        args, None, str(tmp_path / "megahit"), str(tmp_path / "metaspades"), hybrid, None
+    )
+
+    (cmd,) = commands
+    assert ("-r" in cmd) == hybrid
+    assert ("--continue" in cmd) == (not hybrid)
+    if preset:
+        assert cmd[cmd.index("--presets") + 1] == preset
+    else:
+        assert "--presets" not in cmd
+
+
+@pytest.mark.parametrize("saved, requested", [("", "meta-large"), ("meta-large", None)])
+def test_changed_megahit_preset_requires_fresh_output(tmp_path, saved, requested):
+    directory = tmp_path / "megahit"
+    directory.mkdir()
+    (directory / "options.json").write_text(json.dumps({"presets": saved}))
+
+    assembly._check_megahit_preset(str(tmp_path), saved or None)
+    with pytest.raises(SystemExit):
+        assembly._check_megahit_preset(str(tmp_path), requested)
