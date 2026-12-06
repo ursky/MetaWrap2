@@ -1,22 +1,22 @@
 # MetaWrap2: a flexible end-to-end pipeline for genome-resolved functional metagenomics
 
-**From reads to annotated MAGs, with every default chosen by a benchmark.**
+From reads to annotated MAGs. Every default is chosen by a benchmark; the measurements are in [docs/benchmarks.md](docs/benchmarks.md).
 
 [![Release](https://img.shields.io/github/v/tag/ursky/MetaWrap2?label=release)](releases/index.md)
 ![Python](https://img.shields.io/badge/python-3.10%E2%80%933.14-blue)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
-MetaWrap2 is the successor to the widely used and cited [MetaWrap1](https://github.com/bxlab/metaWRAP) metagenomics data analysis pipeline. It is completely new software, with a modern Python implementation, automated installation, provenance tracking, and many more user-friendly features. It keeps and modernizes MetaWrap1's main modules while also adding learned binners, chimera filtering, cohort-scale workflows and in-depth hierarchical functional annotation. The MetaWrap2 pipeline not only represents the state-of-the-art for recovering and post-processing metagenome-assembled genomes (MAGs) from Illumina short reads, but it also goes further, bringing functional and taxonomic insights and cross-sample analysis for microbiome research projects.
+MetaWrap2 recovers metagenome-assembled genomes from Illumina short reads and annotates them: read QC, assembly, binning with up to six binners, consolidation, chimera filtering, taxonomy, and hierarchical functional annotation. It is a Python reimplementation of [MetaWrap1](https://github.com/bxlab/metaWRAP), keeping its modules and adding learned binners, cohort-scale workflows, automated multi-environment installation and provenance tracking.
 
 ![MetaWrap2 modules](docs/figures/metawrap2_overview.png)
 
-## Why MetaWrap2
+## Features
 
 - **More genomes.** `--preset deep` recovers more near-complete genomes than MetaWrap1 on every
   dataset tested: 23% to 95% more on CAMI2 and CAMI3, and 8% to 69% more clean MAGs on four real
   datasets.
 - **Faster.** On the MetaWrap1 paper's own gut samples the default recovers 17% more clean genomes
-  in 1.5 hours instead of 36.5 hours. These speed gains become even more prominent with large samples or multi-sample co-assemblies.
+  in 1.5 hours instead of 36.5 hours.
 - **Cleaner bins.** Every final bin is checked for chimeras with GUNC and tagged with its MIMAG
   quality tier. Bins are scored with CheckM2 by default.
 - **Automated multi-env installation.** 55 tools in 16 conda environments that MetaWrap2 builds, checks
@@ -103,22 +103,22 @@ end on these datasets. The consolidator comparison is in
 
 ![Clean MAGs, chimeric bins and cost per end-to-end pipeline](docs/figures/e2e_pipelines_clean_hq.png)
 
-MetaWrap2 2.1.2, VEBA 2.5.3, nf-core/mag 5.5.0, Aviary 0.14.0 and metagenome-ATLAS 19.0.1, from
-reads to MAGs on six datasets. Every arm assembled the same reads with MEGAHIT as one co-assembly
-and otherwise ran at its own defaults, and every output bin set was rescored with one CheckM2 and
-GUNC pass.
+MetaWrap2 2.1.8, VEBA 2.5.3, nf-core/mag 5.5.0, Aviary 0.14.0, metagenome-ATLAS 19.0.1 and
+MetaWrap1, from reads to MAGs on six datasets. Every arm assembled the same reads with MEGAHIT as
+one co-assembly and otherwise ran at its own defaults, and every output bin set was rescored with
+one CheckM2 and GUNC pass, counted per bin.
 
-MetaWrap2 recovers the most clean high-quality MAGs on all six datasets (230/120/126/84/90/75
-against the best competitor's 226/105/111/78/84/60) and has the lowest share of chimeric bins on all
-six, and AMBER, a second scorer with its own reference data, puts it first on high-quality bins on
-all four synthetic datasets. VEBA recovers more clean near-complete MAGs on four of six, and
+MetaWrap2 recovers the most clean high-quality MAGs on all six datasets, 244/119/118/80/88/70
+against the best competitor's 236/105/111/78/84/60, and has the lowest share of chimeric bins on all
+six. AMBER, a second scorer with its own reference data, puts it first on high-quality bins on all
+four synthetic datasets. VEBA recovers more clean near-complete MAGs on four of six, and
 nf-core/mag and ATLAS each edge MetaWrap2 on AMBER purity on one dataset, within one standard error.
 MetaWrap2 used the most CPU of any arm, mostly binning and almost all of that COMEBin on CPU;
-removing COMEBin brings it to VEBA's cost, and nf-core/mag is the most expensive per dataset. The
-MetaWrap2 arm ran 2.1.2, which consolidates with the MetaWrap1 method (now `--mw1-refinement`); the
-same bin sets re-consolidated with `--consolidator strict-refiner`, the default in 2.1.6, gain 3 and
-9 clean HQ MAGs on the two real datasets, tie on CAMI3 toy and lose 1 to 2 on each CAMI2 site. The
-default has since moved to `--consolidator refiner`, which is not an arm in that comparison. Given
+removing COMEBin brings it to VEBA's cost, and nf-core/mag is the most expensive per dataset.
+
+`deep` leads `default` on five of the six datasets and `default` leads on CAMI2 gastrointestinal,
+80 clean HQ against 78. Both arms consolidate with `--consolidator refiner`, the 2.1.8 default.
+Given
 the same bin sets and scored against one gold standard per cohort, the refiner recovers more
 distinct genomes than DAS Tool, Binette, MAGScoT, UniteM and each input binner at both quality
 tiers on three of the four CAMI cohorts, and at the high-quality tier on the fourth, emitting 1.4
@@ -194,13 +194,13 @@ Measured memory per step, GPU memory per binner and the full database table are 
 - [Modules](docs/modules.md): every module's options
 - [Benchmarks](docs/benchmarks.md): every measurement behind the defaults
 - [Coming from MetaWrap1](docs/metawrap1.md): changed defaults and how to restore each, file renames
-- [Release notes](releases/index.md): the current release is [2.1.8](releases/2.1.8.md)
+- [Release notes](releases/index.md): the current release is [2.1.9](releases/2.1.9.md)
 
 ## Help and contributing
 
 Report bugs and ask questions in [GitHub issues](https://github.com/ursky/MetaWrap2/issues). Include
 the output of `metawrap2 -v`, the full error and the run's `metawrap2.log`. Development setup is in
-[CONTRIBUTING.md](CONTRIBUTING.md) and planned work in [PLANNED_FEATURES.md](PLANNED_FEATURES.md).
+[CONTRIBUTING.md](.github/CONTRIBUTING.md).
 
 MetaWrap2 is released under the [MIT License](LICENSE).
 

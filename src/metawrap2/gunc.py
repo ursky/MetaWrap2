@@ -18,9 +18,10 @@ from typing import Dict, List, NamedTuple, Optional
 from .cmdtemplate import fill_command
 from .command import run, runner
 from .constants import BIN_EXTENSION
+from .logging import warning
 from .utils import FLAG_MISSING as _FLAG_MISSING
 from .utils import FLAG_WORDS as _FLAG_WORDS
-from .utils import flag_text
+from .utils import flag_text, write_rows_atomic
 
 #: GUNC's clade-separation-score threshold; above it a bin is called chimeric. 0.45 is GUNC's
 #: published cut-off (Orakov et al., Genome Biology 2021;22:178), kept for comparability.
@@ -194,8 +195,13 @@ def run_gunc(
 def annotate_stats(stats_path: str, verdicts: Dict[str, Verdict]) -> int:
     """Add ``gunc_css`` and ``gunc_pass`` to a ``.stats.tsv``; return how many rows were annotated.
 
-    A bin GUNC did not score gets empty cells, not a pass or a fail. The verdict is written with
-    :func:`metawrap2.utils.flag_text`, the one spelling every reader of the column accepts.
+    A bin GUNC did not score gets ``pending`` in ``gunc_pass`` and an empty ``gunc_css``, not a
+    pass and not a fail: a reader testing for ``no`` would otherwise count an unscored bin as
+    clean, which is how one campaign read 491 of 491 bins clean while GUNC was still running. The
+    verdict is written with :func:`metawrap2.utils.flag_text`, the one spelling every reader of
+    the column accepts, and ``pending`` is in :data:`metawrap2.utils.FLAG_MISSING`, so MetaWrap2
+    reads it back as a row that states nothing. The table is replaced atomically, so a consumer
+    reading it during this call sees either the table without these columns or the finished one.
     """
     if not os.path.isfile(stats_path):
         return 0
@@ -225,7 +231,15 @@ def annotate_stats(stats_path: str, verdicts: Dict[str, Verdict]) -> int:
             row[css_at] = "%.4f" % verdict.css
             row[pass_at] = flag_text(verdict.passed)
             annotated += 1
+        else:
+            row[pass_at] = flag_text(None, pending=True)
         out.append(row)
-    with open(stats_path, "w") as fh:
-        fh.writelines("\t".join(row) + "\n" for row in out)
+    write_rows_atomic(stats_path, out)
+    pending = len(out) - 1 - annotated
+    if pending:
+        warning(
+            "%d of %d bins in %s have no GUNC verdict and are written gunc_pass=pending; a bin "
+            "with that cell is not scored and must not be counted as clean"
+            % (pending, len(out) - 1, os.path.basename(stats_path))
+        )
     return annotated

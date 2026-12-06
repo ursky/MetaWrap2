@@ -59,13 +59,40 @@ def test_a_sibling_tool_of_the_same_env_is_still_reachable(runner, tmp_path, mon
 
 
 def test_a_tool_the_env_does_not_hold_falls_back_to_the_env_manager(runner, tmp_path, monkeypatch):
+    """The fallback enters the env by prefix, because this one is outside the active root.
+
+    A tmp_path env is exactly the case GitHub issue 11 reports: it exists and works, and ``-n``
+    could never find it, so the fallback has to name the prefix.
+    """
     prefix = _fake_env(tmp_path, "metawrap2-binning", "metabat2")
     monkeypatch.setattr("metawrap2.config.env_prefix", lambda env: str(prefix))
+    monkeypatch.setattr("metawrap2.config.prefix_in_active_root", lambda p: False)
     monkeypatch.setattr(command.shutil, "which", lambda name: "/usr/bin/" + name)
     argv, extra = runner.in_env("metawrap2-binning", ["semibin2", "single_easy_bin"])
     assert argv[:2] == ["mamba", "run"]
-    assert argv[-4:] == ["-n", "metawrap2-binning", "semibin2", "single_easy_bin"]
+    assert argv[-4:] == ["-p", str(prefix), "semibin2", "single_easy_bin"]
     assert extra == {}
+
+
+def test_an_env_inside_the_active_root_is_still_entered_by_name(runner, tmp_path, monkeypatch):
+    """`-n` stays the form for a normal named env, which is what every existing install uses."""
+    prefix = _fake_env(tmp_path, "metawrap2-binning", "metabat2")
+    monkeypatch.setattr("metawrap2.config.env_prefix", lambda env: str(prefix))
+    monkeypatch.setattr("metawrap2.config.prefix_in_active_root", lambda p: True)
+    monkeypatch.setattr(command.shutil, "which", lambda name: "/usr/bin/" + name)
+    argv, _extra = runner.in_env("metawrap2-binning", ["semibin2", "single_easy_bin"])
+    assert argv[-4:] == ["-n", "metawrap2-binning", "semibin2", "single_easy_bin"]
+
+
+def test_a_dry_run_never_embeds_a_machine_path(runner, tmp_path, monkeypatch):
+    """A printed plan has to be runnable by hand on another machine, so it keeps `-n`."""
+    prefix = _fake_env(tmp_path, "metawrap2-binning", "metabat2")
+    monkeypatch.setattr("metawrap2.config.env_prefix", lambda env: str(prefix))
+    monkeypatch.setattr("metawrap2.config.prefix_in_active_root", lambda p: False)
+    runner.dry_run = True
+    argv = runner.env_prefix("metawrap2-binning")
+    assert argv[-2:] == ["-n", "metawrap2-binning"]
+    assert str(prefix) not in " ".join(argv)
 
 
 def test_a_missing_env_falls_back_to_the_env_manager(runner, monkeypatch):
@@ -126,8 +153,11 @@ def test_an_env_with_activation_hooks_goes_through_the_env_manager(runner, tmp_p
     monkeypatch.setattr(command.shutil, "which", lambda name: "/usr/bin/" + name)
     argv, extra = runner.in_env("metawrap2-binqc", ["checkm2", "predict"])
     assert extra == {}
-    assert "run" in argv and "metawrap2-binqc" in argv
-    assert str(prefix) not in " ".join(argv)
+    # The env manager runs it, rather than the shortcut invoking the binary directly. The env is
+    # named by prefix here because a tmp_path env is outside the active root; what this test pins
+    # is that the hooks are honoured, not which selector reaches them.
+    assert argv[0] == "mamba" and "run" in argv
+    assert os.path.join(str(prefix), "bin", "checkm2") != argv[0]
 
 
 def test_an_env_whose_hook_directory_is_empty_still_takes_the_shortcut(

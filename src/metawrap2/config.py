@@ -750,12 +750,20 @@ def env_dirs() -> List[str]:
             if not line:
                 continue
             path = line.replace("*", " ").split()[-1]
-            if os.path.isdir(path):
-                dirs.append(
-                    os.path.dirname(path)
-                    if os.path.basename(os.path.dirname(path)) == "envs"
-                    else path
-                )
+            if not os.path.isdir(path):
+                continue
+            parent = os.path.dirname(path)
+            if os.path.basename(parent) == "envs":
+                # A named env under a conda root: its parent is a directory of envs.
+                dirs.append(parent)
+            else:
+                # Either a conda root (the base env, listed as the root itself) or an env made
+                # with `--prefix` somewhere of the user's choosing. The root holds its named envs
+                # under `envs`; the prefix env is not inside a directory of envs at all and is
+                # found by name through `listed_env_prefixes` instead. Adding `path` here, as
+                # this did before, made the env a container of itself and so invisible: the
+                # lookup then asked for `<prefix>/<name>` (GitHub issue 11).
+                dirs.append(os.path.join(path, "envs"))
         if dirs:
             break
 
@@ -911,15 +919,65 @@ def explain_unknown_name(name: str) -> List[str]:
     return lines
 
 
+def listed_env_prefixes() -> Dict[str, str]:
+    """Basename to prefix for every env the installed env manager lists.
+
+    ``conda env list`` reports a prefix per env, and an env created with ``--prefix`` can sit in a
+    directory that holds nothing else and is named anything at all. Such an env has no directory
+    of envs to search, so it is matched on the last component of its own path, which is the name
+    ``mamba env create --prefix .../metawrap2-reads`` gives it. Envs whose basename collides keep
+    the first the manager listed, which is the order :func:`env_dirs` prefers too.
+    """
+    found: Dict[str, str] = {}
+    for prog in ("conda", "mamba", "micromamba"):
+        exe = shutil.which(prog)
+        if not exe:
+            continue
+        try:
+            out = subprocess.run(
+                [exe, "env", "list"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                timeout=60,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            continue
+        for line in (out.stdout or "").splitlines():
+            line = line.split("#", 1)[0].strip()
+            if not line:
+                continue
+            path = os.path.normpath(line.replace("*", " ").split()[-1])
+            if not os.path.isdir(path):
+                continue
+            if os.path.isdir(os.path.join(path, "envs")):
+                # A conda root, listed because its base env is one. Its directory name is not an
+                # env name - conda calls that env `base` - so mapping it here would answer yes to
+                # a name like `miniforge3`.
+                continue
+            found.setdefault(os.path.basename(path), path)
+        if found:
+            break
+    return found
+
+
 def conda_env_exists(env: str) -> bool:
-    """True if a conda env named *env* exists in any of conda's environment directories.
+    """True if a conda env named *env* exists, wherever the env manager keeps it.
+
+    Two ways an env can be found, because conda offers two ways to make one. A named env lives in
+    some directory of envs, which :func:`env_dirs` enumerates. An env made with ``--prefix`` lives
+    wherever it was put and is listed by prefix, which :func:`listed_env_prefixes` matches by its
+    last path component.
 
     This includes other conda installations: ``conda env list`` reads the machine-wide
-    ``~/.conda/environments.txt``. Such an env is usable only by prefix, so callers that run in it
-    must use :func:`env_prefix` and ``-p <prefix>``; ``-n <name>`` resolves only against the
-    active root.
+    ``~/.conda/environments.txt``. An env outside the active root is usable only by prefix, so
+    callers that run in it must use :func:`env_prefix` and ``-p <prefix>``; ``-n <name>`` resolves
+    only against the active root. :meth:`metawrap2.command.CommandRunner.env_prefix` does that.
     """
-    return any(os.path.isdir(os.path.join(d, env)) for d in env_dirs())
+    if any(os.path.isdir(os.path.join(d, env)) for d in env_dirs()):
+        return True
+    return env in listed_env_prefixes()
 
 
 def check_databases(settings: Settings) -> List[Tuple[str, str, bool, str]]:
@@ -940,12 +998,17 @@ def check_databases(settings: Settings) -> List[Tuple[str, str, bool, str]]:
 
 
 def env_prefix(env: str) -> Optional[str]:
-    """Where a conda env lives, or None if it does not exist."""
+    """Where a conda env lives, or None if it does not exist.
+
+    Directories of envs are searched first, so a named env in the active root wins over an env of
+    the same name created with ``--prefix`` elsewhere; the prefix list is the fallback that makes
+    the second kind usable at all.
+    """
     for directory in env_dirs():
         candidate = os.path.join(directory, env)
         if os.path.isdir(candidate):
             return candidate
-    return None
+    return listed_env_prefixes().get(env)
 
 
 def active_conda_root() -> Optional[str]:

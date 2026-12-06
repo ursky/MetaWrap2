@@ -60,11 +60,11 @@ def test_no_database_is_downloaded_by_default(calls, monkeypatch):
 
 
 def test_the_example_config_matches_the_starter_config():
-    """`metawrap2.toml.example` is generated from DEFAULT_CONFIG.
+    """`docs/metawrap2.toml.example` is generated from DEFAULT_CONFIG.
 
     They used to be maintained separately, and the example went out of date.
     """
     import pathlib
 
-    example = pathlib.Path(__file__).resolve().parent.parent / "metawrap2.toml.example"
+    example = pathlib.Path(__file__).resolve().parent.parent / "docs" / "metawrap2.toml.example"
     assert example.read_text() == config_cmd.DEFAULT_CONFIG

@@ -37,6 +37,13 @@ libraries use `--trimmer trim-galore` or `--fastp-quality-trim`.
 
 Metagenomic assembly with MEGAHIT (default) or metaSPAdes, plus QC.
 
+A re-run over an existing output directory resumes MEGAHIT from its own checkpoints only when that
+directory can be resumed: `opts.txt` and a non-empty `checkpoints.txt` present, and every
+checkpointed k with its `intermediate_contigs/k*.contigs.fa` on disk. An attempt killed between a
+checkpoint and its contigs leaves a directory MEGAHIT's continue mode exits on rather than repairs,
+so where that is the state and no finished assembly is there, MetaWrap2 says so in the log and
+clears its own MEGAHIT directory to start the assembly over.
+
 - `--metaspades` - on three CAMI2 GI samples co-assembled, a 38% longer N50 (12.9 kb vs 9.3 kb) for
   3.2x the CPU-hours, 9.7x the peak memory (140 GB vs 15 GB) and 14% fewer bases assembled. Use it
   when contiguity matters and the memory is available. Re-measure with
@@ -44,6 +51,42 @@ Metagenomic assembly with MEGAHIT (default) or metaSPAdes, plus QC.
 - `--megahit --metaspades` - hybrid mode: MEGAHIT assembles the reads that did not map to the
   metaSPAdes scaffolds, and the two are merged. The alignment is piped into the filter (nothing
   written to disk) and the scaffold index is deleted once the FASTQ is written.
+- `--megahit-args`, `--metaspades-args` - extra arguments appended to that assembler's command
+  line, for a flag this module does not expose: `--megahit-args '--no-local --min-count 3'`. An
+  argument MetaWrap2 sets itself is refused by name (`-o`, `-1`, `-2`, `-r`, `-t`, `-m`,
+  `--tmp-dir`, `--continue`, `--restart-from`), because a second one would either be ignored or
+  send the output where the module does not look for it. Anything passed this way is part of the
+  run's own record, since the result depends on it.
+- `--filter-reads` - thin reads whose k-mers the co-assembly group already covers before
+  assembling, with `mw2norm`. Off by default. **`mw2norm` is in no MetaWrap2 environment**, so
+  `install-env` does not provide it and `doctor` does not probe for it; install it yourself and put
+  it on PATH. Without it the run stops at the filter step and says so rather than reporting a
+  missing command.
+
+  The assembler sees the filtered reads and nothing else does. The paths recorded for the run stay
+  the raw ones, so a later `coverage` aligns the raw reads and the binners keep the
+  differential-coverage signal thinning flattens. One invocation covers the whole group, because a
+  read is dropped when the group already covers its k-mers.
+
+  On six cohorts of 1 to 20 samples it removed 59% to 80% of read pairs, cut peak assembly memory
+  by 54% to 81% and assembly wall clock by 29% to 54%, and recovered as many clean MAGs as
+  assembling every read. Its own pass costs 4.0 to 8.8 CPU-hours and runs on about 1.4 cores, so it
+  adds wall clock even where it saves CPU. It is off by default because one 18-sample group outside
+  that set lost 16.7 of 118 clean MAGs.
+
+  `--filter-target` (20) is the coverage it thins towards, `--filter-k` (20) the k-mer length,
+  `--filter-alpha` (1.0) the exponent on fully redundant reads, `--filter-redundant-quantile`
+  (0.25) when a read counts as fully redundant, `--filter-per-sample-cap` (2) the cap on one
+  sample's share of the group's kept pairs, and `--filter-memory` the sketch size in GB (this run's
+  budget by default). `--filter-alpha 1.3` was measured on all six cohorts and is never better.
+
+  In a `run` or `cohort` study, enable it from the sample sheet rather than the command line:
+
+  ```toml
+  [modules]
+  assembly = ["--filter-reads", "--filter-target", "30"]
+  ```
+
 - `--aligner` - the aligner for hybrid mode, from the registry `binning` and `blobology` use.
   Default bwa. On a 273k-scaffold metaSPAdes assembly and its 3-sample reads, bwa took 5.45
   CPU-hours and passed 2,867,680 unmapped reads to MEGAHIT; minimap2 took 0.62 and passed 4,113,486
@@ -137,6 +180,15 @@ Initial binning with metaBAT2, MaxBin2, CONCOCT, SemiBin2, VAMB and/or COMEBin. 
 has no default binner and needs at least one binner flag or a preset; `metawrap2 run` uses metaBAT2
 and SemiBin2 (as of 2026-10-09), which needs the `metawrap2-learned` environment (~1.5 GB of
 pytorch, built by `quickstart`).
+
+Reads are positional, and `-1`/`-2` are accepted as in `assembly`, repeatable and mixable with
+positional files. A bin or read directory that yields nothing names the suffixes it does hold:
+MetaWrap1 writes bins as `.fa` where MetaWrap2 reads `.fasta`, and that message is what tells the
+two apart.
+
+With no `--device`, the learned binners train on the CPU so that a run is reproducible on any host.
+On a machine with GPUs the run now says so and names `--device cuda`, which was about thirty times
+faster per epoch on the run that was measured; the default itself is unchanged.
 
 `--near-threshold-margin C,X` keeps bins that fall short of `-c`/`-x` by up to C completeness
 points and X contamination points, for example `--near-threshold-margin 10,0` with `-c 90 -x 5`.
@@ -363,9 +415,15 @@ Other options:
   With `--depth` as well, the table serves metaBAT2 and MaxBin2, the BAMs the rest, and nothing is
   aligned.
 - `--keep-bams` - keep the per-sample BAMs, `.bai` indexes and the aligner's index. By default these
-  are deleted from `work_files/` once every binner has its depth (on one real sample, 0.6 GB of 1.0 GB;
-  in a cohort about 5 GB of BAM per sample; minimap2's `.mmi` for a 154 MB assembly is 479 MB).
-  Deleting them clears the `align_reads` checkpoint, so a later `--resume` that adds a binner
+  are deleted from `work_files/` once every binner has its depth. **Budget for them by read volume,
+  not by a flat figure per sample**: the BAM is roughly the size of the sample's compressed reads,
+  and while it is being written the `samtools sort` temporaries beside it come to about as much
+  again. On one deeply sequenced sample, 287 million read pairs against a 1.2 GB assembly, that was
+  13 GB of BAM and 33 GB of temporaries, a 46 GB peak for one sample; on one ordinary real sample
+  it is 0.6 GB of 1.0 GB. minimap2's `.mmi` for a 154 MB assembly is 479 MB. A larger `-m` gives
+  the sort a larger buffer and so fewer, larger temporaries. The learned binners cannot read a
+  depth table, so a run with SemiBin2, VAMB, COMEBin or CONCOCT needs the BAMs and this is its peak
+  disk. Deleting them clears the `align_reads` checkpoint, so a later `--resume` that adds a binner
   realigns.
 
 Depth table: `metawrap2.depth` implements `jgi_summarize_bam_contig_depths`'s algorithm (identity
@@ -412,12 +470,13 @@ group's assembly:
 
 | grouping | groups | peak RSS | clean HQ MAGs | clean NC MAGs |
 |---|---:|---:|---:|---:|
-| the default | 5 | 27.2 GB | 113 | 55 |
-| the default | 2 | 41.5 GB | 110 | 42 |
-| the default | 10 | 31.4 GB | 103 | 48 |
+| the default | 5 | 22.8 GB | 89 | 39 |
 | `--grouper anneal -k 5` | 5 | 19.3 GB | 89 | 45 |
+| the default | 2 | 32.5 GB | 86 | 28 |
+| the default | 10 | 24.5 GB | 85 | 37 |
 | MAGNETO, its best arm | 2 | 28.1 GB | 82 | 30 |
 | `--grouper linkage -k 2` | 2 | 29.8 GB | 82 | 33 |
+| the default | 18 | 24.3 GB | 81 | 36 |
 | MAGNETO at the same k | 5 | 17.5 GB | 73 | 34 |
 | `--grouper linkage -k 10` | 10 | 8.5 GB | 67 | 36 |
 | MAGNETO at the same k | 10 | 8.5 GB | 57 | 27 |
@@ -427,12 +486,20 @@ group's assembly:
 Assembly CPU-hours are flat across every arm (38 to 57, plus 11 to 15 for binning and scoring),
 because the total input is fixed however it is partitioned. Grouping spends memory, not CPU.
 
+The four default arms of this table were re-measured for 2.1.9. They had been assembled from reads
+restored before quality control, which inflated them: the five-group arm read 113 clean
+high-quality MAGs at 27.2 GB and reads 89 at 22.8 GB on the controlled reads. Every arm in the table
+is now on the same reads, which is what makes the rows comparable at all.
+
 Every method decision above was made on this one cohort, whose 50 runs come from only 18 donors, so
 grouping by similarity partly means grouping by donor. Three further cohorts have since reported,
 including two with a gold standard and one real cohort with no replicate structure, and they are
 what the comparisons now rest on: at a matched memory budget this grouping leads every competing arm
-by 5 to 103 genomes or ties it, several apparent margins turn out to be one partition scored twice,
-and a margin of 4 genomes or fewer is run-to-run noise. Those tables, the matched-k results, the
+of that table by 5 to 103 genomes or ties it, several apparent margins turn out to be one partition
+scored twice, and a margin of 4 genomes or fewer is run-to-run noise. One band runs the other way
+and is worth knowing before you plan a run: below about 25 GB on the water cohort every arm of ours
+is capped on group size rather than grouped freely, and there a coarser grouping buys more MAGs than
+a size cap does. Those tables, the matched-k results, the
 effect of dereplication on the ranking and the rest of the caveats are in
 [Benchmarks](benchmarks.md#4-co-assembly-grouping-for-cohorts).
 
@@ -507,6 +574,17 @@ metawrap2 binning -a s0/final_assembly.fasta --depth cohort_coverage/depth/s0.tx
 
 Outputs: `<out>/depth/<label>.txt` per assembly, with the original contig names.
 
+Reads are positional here, as in `binning`, and `-1`/`-2` are accepted as well, repeatable for
+several samples and mixable with positional files: `-1 s0_1.fastq -2 s0_2.fastq -1 s1_1.fastq -2
+s1_2.fastq` is the same cohort as the positional form above. An unpaired `-1` is an error, and a
+positional read file beginning with a dash is reported as a flag this module does not have rather
+than as an unreadable file.
+
+`-m` bounds the sort buffer the aligner streams into. `samtools sort` keeps 768 MB per thread of
+its own accord, which eight sort threads turn into about 6 GB whatever the run was given, so
+without `-m` that is what the stage uses; with it the sort gets a quarter of the budget and never
+less than 256 MB per thread. `--coverage fairy` holds no per-base data and ignores it.
+
 - `-a label=path` - label each assembly (otherwise `sample_N/final_assembly.fasta` would label every
   sample `final_assembly`). Duplicate labels, and labels that match no contig, are errors.
 - `--separator` - character used to prefix contigs with their label (`s0~k141_1`); default `~`,
@@ -532,6 +610,24 @@ Outputs: `<out>/depth/<label>.txt` per assembly, with the original contig names.
   metawrap2 coverage --coverage fairy -a s0=s0/final_assembly.fasta -a s1=s1/final_assembly.fasta \
       -o cohort_coverage/ s0_1.fastq s0_2.fastq s1_1.fastq s1_2.fastq
   ```
+
+**What this step costs, and why a big group looks hung.** Depth comes from `samtools depth -a`,
+which emits one row per position per BAM, including every position at zero coverage. The row count
+is therefore the catalogue's length times the number of samples, independent of how deep the
+sequencing is, and those rows are parsed in Python. One measured case: a 1,116,321,756-base
+assembly over 18 samples is about 20.1 billion rows and took 2.96 h for one pass, around 1.9
+million rows per second, to write a 106 MB table.
+
+For essentially that whole time the `samtools` processes sit blocked writing their stdout pipe,
+because the reader is the bottleneck, and the kernel wait state is `anon_pipe_write`. That is the
+normal steady state of this step and not a stall. `ps` makes it look worse than it is: its %CPU
+column is an average over the process's whole lifetime, so a long-running job reads near zero there
+while working. **Watch the depth table's size on disk, not `ps`, before concluding that a run is
+stuck**, and expect hours on a gigabase co-assembly of many samples. Killing it discards the whole
+pass; one group measured here was killed 3.66 h in and had to start again.
+
+If that cost does not fit the time available, `--coverage fairy` replaces the alignment and the
+per-base pass with sketches, in minutes rather than hours, at the accuracy shown above.
 
 Environment: binning's, `metawrap2-bins` (`metawrap2 install-env coverage` builds or finds it),
 which also holds fairy.

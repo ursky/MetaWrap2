@@ -1,6 +1,6 @@
 # Contributing
 
-The full guide is [CONTRIBUTING.md](https://github.com/ursky/MetaWrap2/blob/main/CONTRIBUTING.md)
+The full guide is [CONTRIBUTING.md](https://github.com/ursky/MetaWrap2/blob/main/.github/CONTRIBUTING.md)
 in the repository. Setup and the test run:
 
 ```bash

@@ -8,7 +8,7 @@ from __future__ import annotations
 import hashlib
 import os
 import tempfile
-from typing import Dict, Optional, Tuple
+from typing import Dict, Iterable, Optional, Sequence, Tuple
 
 from .constants import CONTAMINATION_WEIGHT, DEREPLICATION_TIEBREAK
 
@@ -64,7 +64,13 @@ FLAG_WORDS: Dict[str, bool] = {
 
 #: Cells that state no verdict: an empty cell, and the missing-value words a table written through
 #: a dataframe library carries (GUNC writes ``nan`` for a bin it could not assess).
-FLAG_MISSING: Tuple[str, ...] = ("", "na", "n/a", "nan", "none", "-")
+#: What MetaWrap2 writes in a yes/no column for a row a step has not reached yet. An empty cell
+#: and a pass are one token apart for a reader who tests `cell == "no"`, and a consumer reading a
+#: stats file while GUNC was still scoring counted every unscored bin as clean that way, reporting
+#: 491 of 491 bins clean where the finished run had 18 failures. A row that says `pending` cannot
+#: be read as a pass by accident, and :func:`parse_flag` still reads it as "nothing stated".
+FLAG_PENDING = "pending"
+FLAG_MISSING: Tuple[str, ...] = ("", "na", "n/a", "nan", "none", "-", FLAG_PENDING)
 
 #: :data:`FLAG_WORDS` as one line, for an error message and for --help text.
 FLAG_VOCABULARY = "yes/no, y/n, true/false, t/f, pass/fail, passed/failed, 1/0 (any case)"
@@ -100,9 +106,38 @@ def parse_flag(raw: object, *, path: str, column: str, row: str) -> Optional[boo
     )
 
 
-def flag_text(verdict: Optional[bool]) -> str:
-    """*verdict* as MetaWrap2 writes it: ``yes``, ``no``, or an empty cell for None."""
-    return FLAG_BLANK if verdict is None else (FLAG_YES if verdict else FLAG_NO)
+def flag_text(verdict: Optional[bool], *, pending: bool = False) -> str:
+    """*verdict* as MetaWrap2 writes it: ``yes``, ``no``, or nothing stated for None.
+
+    With *pending*, None is written as :data:`FLAG_PENDING` instead of an empty cell: the step
+    that fills the column has not reached this row, which is a different thing from a row it
+    reached and could not score.
+    """
+    if verdict is None:
+        return FLAG_PENDING if pending else FLAG_BLANK
+    return FLAG_YES if verdict else FLAG_NO
+
+
+def write_rows_atomic(path: str, rows: Iterable[Sequence[str]]) -> None:
+    """Write tab-separated *rows* to *path* so no reader ever sees a half-written table.
+
+    Several of MetaWrap2's tables are rewritten in place to add columns, and every one of them is
+    read by something else: the bin stats table by any consumer of a run, the depth table by the
+    binners. Truncating the file and writing it again leaves a window in which the table is short
+    a column or a row, and a reader in that window gets a wrong answer rather than an error. The
+    rows go to a temporary file in the same directory and are moved over the target, which is
+    atomic within a filesystem, so a reader sees either the old table or the new one.
+    """
+    directory = os.path.dirname(os.path.abspath(path))
+    handle, tmp = tempfile.mkstemp(dir=directory, prefix=".tmp-", suffix=".tsv")
+    try:
+        with os.fdopen(handle, "w") as fh:
+            fh.writelines("\t".join(row) + "\n" for row in rows)
+        os.replace(tmp, path)
+    except BaseException:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+        raise
 
 
 #: Linux gives a unix-domain socket address 108 bytes of ``sun_path`` including the terminator, so

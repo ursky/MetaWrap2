@@ -150,6 +150,23 @@ metawrap2 install-db gunc              # 6.7 GB download, ~13 GB installed; or p
 `bin_refinement` checks for this database, and for the scorer's, before CheckM starts. If it is missing, the error says
 to install it or pass `--skip-gunc`.
 
+### Environments in a directory of your own
+
+`metawrap2 install-env` creates each environment in the conda installation it finds, which is what
+most installs want. On a shared machine where the home directory is small or the conda root is
+read-only, the environments can be created by hand wherever there is room, with the name MetaWrap2
+expects as the last component of the path:
+
+```bash
+mamba env create --prefix /scratch/me/mw2-envs/metawrap2-reads -f src/metawrap2/envs/reads.yaml
+```
+
+`metawrap2 doctor` finds an environment made that way, and a run enters it with `-p <prefix>`
+rather than `-n <name>`, because a name resolves only against the active conda root. The one
+requirement is that the last component of the path is the environment's name, so
+`.../metawrap2-reads` and not `.../reads` or `.../mw2_reads`. `metawrap2 doctor reads` prints the
+prefix it found, which is the quickest way to confirm the path is the one that will be used.
+
 ## Databases
 
 ```bash

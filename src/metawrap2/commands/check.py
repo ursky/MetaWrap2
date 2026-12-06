@@ -22,9 +22,11 @@ from ..config import (
     OPTIONAL_ENV_OWNERS,
     OPTIONAL_ENVS,
     conda_env_exists,
+    env_prefix,
     explain_unknown_name,
     legacy_module_for,
     load_settings,
+    prefix_in_active_root,
     resolve_env_name,
     tool_in_env,
     tools_for_name,
@@ -107,7 +109,14 @@ def check_command(text: str, config: Optional[str] = None) -> int:
         if not settings.use_conda_envs:
             print("  OK       %-19s (conda envs disabled; using PATH)" % env)
         elif conda_env_exists(env):
-            print("  OK       %-19s conda env" % env)
+            # An env outside the active conda root is entered with `-p <prefix>`, so print the
+            # prefix: it is the surprising case, and the one where a user needs to see which of
+            # several same-named envs the run will use (GitHub issue 11).
+            prefix = env_prefix(env)
+            if prefix and not prefix_in_active_root(prefix):
+                print("  OK       %-19s conda env at %s" % (env, prefix))
+            else:
+                print("  OK       %-19s conda env" % env)
         else:
             missing += 1
             target = module if env == own else env[len("metawrap2-") :]

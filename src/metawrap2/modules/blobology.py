@@ -19,7 +19,7 @@ import os
 from typing import List, Optional
 
 from .. import blastdb as _blastdb
-from ..aligners import ALIGNERS, DEFAULT_ALIGNER, INDEX_SUFFIXES, index_path
+from ..aligners import ALIGNERS, DEFAULT_ALIGNER, INDEX_SUFFIXES, index_path, with_index_batch
 from ..cliformat import make_parser
 from ..command import tool_path_in_env
 from ..config import MODULE_ENVS, load_settings
@@ -262,8 +262,9 @@ def main(argv: List[str]) -> int:
             aligner = ALIGNERS[args.aligner]
             index = index_path(assembly_copy, args.aligner)
             comm("Indexing %s" % assembly_copy)
+            index_cmd, _batch = with_index_batch(aligner["index_cmd"], args.aligner, assembly_copy)
             run(
-                fill_command(aligner["index_cmd"], assembly=assembly_copy, index=index),
+                fill_command(index_cmd, assembly=assembly_copy, index=index),
                 env=env,
                 tool="%s index" % args.aligner,
             )

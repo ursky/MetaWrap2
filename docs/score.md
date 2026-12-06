@@ -25,7 +25,12 @@ one tool, conda env and database.
 `-o/<bin set>/`, and the input directories are not written to.
 
 The table has the columns `bin_refinement` writes, in the same order: the CheckM header, then
-`gunc_css`/`gunc_pass` from GUNC, then `mimag_tag`/`mimag_rrna`/`mimag_trnas`. Anything that reads
+`gunc_css`/`gunc_pass` from GUNC, then `mimag_tag`/`mimag_rrna`/`mimag_trnas`. A bin GUNC did not
+score reads `gunc_pass=pending`, which is a row that states nothing rather than a pass: a reader
+that tests the column for `no` would otherwise count it as clean, and that is how one campaign
+read 491 of 491 bins clean from a table whose GUNC run had not finished. The table is also
+replaced rather than rewritten in place, so a reader during the run sees either the table before
+those columns or the finished one. Anything that reads
 a refined bin set's `.stats.tsv` (the benchmark scorer, the MAG table, scripts keyed on column
 positions) reads a rescored one unchanged.
 
@@ -81,6 +86,6 @@ metawrap2 install-db gunc
 - The unbinned catch-all (`unbinned.fasta`) is skipped, since it is not a genome.
 - A `.stats.tsv` written by another tool can spell `gunc_pass` as `True`/`False` or `1`/`0`.
   Every yes/no cell is read through one vocabulary and normalised to `yes`/`no`, with an empty
-  cell, `na`, `nan` or `-` meaning the bin was not assessed
+  cell, `na`, `nan`, `-` or `pending` meaning the bin was not assessed
   ([Yes/no columns in tables](usage.md#yesno-columns-in-tables)). A value outside it stops the read,
   naming the file, the column, the bin and the value, and `score` exits 1.

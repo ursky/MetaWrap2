@@ -107,8 +107,10 @@ __all__ = [
     "listdir",
     "make_checkpoint",
     "memory_arg",
+    "merge_paired_read_args",
     "optional_env_for",
     "output_existed",
+    "paired_read_args",
     "quoted_words",
     "read_layout",
     "require_databases",
@@ -120,6 +122,7 @@ __all__ = [
     "scorer_notes",
     "scorer_preflight",
     "self_usage",
+    "sort_memory_per_thread",
     "start_run",
     "threads_arg",
     "validate_inputs",
@@ -923,6 +926,60 @@ def memory_arg(parser) -> None:
     )
 
 
+def paired_read_args(parser) -> None:
+    """Accept ``-1``/``-2`` on a module whose reads are positional.
+
+    ``assembly`` takes one sample as ``-1 x_1.fq -2 x_2.fq``, while ``binning`` and ``coverage``
+    take every sample's files positionally. A user who has just run `assembly` reaches for the
+    same flags, and argparse then treats ``-1`` as a negative-number-like token and consumes it as
+    a read file: the run gets as far as input validation and complains about four unreadable
+    inputs, naming ``-1`` and ``-2`` among the files. Three separate users reported that error as
+    "my read files are bad". Declaring the options removes the class: the pairing is unambiguous,
+    and they can be repeated for several samples.
+    """
+    parser.add_argument(
+        "-1",
+        dest="reads_1",
+        action="append",
+        default=[],
+        metavar="FASTQ",
+        help="forward reads of one sample, as `assembly` takes them; repeatable, and may be "
+        "mixed with reads given positionally",
+    )
+    parser.add_argument(
+        "-2",
+        dest="reads_2",
+        action="append",
+        default=[],
+        metavar="FASTQ",
+        help="reverse reads of the sample named by the matching -1",
+    )
+
+
+def merge_paired_read_args(parser, args) -> None:
+    """Fold ``-1``/``-2`` into ``args.reads``, and refuse a positional read that is an option.
+
+    Called straight after ``parse_args``. An unequal number of ``-1`` and ``-2`` is an error here
+    rather than a pairing failure later, and a positional "read file" beginning with a dash is
+    almost always a flag the module does not have, which is worth saying in those words.
+    """
+    forward = list(getattr(args, "reads_1", []) or [])
+    reverse = list(getattr(args, "reads_2", []) or [])
+    if len(forward) != len(reverse):
+        parser.error(
+            "-1 was given %d time(s) and -2 %d time(s); each -1 needs the matching -2"
+            % (len(forward), len(reverse))
+        )
+    stray = [read for read in (args.reads or []) if read.startswith("-")]
+    if stray:
+        parser.error(
+            "%s is not an option of this module and was read as a read file; reads are "
+            "positional here, and -1/-2 name one sample's pair"
+            % ", ".join(repr(token) for token in stray)
+        )
+    args.reads = list(args.reads or []) + forward + reverse
+
+
 def threads_arg(parser) -> None:
     """Add the standard ``-t/--threads`` option (default: the config's threads setting)."""
     help_text = (
@@ -1210,7 +1267,28 @@ def check_disk_space(module: str, settings: Settings, inputs: List[str], output_
 #: The aligner streams into ``samtools sort`` so the SAM (about 25 GB per sample) never reaches
 #: disk. ``pipefail`` because bash otherwise reports only the sort's status, and a failed alignment
 #: would give an empty BAM with exit 0.
-ALIGN_SORT = "set -o pipefail; {align} | samtools sort -T {tmp} -@ {threads} -O BAM -o {bam} -"
+ALIGN_SORT = (
+    "set -o pipefail; {align} | samtools sort -m {sort_mem} -T {tmp} -@ {threads} -O BAM -o {bam} -"
+)
+
+#: Share of a module's ``-m`` budget the sort buffer may take. The aligner runs at the same time
+#: and holds the index, so the sort gets a quarter and no less than this floor per thread.
+SORT_MEMORY_SHARE = 0.25
+SORT_MEMORY_FLOOR_MB = 256
+
+
+def sort_memory_per_thread(memory_gb: Optional[int], threads: int) -> str:
+    """``samtools sort -m`` for a module's memory budget, as a string with its unit.
+
+    samtools' own default is 768 MB per thread, which eight sort threads turn into about 6 GB
+    whatever ``-m`` said, so a module with a budget has to pass this through for the budget to
+    mean anything. Without a budget the samtools default is kept rather than guessed at.
+    """
+    if not memory_gb or threads <= 0:
+        return "768M"
+    share = int(memory_gb * 1024 * SORT_MEMORY_SHARE / threads)
+    return "%dM" % max(SORT_MEMORY_FLOOR_MB, share)
+
 
 #: Threads given to ``samtools sort``. It runs alongside the aligner and saturates well before
 #: it; the benchmark that chose minimap2 used 8.
@@ -1283,6 +1361,7 @@ def align_read_sets(
     single_end: bool = False,
     interleaved: bool = False,
     long_read_type: Optional[str] = None,
+    memory_gb: Optional[int] = None,
 ) -> List[str]:
     """Map each read set in *reads* to *reference*, leaving one sorted BAM per sample in *out_dir*.
 
@@ -1318,6 +1397,20 @@ def align_read_sets(
         index_cmd = index_cmd.replace(
             "-x sr", "-x %s" % _long.resolve(long_read_type).minimap2_preset
         )
+    index_cmd, batch = _aligners.with_index_batch(index_cmd, aligner, reference)
+    if batch:
+        comm(
+            "assembly is %.1f Gbp of sequence, over minimap2's 8 Gbp default index batch, so the "
+            "index is built with -I %dG to keep it in one part; a split index maps the reads "
+            "against one part at a time and would give depth against part of the assembly"
+            % (os.path.getsize(reference) / 1e9, batch // 1_000_000_000)
+        )
+        if batch >= _aligners.MINIMAP2_LOUD_BATCH_BP:
+            warning(
+                "a one-part minimap2 index of %.1f Gbp needs a large amount of memory; "
+                "--aligner bwa indexes a reference of any size in one piece if this fails"
+                % (batch / 1e9)
+            )
     command = fill_command(index_cmd, assembly=reference, index=index)
     if _cmd.runner.dry_run:
         run(command, env=env, tool="%s index" % aligner)
@@ -1347,7 +1440,14 @@ def align_read_sets(
         else:
             _s, r1, r2 = entry
             align = fill_command(spec["paired"], threads=threads, index=index, r1=r1, r2=r2)
-        script = fill_command(ALIGN_SORT, align=Raw(align), tmp=tmp, threads=sort_threads, bam=bam)
+        script = fill_command(
+            ALIGN_SORT,
+            align=Raw(align),
+            tmp=tmp,
+            threads=sort_threads,
+            bam=bam,
+            sort_mem=sort_memory_per_thread(memory_gb, sort_threads),
+        )
         run(
             ["bash", "-c", script],
             env=env,

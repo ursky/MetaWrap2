@@ -76,7 +76,7 @@ new output.
   paired "X rather than Y" unless a reader would otherwise do the wrong thing.
 - Every figure is at least 300 dpi: the PNGs in `docs/figures/` and every plot a module writes.
 - Every module-level import must be a declared dependency, in both `pyproject.toml` and
-  `conda_pkg/meta.yaml`, which a test checks. Import an optional dependency inside the function
+  `packaging/conda_pkg/meta.yaml`, which a test checks. Import an optional dependency inside the function
   that needs it.
 
 ## Releasing
@@ -90,7 +90,7 @@ A release updates two documents:
   same change.
 
 Bump the version in `pyproject.toml`, `src/metawrap2/__init__.py`, `CITATION.cff` and
-`conda_pkg/meta.yaml`. A test checks they match.
+`packaging/conda_pkg/meta.yaml`. A test checks they match.
 
 Tag the release commit with an annotated tag named for the version, and push it with the commit:
 

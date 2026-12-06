@@ -53,8 +53,10 @@ from ._common import (
     listdir,
     make_checkpoint,
     memory_arg,
+    merge_paired_read_args,
     open_score_cache,
     optional_env_for,
+    paired_read_args,
     quoted_words,
     resolve_memory_gb,
     resolve_threads,
@@ -197,8 +199,14 @@ LEARNED_DEVICES = ("cpu", "cuda", "auto")
 #: before it was stopped, against 7.1 for metaBAT2 and MaxBin2 together, and one CPU epoch costs
 #: about COMEBIN_CPU_EPOCH_FACTOR times one GPU epoch. Use ``--device auto`` or ``--device cuda``;
 #: `benchmark` measures the GPU arms separately. SemiBin2 and VAMB also train faster on a GPU, at
-#: hours rather than days on a CPU (VAMB 4.9 GPU cpu-hours against 67).
+#: hours rather than days on a CPU (VAMB 4.9 GPU cpu-hours against 67). SemiBin2 is the exception
+#: at co-assembly scale: three concurrent runs on a large server with no GPU did not finish one
+#: of fifteen epochs in 100 minutes, about a day per co-assembly projected ([Hardware](
+#: ../../docs/hardware.md)).
 DEFAULT_LEARNED_DEVICE = "cpu"
+#: The binners ``--device`` applies to: the ones that train a model. Used to decide whether the
+#: CPU default is worth a note on a host that has GPUs.
+LEARNED_BINNERS: Tuple[str, ...] = ("semibin2", "vamb", "comebin")
 #: Where COMEBin writes its final bin set. The intermediate clusterings under
 #: ``comebin_res/cluster_res`` are candidates, selected among on single-copy marker genes.
 COMEBIN_BIN_DIR = os.path.join("comebin_res", "comebin_res_bins")
@@ -391,7 +399,10 @@ def _parse_args(argv: List[str]) -> argparse.Namespace:
         "--semibin2",
         action="store_true",
         help="bin with SemiBin2 (needs `metawrap2 install-env learned`, the env with pytorch "
-        "shared by the three learned binners)",
+        "shared by the three learned binners). It trains on the CPU unless --device says "
+        "otherwise, which is practical for one sample and not for a large co-assembly: three "
+        "concurrent CPU runs over cohort co-assemblies did not finish one of fifteen epochs in "
+        "100 minutes",
     )
     p.add_argument(
         "--vamb",
@@ -462,7 +473,8 @@ def _parse_args(argv: List[str]) -> argparse.Namespace:
         "--keep-bams",
         action="store_true",
         help="keep the per-sample BAMs in work_files/ after the depth tables are built "
-        "(about 5 GB per sample; discarded by default)",
+        "(roughly the size of that sample's compressed reads, and as much again in sort "
+        "temporaries while it is written; discarded by default)",
     )
     p.add_argument(
         "--bams",
@@ -508,13 +520,16 @@ def _parse_args(argv: List[str]) -> argparse.Namespace:
     p.add_argument("--single-end", action="store_true", help="reads are single-end (*.fastq)")
     p.add_argument("--interleaved", action="store_true", help="reads are interleaved paired-end")
     p.add_argument("--config", help="path to metawrap2.toml")
+    paired_read_args(p)
     p.add_argument(
         "reads",
         nargs="*",
         help="read files (paired *_1.fastq/*_2.fastq, or single/interleaved); "
         "omitted only with --depth",
     )
-    return p.parse_args(argv)
+    args = p.parse_args(argv)
+    merge_paired_read_args(p, args)
+    return args
 
 
 def _split_concoct_bins(clustering_csv: str, assembly: str, out_dir: str) -> None:
@@ -581,8 +596,17 @@ SPENT_SUFFIXES = (".bam", ".bam.bai") + INDEX_SUFFIXES
 def _discard_alignments(work: str, ckpt) -> None:
     """Delete the BAMs and the aligner index once every binner has its depth table.
 
-    Nothing after binning reads them, and they take about 5 GB per sample plus the index (~50 GB on
-    a ten-sample cohort). ``--keep-bams`` keeps them.
+    Nothing after binning reads them, and they are the largest thing a binning run leaves behind:
+    roughly the size of the sample's compressed reads, plus the aligner index. On one deeply
+    sequenced sample, 287 million read pairs against a 1.2 GB assembly, the finished BAM was 13 GB
+    and the ``samtools sort`` temporaries beside it another 33 GB, for a 46 GB peak in
+    ``work_files`` for that one sample; a ten-sample cohort of ordinary depth is tens of GB. The
+    documented figure used to be "about 5 GB per sample", which was measured on a shallower sample
+    and understated a deep one by about nine times. ``--keep-bams`` keeps them, and the learned
+    binners need them: SemiBin2, VAMB, COMEBin and CONCOCT cannot read a depth table.
+
+    A larger ``-m`` reduces the temporaries rather than the BAM: the sort buffer is a quarter of
+    the memory budget per thread, and a bigger buffer means fewer and larger spill files.
 
     The align_reads and depth_table checkpoints are cleared too, so a later ``--resume`` that adds a
     binner realigns instead of running on missing BAMs. The depth table file is kept, but is rebuilt
@@ -591,15 +615,43 @@ def _discard_alignments(work: str, ckpt) -> None:
     spent = [f for f in listdir(work) if f.endswith(SPENT_SUFFIXES)]
     if not spent:
         return
-    freed = sum(os.path.getsize(os.path.join(work, f)) for f in spent)
+    # A file can be gone between the listing and the use of it: a concurrent run, a resumed run
+    # that already cleaned up, or an operator reclaiming space by hand. This is housekeeping that
+    # runs after every binner has what it needs, so a file that has already gone is exactly the
+    # outcome wanted and must not raise. Anything else that stops a delete is reported and the run
+    # continues, because the deletion is an optimisation and the results are already written.
+    freed, removed, failed = 0, 0, []
     for name in spent:
-        os.remove(os.path.join(work, name))
+        path = os.path.join(work, name)
+        try:
+            size = os.path.getsize(path)
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            failed.append("%s (%s)" % (name, exc.strerror or exc))
+            continue
+        try:
+            os.remove(path)
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            failed.append("%s (%s)" % (name, exc.strerror or exc))
+            continue
+        freed += size
+        removed += 1
     ckpt.clear("align_reads")
     ckpt.clear("depth_table")
-    comm(
-        "removed %d alignment file(s) from %s, freeing %.1f GB (--keep-bams to keep them)"
-        % (len(spent), work, freed / 1024.0**3)
-    )
+    if failed:
+        warning(
+            "could not remove %d alignment file(s) in %s: %s. Nothing downstream reads them, so "
+            "the run continues; reclaim the space by hand if it matters."
+            % (len(failed), work, ", ".join(sorted(failed)[:5]))
+        )
+    if removed:
+        comm(
+            "removed %d alignment file(s) from %s, freeing %.1f GB (--keep-bams to keep them)"
+            % (removed, work, freed / 1024.0**3)
+        )
 
 
 def _bam_paths(work: str) -> List[str]:
@@ -1390,6 +1442,15 @@ def _count_bins(path: str) -> int:
     )
 
 
+def _learned_binner_selected(args, preset, named) -> bool:
+    """Whether this run will train a model, and so whether ``--device`` matters to it.
+
+    Named binners win over the preset, which is why both are consulted.
+    """
+    selected = set(named) if named else set(PRESETS.get(preset, ()) if preset else ())
+    return bool(selected & set(LEARNED_BINNERS))
+
+
 def _apply_preset(args) -> None:
     """Turn ``--preset`` into binner flags, or exit with an error if no binner is selected.
 
@@ -1403,6 +1464,20 @@ def _apply_preset(args) -> None:
     if getattr(args, "device", None) is None:
         use_gpu = preset in GPU_PRESETS and not named
         args.device = "cuda" if use_gpu else DEFAULT_LEARNED_DEVICE
+        if args.device == DEFAULT_LEARNED_DEVICE and _learned_binner_selected(args, preset, named):
+            # The CPU default is for reproducibility across hosts, and it is kept. What was
+            # missing is saying so where it costs something: a user on a GPU host who waits two
+            # days for COMEBin has no way to learn from the output that one flag would have
+            # changed it. One box measured 0.892 CPU-hours per epoch against 5.69 hours for a
+            # whole run on one GPU, about thirty times per epoch.
+            gpus = _limits.machine_gpus()
+            if gpus:
+                comm(
+                    "the learned binners will train on the CPU, which is the default for "
+                    "reproducibility across hosts; %d GPU%s visible, and --device cuda trains "
+                    "them on one (about 30x faster per epoch on the run that was measured)"
+                    % (gpus, "" if gpus == 1 else "s")
+                )
     if named and preset:
         comm(
             "--preset %s ignored because binners were named "

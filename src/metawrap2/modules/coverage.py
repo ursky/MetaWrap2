@@ -52,7 +52,11 @@ from ._common import (
     fs_remove,
     listdir,
     make_checkpoint,
+    memory_arg,
+    merge_paired_read_args,
+    paired_read_args,
     quoted_words,
+    resolve_memory_gb,
     resolve_threads,
     run,
     start_run,
@@ -138,6 +142,7 @@ def _parse_args(argv: List[str]) -> argparse.Namespace:
     )
     p.add_argument("-o", "--output", required=True, help="output directory")
     threads_arg(p)
+    memory_arg(p)
     p.add_argument(
         "--aligner",
         choices=sorted(ALIGNERS),
@@ -191,12 +196,15 @@ def _parse_args(argv: List[str]) -> argparse.Namespace:
     p.add_argument("--single-end", action="store_true", help="reads are single-end (*.fastq)")
     p.add_argument("--interleaved", action="store_true", help="reads are interleaved paired-end")
     p.add_argument("--config", help="path to metawrap2.toml")
+    paired_read_args(p)
     p.add_argument(
         "reads",
         nargs="*",
         help="every sample's read files (paired *_1.fastq/*_2.fastq, or single/interleaved)",
     )
-    return p.parse_args(argv)
+    args = p.parse_args(argv)
+    merge_paired_read_args(p, args)
+    return args
 
 
 # --- the parts that are pure, and therefore testable without an aligner -------------------
@@ -686,6 +694,10 @@ def main(argv: List[str]) -> int:
 
     settings = load_settings(args.config)
     resolve_threads(args, settings)
+    # -m exists here so that a wrapper passing a uniform -t/-m to every stage does not break on
+    # this one. It bounds the sort buffer the aligner streams into, which is the one place in this
+    # module with a memory knob; the k-mer route holds no per-base data and ignores it.
+    resolve_memory_gb(args, settings)
     absolutize_paths(args)
     assemblies = [Assembly(a.label, os.path.abspath(a.path)) for a in assemblies]
     validate_inputs(
@@ -781,6 +793,7 @@ def main(argv: List[str]) -> int:
                     env=env,
                     single_end=args.single_end,
                     interleaved=args.interleaved,
+                    memory_gb=args.memory,
                 )
                 ckpt.done("align_reads")
             else:

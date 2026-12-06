@@ -338,14 +338,29 @@ class CommandRunner:
             setattr(self, key, value)
 
     def env_prefix(self, env: Optional[str]) -> List[str]:
-        """argv prefix that runs a command inside conda env *env* (or [] if None)."""
+        """argv prefix that runs a command inside conda env *env* (or [] if None).
+
+        ``-n <name>`` resolves only against the active conda root, so an env created with
+        ``mamba env create --prefix /somewhere/<name>`` cannot be entered that way even though it
+        exists and works. Where the env is found outside the active root, ``-p <prefix>`` is used
+        instead, which is how ``install-env`` already reports such an env (GitHub issue 11). A dry
+        run keeps the ``-n`` form, because the printed plan must not embed this machine's paths.
+        """
         if not env:
             return []
         # Not under a dry run, which should print the plan even with nothing installed.
         missing = not self.dry_run and shutil.which(self.env_manager) is None
         if missing and not ensure_env_manager():
             raise EnvManagerMissing(self.env_manager, env)
-        return [self.env_manager, "run"] + _run_flags(self.env_manager) + ["-n", env]
+        selector = ["-n", env]
+        if not self.dry_run:
+            from .config import env_prefix as _env_location
+            from .config import prefix_in_active_root
+
+            prefix = _env_location(env)
+            if prefix and not prefix_in_active_root(prefix):
+                selector = ["-p", prefix]
+        return [self.env_manager, "run"] + _run_flags(self.env_manager) + selector
 
     def in_env(self, env: Optional[str], argv: List[str]) -> Tuple[List[str], Dict[str, str]]:
         """argv and extra environment for running *argv* inside conda env *env*.

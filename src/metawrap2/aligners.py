@@ -28,7 +28,9 @@ most.
 
 from __future__ import annotations
 
-from typing import Dict, Tuple
+import math
+import os
+from typing import Dict, Optional, Tuple
 
 MINIMAP2_INDEX = "minimap2 -x sr -d {index} {assembly}"
 MINIMAP2_PAIRED = "minimap2 -ax sr -t {threads} {index} {r1} {r2}"
@@ -70,6 +72,46 @@ ALIGNERS: Dict[str, Dict[str, str]] = {
         "interleaved": BWA_MEM2_INTERLEAVED,
     },
 }
+
+#: minimap2 loads at most ``-I`` bases into one index part; its default is 8 Gbp (minimap2 2.17
+#: and later; 4 Gbp before). An assembly over that limit is indexed in several parts, and minimap2
+#: then maps the reads against one part at a time and emits an alignment pass per part. For
+#: coverage that is a wrong answer rather than a slow one: a read's best hit can be in a part it
+#: was never compared against, so a contig's depth is computed against part of the reference. The
+#: split is silent. MetaWrap2 therefore sizes ``-I`` from the assembly and says so in the log.
+MINIMAP2_DEFAULT_BATCH_BP = 8_000_000_000
+#: Above this, a one-part index is large enough to be worth a warning of its own.
+MINIMAP2_LOUD_BATCH_BP = 32_000_000_000
+
+
+def minimap2_batch_bp(assembly_path: str) -> Optional[int]:
+    """Bases to index in one part for *assembly_path*, or None if minimap2's default covers it.
+
+    The file size in bytes is the bound used, which is above the base count by the headers and the
+    newlines, so the value is never too small. Rounded up to a whole gigabase.
+    """
+    try:
+        size = os.path.getsize(assembly_path)
+    except OSError:
+        return None
+    if size <= MINIMAP2_DEFAULT_BATCH_BP:
+        return None
+    return math.ceil(size / 1e9) * 1_000_000_000
+
+
+def with_index_batch(index_cmd: str, aligner: str, assembly_path: str) -> Tuple[str, Optional[int]]:
+    """*index_cmd* with minimap2's ``-I`` set to cover *assembly_path*, and the value used.
+
+    Returns the command unchanged, and None, for the other aligners and for assemblies minimap2's
+    default already covers. bwa and bwa-mem2 index whole references and need nothing here.
+    """
+    if aligner != "minimap2":
+        return index_cmd, None
+    batch = minimap2_batch_bp(assembly_path)
+    if batch is None or "-I " in index_cmd:
+        return index_cmd, None
+    return index_cmd.replace("-d {index}", "-I %dG -d {index}" % (batch // 1_000_000_000)), batch
+
 
 DEFAULT_ALIGNER = "minimap2"
 

@@ -334,7 +334,7 @@ slower, since each call loads the reference package again.
 
 ## 3. End-to-end pipelines
 
-Five pipelines from reads to a final bin set on six datasets: MetaWrap2 2.1.2, VEBA 2.5.3,
+Five pipelines from reads to a final bin set on six datasets: MetaWrap2 2.1.8, VEBA 2.5.3,
 nf-core/mag 5.5.0, Aviary 0.14.0 and metagenome-ATLAS 19.0.1.
 
 This comparison and the consolidator comparison in [Consolidators](#consolidators) answer different
@@ -384,14 +384,14 @@ cost is reported beside quality rather than divided into it.
 Clean HQ (≥70% complete, ≤10% contaminated, passes GUNC) and clean NC (≥90% / ≤5%, passes GUNC),
 decided per bin:
 
-| | MetaWrap2 | VEBA | nf-core/mag | Aviary | ATLAS |
-|---|---:|---:|---:|---:|---:|
-| Hadza | 230 / 80 | 226 / 99 | | 195 / 72 | 74 / 36 |
-| faecal transplant | 120 / 60 | 105 / 58 | 88 / 46 | 100 / 53 | 35 / 16 |
-| CAMI3 toy | 126 / 86 | 108 / 82 | 96 / 75 | 111 / 71 | 49 / 32 |
-| CAMI2 gastrointestinal | 84 / 48 | 78 / 52 | 68 / 46 | 73 / 46 | 40 / 33 |
-| CAMI2 oral | 90 / 47 | 84 / 52 | 64 / 44 | 74 / 45 | 32 / 21 |
-| CAMI2 skin | 75 / 42 | 60 / 43 | 60 / 34 | 56 / 34 | 29 / 18 |
+| | MetaWrap2 `deep` | MetaWrap2 `default` | VEBA | nf-core/mag | Aviary | ATLAS |
+|---|---:|---:|---:|---:|---:|---:|
+| Hadza | **244 / 98** | 180 / 57 | 226 / 99 | 153 / 63 | 195 / 72 | 74 / 36 |
+| faecal transplant | **119 / 64** | 85 / 38 | 105 / 58 | 88 / 46 | 100 / 53 | 35 / 16 |
+| CAMI3 toy | **118 / 87** | 103 / 74 | 108 / 82 | 96 / 75 | 111 / 71 | 49 / 32 |
+| CAMI2 gastrointestinal | 78 / 48 | **80 / 43** | 78 / 52 | 68 / 46 | 73 / 46 | 40 / 33 |
+| CAMI2 oral | **88 / 48** | 81 / 44 | 84 / 52 | 64 / 44 | 74 / 45 | 32 / 21 |
+| CAMI2 skin | **70 / 37** | 68 / 37 | 60 / 43 | 60 / 34 | 56 / 34 | 29 / 18 |
 
 MetaWrap2 recovers the most clean HQ MAGs on all six datasets, by 4 MAGs on Hadza and by 15 on the
 faecal-transplant series, CAMI3 toy and CAMI2 skin. VEBA recovers the most clean NC MAGs on four of
@@ -523,8 +523,25 @@ COMEBin from the binner set brings MetaWrap2 to VEBA's cost:
 
 COMEBin was measured on both devices on the Hadza sample: about 0.95 hours per epoch on CPU against
 102.5 s per epoch on one GPU, about 33x. On the GPU, 200 epochs take 5.69 hours of training and 6.60
-hours end to end, with a peak GPU memory of 4.7 GB. COMEBin finishes on CPU at that cost per epoch, and
-`--preset deep` defaults to `--device cuda` for the speedup.
+hours end to end, with a peak GPU memory of 4.7 GB, and `--preset deep` defaults to `--device cuda`
+for the speedup.
+
+**Two things that ratio does not say.** The CPU side is wall-clock hours on one machine and does not
+transfer: a later run of the same training at a much higher thread count took 0.237 wall-hours per
+epoch, four times faster in wall time, while costing 16.74 CPU-hours per epoch. CPU-hours per epoch
+is the portable figure and it differs about thirtyfold across the machines measured here, so quote
+the machine with the rate. And **COMEBin does finish on CPU, with 200 being a ceiling rather than a
+requirement**: one run on a 10-sample CAMI2 cohort printed "Training has finished" at epoch 107 of
+200, saved its checkpoint, ran its final inference over 80,924 contigs and delivered 179 bins,
+exiting 0 after 25.3 wall-hours at 1,791 CPU-hours and a peak of 11.66 GB. Its own stopping rule
+ended training with top-1 accuracy at 99.0% and the loss flat near 0.24 over the last ten epochs.
+The eight measured runs stopped at 81, 90, 107, 113, 114, 115, 117 and 117 epochs, and that spread
+is the stopping rule firing at different points rather than eight truncations: counting epochs
+against 200 is not the way to tell whether this tool finished.
+
+So the cost of a finished CPU training run is a measurement, 1,791 CPU-hours for one 10-sample
+cohort, and not an extrapolation. What remains true is that a reader cannot plan from wall-clock
+hours, because they move fourfold with the thread count on identical work.
 
 ### Capabilities
 
@@ -548,8 +565,8 @@ Each `no` was checked by searching the installed package; the one `not assessed`
 established either way. Eukaryotic binning is a
 MetaWrap2 gap: only VEBA and nf-core/mag bin eukaryotes, and on CAMI3 toy eukaryotes are 49.6% of
 the sequence (2.3% of the genomes, so AMBER's genome-averaged metrics barely move when its truth is
-restricted to prokaryotes). It is in
-[PLANNED_FEATURES.md](https://github.com/ursky/MetaWrap2/blob/main/PLANNED_FEATURES.md). Per-bin
+restricted to prokaryotes). It is a
+known gap rather than a planned feature. Per-bin
 reassembly is MetaWrap2's alone. ATLAS also filters chimeric bins with GUNC (`run_gunc` and
 `filter_chimieric_bins` in its own rules), and whether nf-core/mag 5.5.0 runs a chimera check was
 not established here, so that cell is not assessed. What the counts above support is that MetaWrap2
@@ -618,7 +635,8 @@ Four rules, each forced by a measurement, and they are the reason several number
 than an earlier version of this page claimed.
 
 - **Quality is monotone in pooling.** On the water cohort, taking the best arm at each group count,
-  it runs 162 clean MAGs at 1 group, 150 at 2, 149 at 4, 147 at 7, 144 at 10 and 56 at 36. A method whose own choice of group count happens to
+  it runs 162 clean MAGs at 1 group, 150 at 2, 149 at 4, 140 at 8, 138 at 16 and 56 at 36, with the
+  older seven- and ten-group arms at 147 and 144 between them. A method whose own choice of group count happens to
   return a coarser partition therefore scores higher without grouping any better, so a comparison
   holds the group count fixed or holds the memory budget fixed, and the two extremes are reported as
   bounds rather than as competing arms.
@@ -640,7 +658,7 @@ than an earlier version of this page claimed.
 ### Matched memory
 
 For each competing arm, the best MetaWrap2 arm at a comparable measured peak memory. Ours is at or below the
-competitor's on 11 of the 22 pairs and above it by at most 11.7% on the rest, so read both memory columns
+competitor's on 12 of the 22 pairs and above it by at most 11.7% on the rest, so read both memory columns
 before quoting a row.
 
 | cohort | competing arm | theirs | peak RSS | MetaWrap2 | ours | verdict |
@@ -648,7 +666,7 @@ before quoting a row.
 | gut | MAGNETO as published (k=18) | 58 | 8.4 GB | `linkage -k 10`, abundance distance | 67 | +9 |
 | gut | MAGNETO, k=10 | 57 | 8.5 GB | `linkage -k 10`, abundance distance | 67 | +10 |
 | gut | MAGNETO, k=5 | 73 | 17.5 GB | `anneal -k 5` | 89 | +16 |
-| gut | MAGNETO, k=2 | 82 | 28.1 GB | the default at k=5 | 113 | +31 |
+| gut | MAGNETO, k=2 | 82 | 28.1 GB | the default at k=5, 22.8 GB | 89 | +7, and at less memory |
 | gut | Bin Chicken | 43 | 3.1 GB | | | no arm of ours runs that small |
 | water | Bin Chicken, n=2 | 66 | 12.5 GB | the default under a 2-sample cap | 71 | +5 |
 | water | Bin Chicken, n=4 (full) | 75 | 19.4 GB | the default under a 4-sample cap | 86 | +11 |
@@ -686,7 +704,14 @@ it was computed before the arm that reaches 73 at 11.9 GB existed.
 | water, k=4 | **149** | 144 | 137 / 123 | | 103-110 (3 seeds) |
 | water, k=7 | **147** | 134 | 118 / 104 | | 70-76 (3 seeds) |
 | CAMI3 toy, k=10 | 213 | 178 | 212 / 214 | 216 | not run |
-| gut, k=5 | **113** | 89 | 73 | | 50-52 (3 seeds) |
+| gut, k=5 | **89** | 89 | 73 | | 50-52 (3 seeds) |
+| gut, k=2 | 86 | 82 | 82 | 70 at 30 realised groups | 71-86 (4 seeds), the best level with ours |
+| gut, k=4 | **81** | | 71 | 52 at 26 | 43 |
+| gut, k=8 | **94** | | 67 | 46 at 35 | 36 |
+| gut, k=16 | **73** | | 60 | 32 at 40 | 22 |
+| water, k=2 | **150** | | 147 / 148 | 120 at 19 | 137 |
+| water, k=8 | **140** | | 110 | 77 at 9, matched | 62 |
+| water, k=16 | **138** | | 97 | 66 at 18, matched | 45 |
 
 MAGNETO's two cells are its paper's distance and the Bray-Curtis its released code computes. On the
 simulated cohort the designed optimum recovered 127 and the partition designed to trap an
@@ -697,6 +722,26 @@ the arms that searched at the same group count (178 and 153) and against coarser
 fixed ends bound each cohort instead of competing in it: one assembly per sample recovers 59
 (simulated), 56 (water), 193 (CAMI3 toy) and 22 (gut), and pooling everything 120 at 78.8 GB, 162 at
 73.1 GB and 87 at 80.4 GB.
+
+**The k by method grid is complete, 54 of 54 cells over three cohorts, and it carries a result the
+per-cell margins do not.** Over a factor of 8 in group count the shipped grouper holds 150, 149, 140
+and 138 clean MAGs on the water cohort, 8% off its own best, while MAGNETO falls 148, 137, 110 and 97
+and a random partition at the same counts falls 137, 94, 62 and 45, 34% and 67% off theirs. So the
+yield of this grouping is nearly flat in the number of assemblies you pay for and both comparators
+degrade steeply in it, which would hold even if every single matched cell were a tie. On the gut
+cohort the same ordering holds less cleanly, 86, 81, 94 and 73 against 82, 71, 67 and 60 and against
+83, 43, 36 and 22, non-monotonic because that cohort's best arm is at 8 groups. Bin Chicken selects a
+group size rather than a group count, so only 2 of the 8 cells it was asked for across the two real
+cohorts came back at the count requested; the rest are reported at the count they returned.
+
+**One band of the water cohort's memory frontier runs against this software, and it is a measurement
+of a memory ceiling rather than of a grouping.** Every arm of this work below 25.34 GB on that cohort
+is capped on group size instead of grouped freely, and in that band MAGNETO's 16-group arm leads a
+capped arm by 11 MAGs, 97 against 86 at 22.5 GB, with four random partitions leading by 5 to 24.
+Above the band this work leads by 2 to 16 MAGs at every budget MAGNETO reaches. Its own 16-group arm
+is the most expensive arm it has there, 138 MAGs at 54.1 GB, so no cheaper uncapped arm is coming:
+if you need to stay under about 25 GB on a cohort like this one, a coarser grouping is the cheaper
+way to buy a MAG than capping group size is.
 
 Grouping also returns purer bins where a gold standard can measure it, as a share of each arm's own
 bins because the arms emit between 220 and 1,373 of them: on the simulated cohort at k = 4 the
@@ -751,7 +796,8 @@ subsample at the same read count as the normalized set.
 | 4 | 73 | 73 | 57 | 17.9 | 15.5 |
 
 Normalization is free rather than beneficial on quality (+0.75 genomes over four groups, inside the
-noise floor) while saving about 20% of total CPU on about 25% of the reads. The comparison the
+noise floor) while saving about 20% of total CPU on about 25% of the reads **on this cohort**. That
+CPU saving does not transfer, and the paragraphs after the table are the ones to plan from. The comparison the
 feature rests on is the third column: against a random subsample at the same read count,
 normalization is +14.0 genomes over the three groups where that control was sized correctly, so the
 k-mer selectivity is doing the work and blind data reduction at that depth loses genomes. On the one
@@ -759,6 +805,93 @@ group where all four read-handling arms ran, the totals are 69 genomes at 22.0 C
 reads, 70 at 15.3 with digital normalization, 63 at 19.2 from a depth-matched random subsample and
 66 at 52.1 with `bbnorm`, which is why `bbnorm` is excluded as strictly dominated. Nothing in
 MetaWrap2 normalizes reads before co-assembly: this is a measurement, not a feature.
+
+**On two real cohorts the CPU saving disappears, and memory is the benefit instead.** A later run
+over 26 units of the 50-run gut cohort and the 36-sample water cohort, counting normalization plus
+assembly because a filter that costs more than it saves is not a saving:
+
+| treatment | genomes | mean total CPU | mean peak assembly RSS |
+|---|---|---:|---:|
+| this project's normalizer | 5 ties | +0% (-7% to +5%) | **-18%** (-43% to -3%) |
+| digital normalization | 3 ties | **+18%** (+11% to +25%) | -12% |
+| `bbnorm` | 4 ties | -35% | -48% |
+| depth-matched random subsample | 4 ties, 1 worse | -19% | -23% |
+
+Digital normalization saved 13% to 30% on the four designed-cohort groups above and costs 12% to 17% more
+here. The likely reason is read length and depth: the gut cohort's quality-controlled reads are 44 bp
+over groups of 2 to 25 samples, so there is far less over-abundant content to remove than in the
+designed cohort's 5-sample groups of 2x150 bp reads.
+
+What it does buy is assembly headroom, and how much depends strongly on the group. Six groups carry
+a raw-read baseline beside this project's normalizer: peak assembly memory falls 43% on the largest
+gut group, 25 samples, from 24.75 GB to 14.10, then 23%, 12% and 11% on three small gut groups,
+8.6% on an 18-sample water group and 3% on another water group. Treat the saving as spanning **3%
+to 43%** and as a property of the group rather than of the method; the mean of 18% is not a figure
+to plan with.
+
+**On large cohorts the sign is not settled, and the first complete one goes the other way.** A
+second benchmark on larger co-assemblies has its first cohort finished, 10 samples with all five
+arms scored identically: this project's normalizer returns **71** clean high-quality MAGs against
+**61** from all the reads, +10 and two and a half times the noise floor, with `diginorm` +7,
+`bbnorm` -9 and a depth-matched random subsample -9. That is the opposite direction from the 18-sample
+water group below. Taken together the three regimes say the genome effect is **cohort-dependent in
+sign** rather than a property of the normalizer: ties where a count cannot discriminate, a 21-MAG
+loss on one group, a 10-MAG gain on another. One cohort of six is finished, so this is the first
+data point of that study rather than its conclusion.
+
+**It is not free, and the one group with the power to tell says so.** Five of the six groups tie
+within the four-genome noise floor, scoring 2 to 36 clean MAGs where the floor swallows most of
+what they could show. The sixth, an 18-sample group with 118 recoverable genomes, returns **118
+clean high-quality MAGs from raw reads and 97 under this normalizer**, 21 fewer, 5.25 times the
+floor, while saving 8.6% of assembly memory; `bbnorm` loses 30 on the same group and a
+depth-matched random subsample 40. So the selectivity result holds wherever a count cannot
+discriminate, and where one can, normalization costs genomes.
+
+**Read those counts as differences between arms, never as this software's recovery on those
+cohorts.** Each arm of that benchmark concatenates a group's samples into one read pair, so its
+depth table has a single abundance column instead of one per sample, and differential coverage
+across samples is the signal metaBAT2 and SemiBin2 mostly bin on. The same design on three CAMI2
+cohorts returns 53 to 65 clean MAGs where a three-binner run on per-sample depth returns 73 to 88.
+Every arm shares the design, so the comparison between them holds. **Gate this on memory pressure rather
+than on CPU**: it is worth doing when a co-assembly would otherwise not fit, and not for the CPU.
+
+**Where each method lands, over the five groups that pair against their own all-reads control**, by
+the benchmark's own roll-up: this project's normalizer ties on genomes at 2% less CPU and 18% less
+assembly memory; `diginorm` ties at **12% to 17% more** CPU and 14% less memory, two summations of
+the same runs disagreeing on the magnitude and not on the sign; `bbnorm` ties at 25% less CPU and
+43% less memory while destroying 18% to 47% of the assembled bases; and a depth-matched random
+subsample is the only arm to lose genomes beyond the noise floor. So the case for normalizing is
+memory, and `diginorm` is not a default.
+
+**What the normalization step itself costs, over six larger cohorts** (24 runs of a second
+benchmark, all four normalizers on each cohort's pooled reads; these are step costs and are
+unaffected by that benchmark's depth design): this project's normalizer 4.5 to 9.2 CPU-hours,
+`diginorm` 4.7 to 8.0, `bbnorm` **11.9 to 58.6**, and a depth-matched random subsample 0.3 to 0.6.
+So `bbnorm` costs two to six times what the others do for the same step, which is the CPU it was
+supposed to save. Its own peak is 66 GB against this project's 64 and `diginorm`'s 60, and all
+three of those are declared ceilings rather than measurements, since each allocates its table up
+front. Reads kept: 15 to 41% here, 23 to 73% for `diginorm`, 28 to 66% for `bbnorm`. That memory column was blank in the first roll-up because the scoring wrapper asked each
+cost record for `peak_rss_gb` where the writer emits `max_rss_gb`; the measurement was there all
+along and re-reading the files backfilled 26 rows without changing a single non-memory cell.
+
+Two cautions on the memory figures. A normalizer's own peak is a declared ceiling rather than a
+measurement, 32.01 GB against a 32 GB request, because the sketch is allocated up front. And
+`bbnorm` overshoots its own `-Xmx32g`, peaking at 33.0 to 33.2 GB, so budget above that flag.
+
+**Selectivity is what carries the quality claim, and it now holds on a real cohort too.** The one gut
+group with enough genomes for the four-genome floor not to swallow the signal gives 36 clean MAGs
+from all reads, 34 under this project's normalizer, a tie, and 24 under a random subsample of
+comparable depth, 12 worse. Two independent cohorts now agree that selective thinning preserves
+genomes where blind thinning of the same depth does not.
+
+**Cite the right paper for any of this.** Three are routinely conflated: the algorithm preprint
+(Brown et al., arXiv:1203.4802, with no journal version), the khmer counting paper (Zhang et al.,
+*PLoS One* 9:e101271, 2014), which reports 33% of reads kept at C=20 and a soil metagenome falling
+from 245 GB to 145 GB but evaluates assembly on a **single genome** and quantifies **memory, not
+runtime**, and the soil application paper (Howe et al., *PNAS* 2014), which is the one that measured
+the abundance question and found against filtering for abundant organisms: the unfiltered assembly
+recovered significantly more of the highest-abundance references. The cost case rests on the second
+and the abundance caveat on the third.
 
 ### Dereplication reverses the ranking
 
@@ -872,8 +1005,11 @@ genomes generalise is untested beyond this dataset.
 
 One switch covers all three learned binners; `auto` asks each environment whether torch sees a
 device. The default `cpu` gives the same MAGs on any hardware. On a GPU, COMEBin's run on the gold
-assembly took 39.6 CPU-hours and 66 minutes of wall time; the CPU run of the same arm was stopped
-before it finished. COMEBin does finish on CPU, at about 33x the cost per training epoch (§3).
+assembly took 39.6 CPU-hours and 66 minutes of wall time. COMEBin also finishes on CPU, at about
+33x the GPU's cost per epoch on the one machine where both were run: a 10-sample CAMI2 cohort
+completed training by COMEBin's own stopping rule at epoch 107 of a 200 ceiling and delivered 179
+bins for 1,791 CPU-hours and 25.3 wall-hours. That is the cost of a finished CPU run, measured, and
+it is why the default preset does not include this binner (§3).
 
 Run GPU arms with `metawrap2 --gpu-strict benchmark ...` or `[limits] gpu_strict = true`. A step that
 shares a card has an inflated wall time and a GPU trace that covers both jobs, so its own GPU cost
@@ -1286,13 +1422,14 @@ behind Binette (227 against 228) and level with MAGScoT, while leading every arm
 high-quality tier (274 against Binette's 267). That is the shape of the result for the
 setting that ships.
 
-The strict refiner (`--consolidator strict-refiner`) has no cell in this table: its 90/5
-runs on these inputs were not scored through this gold standard. So the table says this method beats
-every competing tool it could be put through the same gold standard as. **It does not yet say what
-it does against the method it replaces.** The `consolidator` comparison in
-[Consolidators](#consolidators) carries an arm for each of them so that cell can be filled, and
-until it is, the change of default rests on the comparison against other tools plus the real-sample
-numbers below.
+The strict refiner (`--consolidator strict-refiner`) has a cell in this table on one cohort of
+four: on CAMI3 toy it and MetaWrap1's method have now been scored through this same gold standard,
+the refiner's 254 near-complete and 317 high-quality genomes against the strict refiner's 230 and
+276 and MetaWrap1's 235 and 277. **On the other three cohorts the table still says only that this
+method beats every competing tool it could be put through the same gold standard as.** The nine
+cells that would complete it need those cohorts' bin sets staged where this gold standard and its
+harness are, so on three cohorts of four the change of default still rests on the comparison against
+other tools plus the real-sample numbers below.
 
 Read the last two columns together. For the plain refiner arm the bin counts equal the genome
 counts on every cohort, which is what no redundancy among clean bins looks like. With
@@ -1309,6 +1446,22 @@ bin count equals the near-complete genome count on every cohort, so no clean bin
 duplicate of a genome it already recovered. A default that ships redundancy makes every downstream
 count per bin wrong until the user dereplicates, so the extra recall stays behind
 `--max-recall`.
+
+**On CAMI3 toy some delivered bins carry no score, which is a property of that cohort's truth.** Its
+gold standard has the human host and 46 fungal genomes removed, so 21 of 796 delivered bins at
+70/10 and 15 of 765 at 90/5 hold no contig that appears in it and AMBER emits no row for them; the
+differences close exactly, bin by bin, and the other six cells have none. The genome counts are over
+scored bins, which is the correct denominator for a truth-based count. The consequence worth carrying
+is that 2.6% of that cohort's delivered bins are invisible to this gold standard, so any per-bin rate
+quoted for it needs the delivered count as its denominator rather than the scored one.
+
+**The operating point is the best of its grid, measured after release 2.1.8.** A sweep holding the
+recall setting off, extending the novelty threshold down to 0.20 and applying `-x` the way the
+release applies it found the shipped point, contamination weight 2 with novelty 0.20, to be the best
+cell in 8 of 8 cohort and target combinations: no setting of the 30-cell grid beats it at either tier
+on any cohort. That sweep ran a standalone harness whose absolute counts sit below the figures above
+by about 8 genomes on the one cohort where both exist, and the offset is unexplained, so only its
+internal comparison is usable and its counts must not be read beside this section's.
 
 #### Why the method is built this way, measured
 
@@ -1422,9 +1575,10 @@ own sweep chose.
 
 **The three caveats that travel with the refiner**, collected: it is the CheckM2-only variant of the
 method that was measured; on real datasets counted per bin its advantage largely disappears after
-dereplication and it loses high-quality MAGs on two of the four; and it has never been scored
-against `--consolidator strict-refiner` on one gold standard, so the table says it beats every
-competing tool and does not yet say what it does against the method it replaces.
+dereplication and it loses high-quality MAGs on two of the four; and it has been scored against
+`--consolidator strict-refiner` through one gold standard on one cohort of four, CAMI3 toy, where it
+leads that method by 24 near-complete and 41 high-quality genomes, so on the other three cohorts the
+table says it beats every competing tool and not what it does against the method it replaces.
 
 ## 8. Bin abundance
 
@@ -1499,6 +1653,29 @@ Pipeline:
   57 at ten, with a partition check confirming the arms compared are different partitions, and the
   annealed partition reaches the same 89 at 19.3 GB from a different partition again.
 
+- **The `coverage` deadlock is withdrawn: that stage is O(assembly bases x BAMs) and the group
+  needed about three hours.** One 18-sample group was reported here as a reproducible deadlock, on
+  the strength of both `samtools depth` processes sitting in kernel wait state `anon_pipe_write`
+  while MetaWrap2 held the read end at 0.0% CPU. Every one of those observations is what a healthy
+  pipeline with a slow consumer looks like from the outside, and the measurements that settle it
+  came from the cohort that owns the group:
+
+  That group's assembly is 1,116,321,756 bases over 368,636 contigs. `samtools depth -a` emits one
+  line per base per BAM, so at 18 BAMs the stage pushes about 20.1 billion lines through a pipe into
+  a chunked `pandas.read_csv`, which is where the work is. One full pass took 2.96 h, about 1.9
+  million lines per second, and produced a 106 MB depth table with no intervention. When the
+  consumer is the bottleneck the writer is always blocked on the pipe, so `anon_pipe_write` is the
+  expected steady state rather than a fault. The 0.0% CPU readings were an artefact of `ps`, whose
+  %CPU is a lifetime average and useless for a long-lived process, and of a mis-sampled `ps -p`
+  that printed an unrelated kernel thread.
+
+  So nothing is open here, the group is measured, and the cost is a property of the design: the
+  depth stage's row count is the assembly's length times the number of samples in the group,
+  independent of coverage, because `-a` emits a row for every position including the zeros. Plan a
+  large co-assembly group accordingly and watch the output file rather than `ps` before deciding a
+  run is stuck. The withdrawn attribution of the earlier 0% CPU hang stays withdrawn: this group is
+  not evidence for it either, since only two pileups ran at a time and the stage finished.
+
 - One conda activation per tool call. `<env_manager> run -n <env>` activates the environment in a
   subshell for every invocation, and the `coverage` module launches one per sample. The runner now
   executes the env's own binary when the env holds it, with that env's `bin` first on `PATH` and
@@ -1509,10 +1686,10 @@ Pipeline:
   known to fail: run without the `PATH` injection it left 1,159 bins binned but unscoreable, since
   CheckM2 shells out to prodigal and diamond and could not find them.
 
-  This is a cost change, not a defect fix: a cohort run that hung three
-  times in `coverage` was first attributed to concurrent wrappers, and that attribution was
-  withdrawn when groups of 50, 36, 26 and 22 samples all completed and a byte-identical partition
-  of the same cohort ran normally. No defect in MetaWrap2 follows from that hang.
+  This is a cost change and not a fix for the hang that first prompted it. That hang was attributed
+  to concurrent wrappers, the attribution was withdrawn when groups of 50, 36, 26 and 22 samples all
+  completed, and a separate defect has since been found that the withdrawal does not cover: see
+  below.
 
 Harness:
 
@@ -1578,8 +1755,11 @@ Open issues:
   wherever a gold standard exists.
 - **The refiner is now the default, and its claim is bounded by which arms share a
   gold standard.** Nine arms do: both refiner settings, Binette, DAS Tool, MAGScoT, UniteM and the
-  three input binners. The strict refiner at 90/5 does not, so "wins both tiers" is a statement
-  about competing tools and not about the method it replaces. With `--max-recall` it wins both tiers
+  three input binners. On CAMI3 toy the strict refiner and MetaWrap1's method now share it too,
+  measured after this release: the refiner's 254 near-complete and 317 high-quality genomes lead the
+  strict refiner's 230 and 276 and MetaWrap1's 235 and 277 there, and the shipped default's 248 and
+  306 lead both as well. That is one cohort of four, so on the other three "wins both tiers" is still
+  a statement about competing tools and not about the method it replaces. With `--max-recall` it wins both tiers
   on all four cohorts; at the shipped setting, with it off, on three of four, one near-complete
   genome behind Binette on CAMI2 skin while leading every arm there at the high-quality tier. Its
   own gold standard is assembly-relative and must not be read against the padded AMBER numbers

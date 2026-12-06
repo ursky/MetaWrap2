@@ -630,11 +630,12 @@ def _escapes(member: tarfile.TarInfo) -> bool:
     return False
 
 
-def _mamba_run(env: str, cmd: List[str]) -> int:
+def _mamba_run(env: str, cmd: List[str], **kw) -> int:
+    """Run *cmd* inside conda env *env*. Extra keywords go to :func:`_run`, `cwd` among them."""
     # Flags come from _run_flags: --no-capture-output is conda-only and mamba 2.x chokes on it.
     from ..command import _run_flags
 
-    return _run(["mamba", "run"] + _run_flags("mamba") + ["-n", env] + cmd)
+    return _run(["mamba", "run"] + _run_flags("mamba") + ["-n", env] + cmd, **kw)
 
 
 def dry_run() -> bool:
@@ -873,7 +874,13 @@ def _install_blast(target: str, small: bool, jobs: int = 8) -> bool:
             fh.write(_SMALL_BLAST_SCRIPT)
         os.chmod(script, 0o755)
         # Thousands of small genome downloads, run concurrently.
-        if _run(["bash", script, str(jobs)], cwd=target) != 0:
+        #
+        # Run inside the env that holds BLAST, as the full-database path below does. The script
+        # ends in `makeblastdb`, which lives in `metawrap2-taxonomy` and not on the user's PATH,
+        # so running it directly failed for anyone who had not installed BLAST themselves
+        # (GitHub issue 13). Reported against 2.1.8 with the workaround of installing BLAST into
+        # the user's own env, which is the one thing a user should not have to do.
+        if _mamba_run(MODULE_ENVS["classify_bins"], ["bash", script, str(jobs)], cwd=target) != 0:
             return False
     else:
         print("  downloading NCBI nt with update_blastdb.pl (this is very large)")

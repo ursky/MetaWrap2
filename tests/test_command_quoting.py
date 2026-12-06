@@ -58,7 +58,12 @@ def test_a_filled_command_survives_bash_c():
     """The aligner pipeline runs under ``bash -c``; shell quoting keeps the path whole there too."""
     align = _common.fill_command("minimap2 -ax sr {index} {reads}", index="i", reads="/d x/r.fq")
     script = _common.fill_command(
-        _common.ALIGN_SORT, align=_common.Raw(align), tmp="/o x/tmp", threads=2, bam="/o x/s.bam"
+        _common.ALIGN_SORT,
+        align=_common.Raw(align),
+        tmp="/o x/tmp",
+        threads=2,
+        bam="/o x/s.bam",
+        sort_mem=_common.sort_memory_per_thread(40, 2),
     )
     words = shlex.split(script)
     assert "/d x/r.fq" in words and "/o x/s.bam" in words and "/o x/tmp" in words

@@ -47,3 +47,46 @@ def test_a_zero_length_record_is_left_out_of_the_assembly_copy(tmp_path):
     assert binning.copy_assembly(str(assembly), str(copy)) == (0, 1)
     text = copy.read_text()
     assert ">masked" not in text and ">gappy\nACGTNNNNACGT\n" in text
+
+
+def test_discard_alignments_tolerates_a_bam_that_is_already_gone(tmp_path, monkeypatch, capsys):
+    """Housekeeping must not raise when a file it listed has since been removed.
+
+    `_discard_alignments` lists the spent alignments, then sizes and deletes each one. A file can
+    disappear in between: a concurrent run, a resumed run that already cleaned up, or an operator
+    reclaiming space by hand. That is the outcome the function wants, so it skips the file and
+    reports what it did remove. A crash here loses a run whose real work is already written.
+    """
+    from metawrap2.modules import binning as mod
+
+    work = tmp_path / "work_files"
+    work.mkdir()
+    kept = work / "sampleA.bam"
+    kept.write_bytes(b"x" * 2048)
+    vanished = work / "sampleB.bam"
+    vanished.write_bytes(b"y" * 1024)
+
+    real_listdir = mod.listdir
+
+    def listdir_then_remove(path):
+        names = real_listdir(path)
+        if vanished.exists():  # vanish between the listing and the sizing
+            vanished.unlink()
+        return names
+
+    monkeypatch.setattr(mod, "listdir", listdir_then_remove)
+
+    class Ckpt:
+        def __init__(self):
+            self.cleared = []
+
+        def clear(self, name):
+            self.cleared.append(name)
+
+    ckpt = Ckpt()
+    mod._discard_alignments(str(work), ckpt)  # must not raise
+
+    assert not kept.exists(), "the file that was present should still have been removed"
+    assert ckpt.cleared == ["align_reads", "depth_table"]
+    said = "".join(capsys.readouterr())
+    assert "removed 1 alignment file(s)" in said, said

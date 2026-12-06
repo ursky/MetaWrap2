@@ -148,6 +148,30 @@ def machine_memory_bytes() -> int:
     return max(1, total)
 
 
+def available_memory_bytes() -> Optional[int]:
+    """Memory free for a new process right now, or None where that cannot be read.
+
+    ``machine_memory_bytes`` is what the host has; this is what is left of it. The two differ on a
+    shared machine, and the difference is what makes a memory ceiling a promise the host may not be
+    able to keep: an assembler sizes its own pool from ``-m`` and dies when the reservation cannot
+    be satisfied, rather than waiting. One benchmark lost thirteen hours to fourteen concurrent
+    assemblies each asking for 300 GB on a machine with far less; every one of them failed about twenty
+    minutes in having used under 21 GB.
+
+    Linux only, from ``MemAvailable`` in ``/proc/meminfo``, which already accounts for reclaimable
+    page cache. Elsewhere, and if the file cannot be read, None, and callers skip the check rather
+    than guess.
+    """
+    try:
+        with open("/proc/meminfo") as handle:
+            for line in handle:
+                if line.startswith("MemAvailable:"):
+                    return int(line.split()[1]) * 1024
+    except (OSError, IndexError, ValueError):
+        return None
+    return None
+
+
 def machine_gpus() -> int:
     """Number of usable NVIDIA GPUs.
 

@@ -16,7 +16,7 @@ from ..cliformat import make_parser
 from ..config import RETIRED_DB_KEYS, check_databases, find_config, load_settings
 from ..scorecache import cache_dir
 
-#: The starter config. ``metawrap2.toml.example`` at the repository root is generated from it,
+#: The starter config. ``docs/metawrap2.toml.example`` is generated from it,
 #: and a test checks that the two match.
 DEFAULT_CONFIG = """\
 # MetaWrap2 configuration. Copy to ~/.metawrap2/config.toml (or pass with --config).

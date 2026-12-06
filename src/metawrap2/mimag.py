@@ -24,6 +24,7 @@ from enum import Enum
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
 from .constants import MIMAG_STATS_COLUMNS
+from .utils import write_rows_atomic
 
 #: MIMAG high quality: >90% complete, <5% contaminated, 5S + 16S + 23S present, >=18 tRNAs.
 #:
@@ -514,8 +515,7 @@ def annotate_stats(
         )
         out.append(row)
         assessments.append(verdict)
-    with open(stats_path, "w") as fh:
-        fh.writelines("\t".join(row) + "\n" for row in out)
+    write_rows_atomic(stats_path, out)
     return assessments
 
 

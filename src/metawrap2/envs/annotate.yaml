@@ -8,6 +8,11 @@ channels:
 dependencies:
   - prokka >=1.14
   - bakta >=1.9
+  # Pinned because this env holds two PyHMMER consumers, bakta and gecco, and the solver is free to
+  # choose a PyHMMER that satisfies gecco and breaks bakta: `--bakta` then fails at run time in an
+  # env that installed cleanly (GitHub issue 12, reported against 2.1.6 and 2.1.8 with
+  # `pyhmmer=0.11.4` as the user's own fix). The floor is that version.
+  - pyhmmer >=0.11.4
   # CAZyme families (`annotate --cazy`). Here because it reads the proteins this module has
   # already called; if dbCAN called its own genes, the two gene sets could not be joined. It solves
   # with prokka and bakta unchanged; its 7.4 GB database is a separate download

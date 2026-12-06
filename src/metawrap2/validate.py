@@ -74,12 +74,22 @@ def require_nonempty_dir(
     if extensions is not None:
         matching = [e for e in entries if e.endswith(tuple(extensions))]
         if not matching:
-            return "%s contains no %s files (%s); it holds %d other entr%s" % (
+            # Naming the suffixes that are there turns the commonest version of this into a
+            # one-line diagnosis: MetaWrap1 writes bins as .fa and MetaWrap2 reads .fasta, so a
+            # MetaWrap1 bin directory reads as "no bins" and the count is zero rather than an
+            # error. Three separate users lost time to exactly that.
+            present = sorted({os.path.splitext(e)[1] for e in entries if os.path.splitext(e)[1]})
+            found = (
+                "; the files in it end %s" % ", ".join(present)
+                if present
+                else "; it holds %d "
+                "entr%s, none with a suffix" % (len(entries), "y" if len(entries) == 1 else "ies")
+            )
+            return "%s contains no %s files (%s)%s" % (
                 _describe(path),
                 "/".join(extensions),
                 what,
-                len(entries),
-                "y" if len(entries) == 1 else "ies",
+                found,
             )
     return None
 

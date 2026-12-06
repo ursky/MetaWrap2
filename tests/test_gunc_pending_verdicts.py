@@ -1,0 +1,102 @@
+"""An unscored bin says so, and the stats table is never half-written.
+
+Every clean-MAG count MetaWrap2 reports is a per-bin join of a CheckM estimate with a GUNC
+verdict. A reader that tests the verdict column for ``no`` counts a blank cell as a pass, so a
+table whose GUNC column exists but is not filled in yet reports every unscored bin as clean. One
+campaign read 491 of 491 bins clean that way while GUNC was still running, where the finished run
+had 18 failures.
+"""
+
+import os
+
+import pytest
+
+from metawrap2.gunc import Verdict, annotate_stats
+from metawrap2.utils import FLAG_PENDING, flag_text, parse_flag, write_rows_atomic
+
+HEADER = ["bin", "completeness", "contamination"]
+
+
+def _stats(tmp_path, names):
+    path = tmp_path / "metawrap_70_10_bins.stats.tsv"
+    rows = [HEADER] + [[name, "95.0", "1.0"] for name in names]
+    path.write_text("\n".join("\t".join(row) for row in rows) + "\n")
+    return str(path)
+
+
+def _table(path):
+    with open(path) as handle:
+        rows = [line.rstrip("\n").split("\t") for line in handle if line.strip()]
+    return rows[0], {row[0]: dict(zip(rows[0], row)) for row in rows[1:]}
+
+
+def test_a_bin_without_a_verdict_is_pending_not_blank(tmp_path):
+    path = _stats(tmp_path, ["bin.1", "bin.2"])
+    annotated = annotate_stats(path, {"bin.1": Verdict(css=0.01, passed=True, level="species")})
+    assert annotated == 1
+    header, rows = _table(path)
+    assert "gunc_pass" in header
+    assert rows["bin.1"]["gunc_pass"] == "yes"
+    assert rows["bin.2"]["gunc_pass"] == FLAG_PENDING
+    assert rows["bin.2"]["gunc_css"] == ""
+
+
+def test_pending_reads_back_as_nothing_stated_and_never_as_a_pass(tmp_path):
+    path = _stats(tmp_path, ["bin.1"])
+    annotate_stats(path, {})
+    _header, rows = _table(path)
+    cell = rows["bin.1"]["gunc_pass"]
+    assert cell == FLAG_PENDING
+    assert parse_flag(cell, path=path, column="gunc_pass", row="bin.1") is None
+
+
+def test_a_failure_is_still_written_as_no(tmp_path):
+    path = _stats(tmp_path, ["bin.1"])
+    annotate_stats(path, {"bin.1": Verdict(css=0.9, passed=False, level="genus")})
+    _header, rows = _table(path)
+    assert rows["bin.1"]["gunc_pass"] == "no"
+
+
+def test_a_second_pass_overwrites_pending_with_the_verdict(tmp_path):
+    path = _stats(tmp_path, ["bin.1", "bin.2"])
+    annotate_stats(path, {"bin.1": Verdict(css=0.01, passed=True, level="species")})
+    annotate_stats(
+        path,
+        {
+            "bin.1": Verdict(css=0.01, passed=True, level="species"),
+            "bin.2": Verdict(css=0.02, passed=True, level="species"),
+        },
+    )
+    header, rows = _table(path)
+    assert header.count("gunc_pass") == 1
+    assert [rows[b]["gunc_pass"] for b in ("bin.1", "bin.2")] == ["yes", "yes"]
+
+
+def test_flag_text_only_says_pending_when_asked():
+    assert flag_text(None) == ""
+    assert flag_text(None, pending=True) == FLAG_PENDING
+    assert flag_text(True, pending=True) == "yes"
+    assert flag_text(False, pending=True) == "no"
+
+
+def test_the_table_is_replaced_rather_than_truncated_in_place(tmp_path):
+    path = tmp_path / "t.tsv"
+    write_rows_atomic(str(path), [["a", "b"], ["1", "2"]])
+    before = os.stat(path).st_ino
+    write_rows_atomic(str(path), [["a", "b"], ["3", "4"]])
+    assert path.read_text() == "a\tb\n3\t4\n"
+    assert os.stat(path).st_ino != before  # a new file moved over the old one, never a truncation
+
+
+def test_a_failed_write_leaves_the_old_table_and_no_litter(tmp_path):
+    path = tmp_path / "t.tsv"
+    write_rows_atomic(str(path), [["a", "b"], ["1", "2"]])
+
+    def rows():
+        yield ["a", "b"]
+        raise RuntimeError("scorer died mid-table")
+
+    with pytest.raises(RuntimeError):
+        write_rows_atomic(str(path), rows())
+    assert path.read_text() == "a\tb\n1\t2\n"
+    assert [p for p in os.listdir(tmp_path) if p.startswith(".tmp-")] == []

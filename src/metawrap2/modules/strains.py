@@ -424,9 +424,12 @@ def main(argv: List[str]) -> int:
             if ckpt.todo("index"):
                 # minimap2's template uses {index}; bwa's only {assembly}, since its index files
                 # sit beside it. Both are supplied so no branch is needed.
+                index_cmd, _batch = _aligners.with_index_batch(
+                    _aligners.ALIGNERS[args.aligner]["index_cmd"], args.aligner, fasta
+                )
                 rc = run(
                     fill_command(
-                        _aligners.ALIGNERS[args.aligner]["index_cmd"],
+                        index_cmd,
                         assembly=fasta,
                         index=_aligners.index_path(fasta, args.aligner),
                     ),

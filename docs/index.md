@@ -29,8 +29,6 @@ near-complete MAGs on four of six
 - [Installation](installation.md)
 - [Benchmarks](benchmarks.md): the measurements and methods.
 - [Release notes](https://github.com/ursky/MetaWrap2/blob/main/releases/index.md): per version, what was added and which defaults changed.
-- [Planned features](https://github.com/ursky/MetaWrap2/blob/main/PLANNED_FEATURES.md): what is not
-  built yet.
 
 ## Highlights
 

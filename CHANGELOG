@@ -1,3 +1,126 @@
+MetaWrap2 v=2.1.9
+	Mostly from four field reports of several hundred runs each, plus the first three issues filed on the
+		public repository: an environment made with --prefix was invisible to doctor and unreachable
+		by the runner, a minimap2 index split into parts gave depth against part of the assembly, a
+		bin GUNC had not scored was written like one that passed, deleting the spent alignments no
+		longer fails a finished run, and the three read conventions become one. No default moved.
+	Fixed - install-db blast --small ran its build script outside the env that holds BLAST
+		The script ends in makeblastdb, which ships in metawrap2-taxonomy, and the --small path called
+			it directly where the full-database path already went through mamba run. Anyone without BLAST
+			in their own env got command-not-found after thousands of genome downloads. It now runs in the
+			same env as the full build. GitHub issue 13.
+	Fixed - annotate --bakta could fail in an env that installed cleanly
+		metawrap2-annotate holds two PyHMMER consumers, bakta and gecco, and the solver could pick a
+			PyHMMER that satisfied gecco and broke bakta, so the failure came at run time. pyhmmer >=0.11.4
+			is now pinned. GitHub issue 12, reported against 2.1.6 and 2.1.8.
+	Fixed - an environment made with --prefix was reported missing, and unreachable if found
+		conda env list reports one path per environment. A named one is <root>/envs/<name> and its
+			parent was taken as a directory to search; anything else was taken as a directory of
+			environments itself, so an environment at /path/to/conda/environments/metawrap2-reads
+			became a container of itself and the lookup asked for <prefix>/metawrap2-reads. doctor
+			called it missing while its tools ran when invoked by hand, and the only way to be found
+			was a parent directory literally named envs.
+		Such a path is now matched on its last component, the name --prefix gives it, and a conda root
+			contributes <root>/envs rather than itself. Commands also entered their environment with
+			mamba run -n <name>, which resolves only against the active root; outside that root the
+			run now uses -p <prefix>, as install-env already reported. A dry run keeps -n so a printed
+			plan stays runnable elsewhere. GitHub issue 11, an HPC install at 2.1.8.
+	Fixed - an assembly over 8 Gbp was indexed in parts and the reads compared against one at a time
+		minimap2 loads at most -I bases into one index part, 8 Gbp by default, and the index was built
+			with no -I. Over that size minimap2 splits the index and maps against one part at a time, so
+			a read's best hit can be in a part it was never compared against. These alignments are used
+			only to estimate coverage, so the result is a wrong depth table and nothing said so.
+		-I is now sized from the assembly, the log says what it was set to, and above 32 Gbp the run
+			also says that a one-part index of that size needs a lot of memory and that --aligner bwa
+			indexes a reference of any size in one piece.
+	Fixed - a bin GUNC had not scored was a blank cell, which no reader can tell from a pass
+		An unscored bin is now written gunc_pass=pending and the run says how many rows are pending.
+			One campaign read 491 of 491 bins clean from a table whose GUNC run was still going, where
+			the finished arm had 18 failures. MetaWrap2 reads pending back as a row that states nothing.
+	Fixed - the stats tables are replaced rather than rewritten in place
+		Adding the GUNC or MiMAG columns truncated the file and wrote it again, leaving a window in
+			which a reader sees a table short a row or a column. Both writers now move a finished table
+			over the old one.
+	Interface - binning and coverage take -1/-2, coverage takes -m
+		-1/-2 were only on assembly, and argparse consumed them as positional read files elsewhere, so
+			the run complained about four unreadable read files, two of which were the flags. Both are
+			repeatable and mix with positional reads. coverage was the only module without -m; it now
+			bounds the sort buffer the aligner streams into.
+	Layout - the repository root is tidier and nothing a user runs has moved
+		conda_pkg/ and containers/ are now under packaging/, the flowchart generator under tools/,
+			CONTRIBUTING.md under .github/, and the starter config under docs/. PLANNED_FEATURES.md is
+			removed; it had drifted from what is planned.
+	Interface - better messages where three users each lost time
+		A bin directory with no matching files names the suffixes it holds (MetaWrap1 writes .fa where
+			MetaWrap2 reads .fasta); a run that will train a learned binner on the CPU on a machine with
+			GPUs says so and names --device cuda; and the refusal of --contamination-weight under the
+			shipped consolidator says that the flag belonged to the 2.1.6 default.
+	Fixed - deleting the spent alignments no longer fails a run whose work is already written
+		After every binner has its depth table, binning removes the BAMs and the aligner index, about
+			5 GB per sample plus the index. It listed the files, then summed their sizes and deleted
+			them, so a file that disappeared in between raised and the run died at the last
+			housekeeping step with every bin already on disk.
+		A file can be gone there for ordinary reasons: a concurrent run over the same directory, a
+			resumed run that already cleaned up, or an operator reclaiming space by hand. That is the
+			outcome the step wants, so it is skipped rather than raised. Anything else that stops a
+			delete is reported with the file and the reason and the run continues, and the message
+			counts what was removed rather than what was listed.
+	New - assembly --filter-reads thins redundant reads before a co-assembly, off by default
+		A co-assembly's memory is set by the distinct k-mers it holds. --filter-reads drops reads whose
+			k-mers the group already covers, with mw2norm, in one invocation over the whole group. The
+			assembler reads the filtered pair and nothing else does, so coverage still aligns the raw
+			reads and the binners keep the differential-coverage signal thinning flattens.
+		On six cohorts of 1 to 20 samples: 59% to 80% of read pairs removed, peak assembly memory down
+			54% to 81% (61.8 GB to 25.3 on one deep gut sample, 47.1 to 9.0 on a 3-sample series),
+			assembly wall clock down 29% to 54%, and the same clean MAG count as assembling every read.
+			The filter's own pass costs 4.0 to 8.8 CPU-hours on about 1.4 cores, so it adds wall clock
+			where it saves CPU. Off by default because one 18-sample group outside that set lost 16.7 of
+			118 clean MAGs, measured over four runs of each arm.
+		mw2norm is in no MetaWrap2 environment. install-env does not provide it and doctor does not
+			probe for it; the run stops at the filter step and names it rather than reporting a missing
+			command. --filter-target, --filter-k, --filter-alpha, --filter-redundant-quantile,
+			--filter-per-sample-cap and --filter-memory set the operating point; alpha 1.3 was measured on
+			all six cohorts and is never better. In a run or cohort study it is set from the sample sheet's
+			[modules] table.
+	New - assembly --megahit-args and --metaspades-args pass a flag through to the assembler
+		Every assembler command in the module is a fixed template, so one unexposed upstream flag meant
+			abandoning the module and losing the contig renaming, length filter, graph step and cost
+			record. An argument MetaWrap2 sets itself is refused by name rather than appended.
+	Known defect - none outstanding for coverage; the deadlock reported during this cycle is withdrawn
+		The depth stage was reported wedging on an 18-sample group, with both samtools depth processes
+			blocked writing stdout and MetaWrap2 at 0.0% CPU. The stage is O(assembly bases x BAMs):
+			depth -a emits one row per position per BAM, so 1,116,321,756 bases over 18 BAMs is about
+			20.1 billion rows. A full pass took 2.96 h at about 1.9 million rows per second and wrote a
+			complete depth table. A writer blocked on a pipe whose reader is the bottleneck is the normal
+			steady state, and the 0.0% CPU came from ps, whose %CPU averages over a process's whole life.
+		Nothing is broken and no workaround is needed. A gigabase co-assembly over many samples is
+			hours of parsing that looks like a hang in top; watch the depth table's size rather than ps.
+			Killing it loses the whole pass. docs/modules.md states the cost under coverage.
+	Documentation - COMEBin on CPU: no run here finished, and the earlier claims in both directions are withdrawn
+		Whether COMEBin completes on CPU is unestablished. Of seven CPU runs recorded, none reached
+			COMEBin's 200-epoch ceiling: two ended when its own early stopping fired, at 113 and 114
+			epochs, two were stopped by the operator, at 117 and 107, and three were recorded mid-run at
+			81, 90 and 115 epochs with no final epoch. 2.1.7 claimed it does not finish, a later draft
+			claimed it does by its own stopping rule, and the table supports neither.
+		What is measured is the cost per epoch, and the portable figure is CPU-hours per epoch, not
+			wall clock: one run at a high thread count took 0.237 wall-hours per epoch against another's
+			0.95 on the same dataset, at 16.74 CPU-hours per epoch and 11.66 GB peak. The 33x
+			CPU-against-GPU ratio is wall clock on one machine; per-epoch CPU-hours differ about
+			thirtyfold across the machines measured.
+	Documentation - the refiner is scored against the method it replaces, on one cohort
+		On CAMI3 toy: 254 near-complete and 317 high-quality distinct genomes against the strict
+			refiner's 230 and 276 and MetaWrap1's 235 and 277, with the shipped default's 248 and 306
+			leading both. One cohort of four, so the claim is bounded to it.
+	Documentation - the shipped operating point is the best cell of its grid in 8 of 8 combinations
+		From a sweep with the recall setting off, novelty extended to 0.20 and -x in force, over four
+			cohorts at two targets. That sweep's absolute counts sit below this software's own on the one
+			cohort where both exist, so only its internal comparison is usable.
+	Documentation - CAMI3 toy's gold standard omits the host and 46 fungal genomes
+		21 of 796 delivered bins in one run carry no score. Per-genome counts are over scored bins; any
+			per-bin rate for that cohort needs the delivered count.
+	Documentation - bin_refinement reads .fa or .fasta and always writes .fasta
+		A wrapper globbing *.fa reports zero bins for a run that delivered hundreds.
+
 MetaWrap2 v=2.1.8
 	A new default consolidator for bin_refinement that applies no completeness gate to the candidate
 		pool, a near-threshold margin for the gated method, -x honoured as a ceiling on the new

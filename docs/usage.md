@@ -449,6 +449,15 @@ For a whole `run` study, per-step status is in `<study>/.metawrap2/run_steps/man
 `metawrap2 status <study>`. A `--dry-run` writes no marker and is identified by `"dry_run": true` in
 `run_config.json`.
 
+A run's status is for the whole run, so a step that fails after the output you care about still
+marks the run failed. The clearest case is `assembly`: QUAST computes the assembly statistics after
+`final_assembly.fasta` is written and nothing downstream reads its output, so a QUAST crash leaves a
+complete, usable assembly behind a record that says the run failed. One benchmark campaign hit this
+on 73 groups, every one of which had a complete assembly. If you are deciding whether an assembly is
+usable, check that `final_assembly.fasta` exists and is non-empty rather than reading the run's
+status, and the same reasoning applies to any reporting step that runs after the artefact it
+describes.
+
 ### Comparing two runs
 
 ```
@@ -554,14 +563,17 @@ vocabulary, so a table another tool or a script wrote is counted like one MetaWr
 |---|---|
 | `yes`, `y`, `true`, `t`, `pass`, `passed`, `1` | yes |
 | `no`, `n`, `false`, `f`, `fail`, `failed`, `0` | no |
-| empty, `na`, `n/a`, `nan`, `none`, `-` | not assessed |
+| empty, `na`, `n/a`, `nan`, `none`, `-`, `pending` | not assessed |
 
 `fits_ceiling` in a `group_samples` `grouping_stats.tsv` is written in the same vocabulary and is
 not read back by anything: it says whether that group's co-assembly fits the memory ceiling, and is
 blank when the run had no ceiling.
 
-Case is ignored. MetaWrap2 writes `yes` and `no`, and an empty cell for a row that was not
-assessed, which is what GUNC gives a bin with too little reference representation to place. Any
+Case is ignored. MetaWrap2 writes `yes` and `no`, an empty cell for a row that was assessed and
+could not be scored, which is what GUNC gives a bin with too little reference representation to
+place, and `pending` for a row the step that fills the column has not reached. The two are
+distinguished because a blank cell is one token away from a pass for a reader that tests for `no`,
+and a table read while GUNC was still scoring reported every unscored bin as clean that way. Any
 other value stops the read with the file, the column, the bin and the value in the message, and the
 command exits 1. A value read as a failure understates the set and one read as a pass overstates
 it, so neither is a safe guess: counted literally, a table spelling `gunc_pass` as `True`/`False`

@@ -544,8 +544,11 @@ def resolve_consolidator(args) -> str:
         )
         error(
             "--contamination-weight cannot be used with %s, %s.\n"
-            "Use --consolidator %s instead of %s to rank with a weight you choose, or drop "
-            "--contamination-weight." % (label, reason, STRICT_CONSOLIDATOR, label)
+            "This flag belongs to the consolidator that was the default up to release 2.1.6, so a "
+            "command line written then needs one change here: use --consolidator %s to rank with "
+            "a weight you choose, or drop --contamination-weight to use %s as it ships.\n"
+            "It is refused rather than ignored because ignoring it would change which bins the "
+            "run delivers without saying so." % (label, reason, STRICT_CONSOLIDATOR, label)
         )
     margin = getattr(args, "near_threshold_margin", None)
     if margin is not None and given != STRICT_CONSOLIDATOR:

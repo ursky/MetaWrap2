@@ -1,7 +1,7 @@
 """Tests that the packaging metadata stays consistent with pyproject.toml.
 
 Runtime requirements are declared in four places: `pyproject.toml`, the conda recipe
-(`conda_pkg/meta.yaml`), the Docker image and the Apptainer definition. Each is read only by its own
+(`packaging/conda_pkg/meta.yaml`), the Docker image and the Apptainer definition. Each is read only by its own
 tool, so nothing else catches drift. Three had fallen behind: they still required Python 3.8 after
 the minimum became 3.10, and the conda recipe listed only biopython after the plotting stack became
 a hard requirement.
@@ -55,7 +55,7 @@ def test_the_version_is_the_same_in_every_file_that_states_it():
 
     for name, pattern in (
         ("CITATION.cff", r'^version:\s*"([^"]+)"'),
-        (os.path.join("conda_pkg", "meta.yaml"), r'^\s*version:\s*"([^"]+)"'),
+        (os.path.join("packaging", "conda_pkg", "meta.yaml"), r'^\s*version:\s*"([^"]+)"'),
     ):
         with open(os.path.join(REPO, name)) as fh:
             found = re.search(pattern, fh.read(), re.MULTILINE)
@@ -174,7 +174,7 @@ def test_every_import_that_runs_at_import_time_is_a_declared_dependency(pyprojec
 def test_the_conda_recipe_declares_what_pyproject_declares(pyproject):
     """The conda recipe's run requirements match pyproject's dependencies."""
     pip_names = set(requirement_names(pyproject)) - {"tomli"}
-    with open(os.path.join(REPO, "conda_pkg", "meta.yaml")) as fh:
+    with open(os.path.join(REPO, "packaging", "conda_pkg", "meta.yaml")) as fh:
         run = fh.read().split("  run:", 1)[1].split("\n\n", 1)[0]
     conda_names = {
         re.sub(r"-base$", "", m.group(1).lower())
