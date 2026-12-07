@@ -1,3 +1,27 @@
+MetaWrap2 v=2.1.10
+	The read filter 2.1.9 added was unusable outside this project: mw2norm is on no conda channel and
+		the command assembly built for it carried two flags the available build rejects. It now installs
+		with one command. Nothing else changed.
+	Fixed - --filter-reads could not work for anyone who did not already have mw2norm
+		install-env norm creates metawrap2-norm and compiles mw2norm into it from source vendored at
+			src/metawrap2/mw2norm/. The crates are vendored beside it, so the build reaches no network and
+			works on a node with no outbound route. The filter runs in that env the way every other tool
+			does, so it need not be on PATH, and doctor norm probes it. A run asking for --filter-reads
+			without it stops at the filter step and names the command that fixes it. The env is in the
+			default set, so a first install builds it; the flag itself stays off by default.
+		Built and run on Linux x86_64 and macOS arm64 with byte-identical filtered output. The lockfile
+			is pinned at version 3: cargo writes version 4 from 1.78 on and an older cargo cannot parse it,
+			which failed the build on a machine with Rust 1.75. CI builds the filter on Linux every commit.
+	Fixed - --filter-reads was accepted on a long-read-only run
+		A long-read run has no pair to thin, and nothing stopped the filter from running: the command was
+			built from the unset mate paths. It is now refused at argument validation with the reason.
+	Fixed - --filter-alpha and --filter-redundant-quantile are removed
+		assembly passed both to mw2norm, which accepts neither, so any run reaching the filter step died
+			on unknown argument "--alpha". Neither parameter exists in the build that ships. Their defaults
+			were the linear rule and 0.25, which is what the filter does with no flags and the operating
+			point the benchmark recommends, so nothing is lost. --filter-reads, --filter-target,
+			--filter-k, --filter-per-sample-cap and --filter-memory are unchanged.
+
 MetaWrap2 v=2.1.9
 	Mostly from four field reports of several hundred runs each, plus the first three issues filed on the
 		public repository: an environment made with --prefix was invisible to doctor and unreachable

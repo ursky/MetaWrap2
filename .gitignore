@@ -31,3 +31,6 @@ benchmarks/coverage_fidelity.py
 
 # Local development helpers, not shipped
 dev/
+
+# Build artefacts of the vendored read filter, rebuilt by install-env.
+src/metawrap2/mw2norm/target/

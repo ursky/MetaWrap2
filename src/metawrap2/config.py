@@ -110,6 +110,9 @@ OPTIONAL_ENVS: Dict[str, str] = {
     "rgi": "metawrap2-rgi",
     # GTDB-Tk has no common solution with taxator-tk. Its reference database is 100+ GB.
     "gtdbtk": "metawrap2-gtdbtk",
+    # The read filter of `assembly --filter-reads`. mw2norm is on no conda channel, so this env
+    # holds a Rust toolchain and install-env compiles the vendored source into it.
+    "mw2norm": "metawrap2-norm",
 }
 
 #: OPTIONAL_ENVS keys that a default run uses, and the modules whose default run uses each:
@@ -118,6 +121,10 @@ OPTIONAL_ENVS: Dict[str, str] = {
 #: the default binning tier are added by quickstart from binning.DEFAULT_PRESET.)
 DEFAULT_OPTIONAL_ENVS: Dict[str, Tuple[str, ...]] = {
     "checkm2": ("bin_refinement", "reassemble_bins"),
+    # Built with the default set so `assembly --filter-reads` works the moment it is passed. The
+    # flag stays off by default; what is installed by default is the tool behind it, because the
+    # alternative is a flag that fails at the filter step on a first-time machine.
+    "mw2norm": ("assembly",),
 }
 
 # Tools that live in an OPTIONAL_ENVS env, keyed like OPTIONAL_ENVS. `doctor` probes each tool
@@ -136,6 +143,9 @@ OPTIONAL_ENV_TOOLS: Dict[str, List[str]] = {
     "tracs": ["tracs"],
     # install-db uses the downloader and annotate uses emapper, so both are required.
     "eggnog": ["emapper.py", "download_eggnog_data.py"],
+    # Built by install-env rather than installed by the solver, so doctor probing it is the only
+    # check that the compile step actually produced a runnable binary.
+    "mw2norm": ["mw2norm"],
 }
 
 # OPTIONAL_ENVS_BY_MODULE and OPTIONAL_TOOLS_BY_MODULE below re-key the two tables above by env
@@ -154,6 +164,7 @@ OPTIONAL_ENV_OWNERS: Dict[str, Optional[str]] = {
     "rgi": "amr",
     "tracs": "strains",
     "eggnog": "annotate",
+    "mw2norm": "assembly",
 }
 
 OPTIONAL_ENVS_BY_MODULE: Dict[str, str] = {

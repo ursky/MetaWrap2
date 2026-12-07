@@ -35,7 +35,7 @@ from .. import limits as _limits
 from .. import longreads as _long
 from ..aligners import ALIGNERS, INDEX_SUFFIXES, index_path, with_index_batch
 from ..cliformat import make_parser
-from ..config import MODULE_ENVS, load_settings
+from ..config import MODULE_ENVS, OPTIONAL_ENVS, conda_env_exists, load_settings
 from ..constants import TSV_SUFFIX
 from ..limits import human
 from ..pyrun import PY
@@ -99,12 +99,15 @@ EXTRACT_UNMAPPED = (
 #: signal a binner separates genomes by, so this module rewrites the reads it hands the assembler
 #: and leaves the paths it recorded for the run untouched.
 FILTER_READS = (
-    "mw2norm {inputs} --out-1 {o1} --out-2 {o2} --k {k} --target {target} --alpha {alpha}"
-    " --redundant-quantile {rq} --per-sample-cap {cap} --threads {threads} --memory-gb {mem}"
-    " --stats {stats}"
+    "mw2norm {inputs} --out-1 {o1} --out-2 {o2} --k {k} --target {target}"
+    " --per-sample-cap {cap} --threads {threads} --memory-gb {mem} --stats {stats}"
 )
 #: The filter's own default sketch size, used only when this run has no memory budget to pass on.
 FILTER_DEFAULT_MEMORY_GB = 16.0
+#: `mw2norm` is on no conda channel, so it lives in its own env, built by `install-env norm` from
+#: the source vendored at `src/metawrap2/mw2norm/`. The module reaches it the way it reaches every
+#: other tool rather than requiring it on PATH.
+FILTER_ENV = OPTIONAL_ENVS["mw2norm"]
 MEGAHIT_LEFTOVERS = "megahit -r {reads} -o {out} -t {threads} -m {mem} --tmp-dir {tmp}"
 MEGAHIT_PAIRED = "megahit -1 {r1} -2 {r2} -o {out} --tmp-dir {tmp} -t {threads} -m {mem}"
 #: ``--continue`` resumes from MEGAHIT's own checkpoints, and is added only when the output
@@ -280,21 +283,6 @@ def _parse_args(argv: List[str]) -> argparse.Namespace:
         help="k-mer length the filter counts on, at most 32 (default 20)",
     )
     p.add_argument(
-        "--filter-alpha",
-        type=float,
-        default=1.0,
-        help="exponent applied to reads redundant along their whole length. 1.0, the default, is "
-        "the linear rule; above 1 removes more. 1.3 was measured on all six cohorts and is never "
-        "better, losing clean MAGs on the cohorts where it changes the removal fraction at all",
-    )
-    p.add_argument(
-        "--filter-redundant-quantile",
-        type=float,
-        default=0.25,
-        help="a read counts as fully redundant when this quantile of its k-mer counts is at or "
-        "above --filter-target (default 0.25)",
-    )
-    p.add_argument(
         "--filter-per-sample-cap",
         type=float,
         default=2.0,
@@ -322,22 +310,22 @@ def _filter_reads(args, env, out_dir, settings):
     Returns the filtered (R1, R2) paths.
     """
     ensure_dir(out_dir)
-    # mw2norm is not in any MetaWrap2 environment, so this is the one tool a user has to install
-    # themselves. Checked here rather than left to the shell: the filter runs before the assembler,
-    # and a command-not-found at that point reads as a broken module rather than a missing binary.
-    if not dry_run() and shutil.which("mw2norm") is None:
+    # The filter runs before the assembler, so a missing binary here would otherwise surface as a
+    # command-not-found that reads like a broken module. Named instead, with the command that
+    # fixes it.
+    if not dry_run() and not conda_env_exists(FILTER_ENV) and shutil.which("mw2norm") is None:
         error(
-            "--filter-reads needs mw2norm on PATH and it is not there. It is not part of any "
-            "MetaWrap2 environment, so `install-env` will not provide it and `doctor` does not "
-            "probe for it. Install it yourself, or drop --filter-reads to assemble every read."
+            "--filter-reads needs mw2norm, which is not installed. Run "
+            "`metawrap2 install-env norm` to build it, then re-run. Dropping --filter-reads "
+            "assembles every read instead."
         )
     out_1 = os.path.join(out_dir, "filtered_1.fastq.gz")
     out_2 = os.path.join(out_dir, "filtered_2.fastq.gz")
     stats = os.path.join(out_dir, "filter_stats.json")
     announcement("FILTERING READS BEFORE ASSEMBLY")
     comm(
-        "thinning reads whose k-mers the group already covers, at k=%d towards %gx with alpha %g"
-        % (args.filter_k, args.filter_target, args.filter_alpha)
+        "thinning reads whose k-mers the group already covers, at k=%d towards %gx"
+        % (args.filter_k, args.filter_target)
     )
     comm("the assembler reads the filtered pair; coverage and binning keep the raw reads")
     # The filter's sketch is sized from this run's memory budget unless asked for separately. The
@@ -353,14 +341,12 @@ def _filter_reads(args, env, out_dir, settings):
             o2=out_2,
             k=args.filter_k,
             target=args.filter_target,
-            alpha=args.filter_alpha,
-            rq=args.filter_redundant_quantile,
             cap=args.filter_per_sample_cap,
             threads=args.threads or 1,
             mem=memory,
             stats=stats,
         ),
-        env=env,
+        env=FILTER_ENV if conda_env_exists(FILTER_ENV) else env,
     )
     if not dry_run():
         kept = _filter_summary(stats)
@@ -913,6 +899,13 @@ def main(argv: List[str]) -> int:
         error(
             "nothing to assemble: pass -1/-2 for short reads, -L for long reads, or both. A "
             "short-read assembly needs both mates"
+        )
+    # The filter counts k-mers over a paired short-read set and writes a pair back. A long-read
+    # run has no pair to thin, and without this the command was built with the unset mate paths.
+    if args.filter_reads and not (args.reads_1 and args.reads_2):
+        error(
+            "--filter-reads needs paired short reads (-1/-2). It thins a short-read pair for the "
+            "assembler and has nothing to do on a long-read-only run; drop --filter-reads"
         )
     if args.reads_1 and not args.reads_2:
         error("short-read assembly needs both mates: -1 was given without -2")

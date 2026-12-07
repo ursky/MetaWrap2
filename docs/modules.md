@@ -58,10 +58,10 @@ clears its own MEGAHIT directory to start the assembly over.
   send the output where the module does not look for it. Anything passed this way is part of the
   run's own record, since the result depends on it.
 - `--filter-reads` - thin reads whose k-mers the co-assembly group already covers before
-  assembling, with `mw2norm`. Off by default. **`mw2norm` is in no MetaWrap2 environment**, so
-  `install-env` does not provide it and `doctor` does not probe for it; install it yourself and put
-  it on PATH. Without it the run stops at the filter step and says so rather than reporting a
-  missing command.
+  assembling, with `mw2norm`. Off by default. Install it with `metawrap2 install-env norm`, which
+  creates `metawrap2-norm` and compiles `mw2norm` into it from the source vendored in the package;
+  the crates are vendored too, so the build needs no network. `doctor norm` probes it. Without it
+  the run stops at the filter step and names that command.
 
   The assembler sees the filtered reads and nothing else does. The paths recorded for the run stay
   the raw ones, so a later `coverage` aligns the raw reads and the binners keep the
@@ -75,10 +75,9 @@ clears its own MEGAHIT directory to start the assembly over.
   that set lost 16.7 of 118 clean MAGs.
 
   `--filter-target` (20) is the coverage it thins towards, `--filter-k` (20) the k-mer length,
-  `--filter-alpha` (1.0) the exponent on fully redundant reads, `--filter-redundant-quantile`
-  (0.25) when a read counts as fully redundant, `--filter-per-sample-cap` (2) the cap on one
-  sample's share of the group's kept pairs, and `--filter-memory` the sketch size in GB (this run's
-  budget by default). `--filter-alpha 1.3` was measured on all six cohorts and is never better.
+  `--filter-per-sample-cap` (2) the cap on one sample's share of the group's kept pairs, and
+  `--filter-memory` the sketch size in GB (this run's budget by default). The filter applies the
+  linear redundancy rule, which a sweep over all six cohorts found no setting improved on.
 
   In a `run` or `cohort` study, enable it from the sample sheet rather than the command line:
 

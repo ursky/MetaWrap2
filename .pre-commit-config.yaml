@@ -21,10 +21,12 @@ repos:
     rev: v4.6.0
     hooks:
       # Test fixtures and recorded benchmark inputs are verbatim tool output, whitespace included.
+      # The vendored crates under mw2norm/vendor/ are third-party source whose bytes are hashed in
+      # each crate's .cargo-checksum.json: reformatting them invalidates the checksum cargo reads.
       - id: end-of-file-fixer
-        exclude: ^(tests/fixtures/|benchmarks/fixtures/)
+        exclude: ^(tests/fixtures/|benchmarks/fixtures/|src/metawrap2/mw2norm/vendor/)
       - id: trailing-whitespace
-        exclude: ^(tests/fixtures/|benchmarks/fixtures/)
+        exclude: ^(tests/fixtures/|benchmarks/fixtures/|src/metawrap2/mw2norm/vendor/)
       - id: check-yaml
       - id: check-added-large-files
         args: [--maxkb=512]

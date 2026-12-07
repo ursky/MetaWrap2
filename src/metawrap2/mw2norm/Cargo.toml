@@ -1,0 +1,15 @@
+[package]
+name = "mw2norm"
+version = "0.1.0"
+edition = "2021"
+description = "Co-assembly-aware k-mer depth normalisation for MetaWrap2"
+license = "MIT"
+
+[dependencies]
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"

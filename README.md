@@ -8,7 +8,13 @@ From reads to annotated MAGs. Every default is chosen by a benchmark; the measur
 
 MetaWrap2 recovers metagenome-assembled genomes from Illumina short reads and annotates them: read QC, assembly, binning with up to six binners, consolidation, chimera filtering, taxonomy, and hierarchical functional annotation. It is a Python reimplementation of [MetaWrap1](https://github.com/bxlab/metaWRAP), keeping its modules and adding learned binners, cohort-scale workflows, automated multi-environment installation and provenance tracking.
 
-![MetaWrap2 modules](docs/figures/metawrap2_overview.png)
+![The genome-recovery path, the consolidation step and what the genomes are used for](docs/figures/figure_1.png)
+
+Nothing in this figure is measured. **a**, the path from reads to a genome catalogue, with the two
+steps new in MetaWrap2 marked and the per-step record `--resume` reads. **b**, how `bin_refinement`
+builds candidate bins as intersections, unions and differences over one row of contigs, then scores,
+selects and chimera-checks them. **c**, the module behind each kind of question the catalogue
+answers.
 
 ## Features
 
@@ -62,72 +68,69 @@ on the catalogue, the bins or the assemblies.
 
 ## Benchmarks
 
-### Synthetic communities (CAMI2 and CAMI3)
+Six datasets throughout: one deeply sequenced gut sample (Hadza), a three-sample faecal-transplant
+series, CAMI3 toy and the three CAMI2 cohorts. A clean MAG is ≥70% complete, ≤10% contaminated and
+passes GUNC; the near-complete tier is ≥90% / ≤5%. Methods, tables, AMBER F1 scores, results on each
+pipeline's own assemblies and the caveats are in [docs/benchmarks.md](docs/benchmarks.md). Each
+figure below is written by the script of the same name in
+[tools/readme_figures/](tools/readme_figures).
 
-Each pipeline bins the dataset's gold assembly, and AMBER compares every bin with the known
-contig-to-genome answer, so completeness and contamination are measured instead of estimated.
-The MetaWrap1 bars are MetaWrap1's refinement of metaBAT2, MaxBin2 and CONCOCT bins made
-through MetaWrap2.
+### End-to-end pipelines
 
-![Synthetic communities: CAMI2 and CAMI3](docs/figures/synthetic_benchmarks.png)
+![Clean MAGs, AMBER bins and cost per end-to-end pipeline](docs/figures/figure_2.png)
 
-### Real samples
+MetaWrap2 2.1.8, MetaWrap1, VEBA 2.5.3, nf-core/mag 5.5.0, Aviary 0.14.0 and metagenome-ATLAS
+19.0.1, from reads to a final bin set. Every arm assembled the same reads with MEGAHIT as one
+co-assembly and otherwise ran at its own defaults, and every output bin set was rescored per bin.
+MetaWrap2 `deep` recovers the most clean MAGs on both real datasets, 244 and 119 against the best
+competitor's 236 and 105, and `default` recovers the most AMBER bins on all four CAMI cohorts, 99,
+91, 97 and 82 against 90, 70, 69 and 52.
 
-Four datasets: the MetaWrap1 paper's 50 gut and 36 water samples, one deeply sequenced gut
-sample (Hadza) and a three-sample faecal-transplant series. Every final bin set is scored with
-CheckM2 and GUNC. On gut and water the MetaWrap1 bars are MetaWrap1's refinement of bins made
-through MetaWrap2; on the other two MetaWrap1 ran its own binning and refinement.
+The MetaWrap2 rows in g and h are the consolidation step alone, 0.3 to 2.0 wall-clock hours and 8 to
+43 CPU-hours, because the read QC and the assembly are shared with every arm and were reused. The
+competitor rows are whole pipelines at 96 to 2,135 CPU-hours, so a cost row is not comparable with a
+whole-pipeline row. Clean MAGs on all six datasets, bins failing GUNC, cost per stage and the
+capability matrix are in [Benchmarks](docs/benchmarks.md#3-end-to-end-pipelines).
 
-![Real samples](docs/figures/real_samples_binning.png)
+### Consolidators
 
-A clean MAG is ≥70% complete, ≤10% contaminated and passes GUNC. Wall-clock time is binning plus
-refinement, with SemiBin2 and COMEBin on a GPU.
+![Clean MAGs, distinct genomes and cost per consolidator](docs/figures/figure_3.png)
 
-The `deep` results on the single sample and the three-sample series use the consolidator that was
-the default in 2.1.6 and 2.1.7, now `--consolidator strict-refiner`: the same `deep` bin sets were
-consolidated again, and its extra refinement time is estimated from partly cached runs. The other
-results, and the CAMI results, were measured with the 2.1.5 consolidator, now `--mw1-refinement`.
-None of them use `--consolidator refiner`, the default from 2.1.8, which has not been run end to
-end on these datasets. The consolidator comparison is in
-[Benchmarks](docs/benchmarks.md#consolidators), and the refiner's own measurements are in
-[Benchmarks](docs/benchmarks.md#the-refiner).
+Six consolidators given the same metaBAT2, SemiBin2 and COMEBin bin sets of one `deep` run, so the
+consolidator is the only variable; a draws the method and is a schematic. MetaWrap2 2.1.8 recovers
+the most clean MAGs on both real datasets, 263 and 109 against the next best 260 and 106, and the
+most distinct genomes on all four CAMI cohorts at the high-quality tier. At the near-complete tier it
+leads on three and Binette's 228 edges it by one on CAMI2 skin. It takes 1.12 to 3.50 wall-clock
+hours against 0.06 to 0.87 for Binette, MAGScoT, UniteM and DAS Tool, and 3.63 to 11.84 for
+MetaWrap1. The refiner emits 1.4 to 3.6 bins per near-complete genome, so run `dereplicate` after it
+on a cohort ([Benchmarks](docs/benchmarks.md#consolidators),
+[the refiner](docs/benchmarks.md#the-refiner)).
 
-- The default is faster than MetaWrap1 everywhere and recovers more genomes on CAMI2 and on all
-  four real datasets. It recovers fewer near-complete bins on CAMI3 (161 against 175) and on the
-  three-sample dataset (32 against 41 clean MAGs at ≥90% / ≤5%).
-- `deep` recovers the most on every dataset.
-- The margin is largest on a single sample: MetaWrap1's binners rely on coverage across samples,
-  while SemiBin2 and COMEBin also learn from sequence composition.
+### Co-assembly grouping
 
-### Other end-to-end pipelines
+![Clean MAGs at matched group count and matched memory, and the cost of deciding the groups](docs/figures/figure_4.png)
 
-![Clean MAGs, chimeric bins and cost per end-to-end pipeline](docs/figures/e2e_pipelines_clean_hq.png)
+`group_samples` against MAGNETO and Bin Chicken on 50 gut metagenomes and 36 water samples. b and c
+hold the number of co-assemblies fixed, d and e hold peak assembly memory fixed. Four runs of one
+partition returned 127 to 131 genomes, so a margin of four or fewer is run-to-run spread, drawn as
+the band around the MetaWrap2 series. Above 2 groups MetaWrap2 recovers 10, 27 and 13 more clean MAGs
+than MAGNETO on the gut cohort and 12, 30 and 41 more on the water cohort; at 2 groups the two tie.
+Deciding the groups costs 0.47 to 1.34 CPU-hours at 0.89 to 2.25 GB of anonymous memory, against
+2.25 and 4.47 CPU-hours at 13.50 and 13.64 GB for MAGNETO and 5.29 and 8.16 CPU-hours at 59.51 and
+41.62 GB for Bin Chicken ([Benchmarks](docs/benchmarks.md#4-co-assembly-grouping-for-cohorts)).
 
-MetaWrap2 2.1.8, VEBA 2.5.3, nf-core/mag 5.5.0, Aviary 0.14.0, metagenome-ATLAS 19.0.1 and
-MetaWrap1, from reads to MAGs on six datasets. Every arm assembled the same reads with MEGAHIT as
-one co-assembly and otherwise ran at its own defaults, and every output bin set was rescored with
-one CheckM2 and GUNC pass, counted per bin.
+### Read filtering before assembly
 
-MetaWrap2 recovers the most clean high-quality MAGs on all six datasets, 244/119/118/80/88/70
-against the best competitor's 236/105/111/78/84/60, and has the lowest share of chimeric bins on all
-six. AMBER, a second scorer with its own reference data, puts it first on high-quality bins on all
-four synthetic datasets. VEBA recovers more clean near-complete MAGs on four of six, and
-nf-core/mag and ATLAS each edge MetaWrap2 on AMBER purity on one dataset, within one standard error.
-MetaWrap2 used the most CPU of any arm, mostly binning and almost all of that COMEBin on CPU;
-removing COMEBin brings it to VEBA's cost, and nf-core/mag is the most expensive per dataset.
+![Genomes recovered and cost with and without the k-mer read filter](docs/figures/figure_5.png)
 
-`deep` leads `default` on five of the six datasets and `default` leads on CAMI2 gastrointestinal,
-80 clean HQ against 78. Both arms consolidate with `--consolidator refiner`, the 2.1.8 default.
-Given
-the same bin sets and scored against one gold standard per cohort, the refiner recovers more
-distinct genomes than DAS Tool, Binette, MAGScoT, UniteM and each input binner at both quality
-tiers on three of the four CAMI cohorts, and at the high-quality tier on the fourth, emitting 1.4
-to 3.6 bins per near-complete genome, so `dereplicate` is worth running after it on a cohort
-([Benchmarks](docs/benchmarks.md#the-refiner)). Tables, cost per stage and the capability matrix
-are in [Benchmarks](docs/benchmarks.md#3-end-to-end-pipelines).
-
-Methods, AMBER F1 scores, results on each pipeline's own assemblies and the refinement speed-up
-are in [docs/benchmarks.md](docs/benchmarks.md).
+The candidate k-mer filter in front of the assembler, against diginorm, bbnorm, every read, and a
+random subsample drawn to the filter's own read count. The filter removes 59% to 80% of read pairs
+and still matches or exceeds the all-reads control on five of the six datasets, falling two genomes
+short on CAMI2 oral; the random subsample of the same size recovers fewer on every dataset, 100
+against 198 on the Hadza sample and 23 against 47 on CAMI2 skin. Assembly peak memory falls from 39.6
+to 78.9 GB down to 9.0 to 25.3 GB and assembly wall clock from 2.4 to 6.1 hours down to 1.2 to 4.3,
+while the filtering step itself costs 2.2 to 6.2 wall-clock hours and 4.0 to 8.8 CPU-hours
+([Benchmarks](docs/benchmarks.md#read-normalization-before-co-assembly)).
 
 ## Modules
 
@@ -194,7 +197,7 @@ Measured memory per step, GPU memory per binner and the full database table are 
 - [Modules](docs/modules.md): every module's options
 - [Benchmarks](docs/benchmarks.md): every measurement behind the defaults
 - [Coming from MetaWrap1](docs/metawrap1.md): changed defaults and how to restore each, file renames
-- [Release notes](releases/index.md): the current release is [2.1.9](releases/2.1.9.md)
+- [Release notes](releases/index.md): the current release is [2.1.10](releases/2.1.10.md)
 
 ## Help and contributing
 

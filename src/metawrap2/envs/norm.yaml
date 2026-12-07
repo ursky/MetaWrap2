@@ -1,0 +1,18 @@
+# The read filter `assembly --filter-reads` runs (`mw2norm`).
+#
+# This environment holds a Rust toolchain rather than a packaged binary, because `mw2norm` is not on
+# conda-forge or bioconda. `install-env norm` creates the environment and then compiles the source
+# vendored at `src/metawrap2/mw2norm/` into this environment's `bin/`, so the filter arrives the same
+# way every other tool does and `doctor norm` can probe it.
+#
+# The crates the build needs are vendored beside the source, so the compile needs no network. That
+# matters on a cluster node with no outbound route, which is where the filter is most useful.
+#
+# The toolchain is about 300 MB and is needed only to build. It stays in the environment because
+# removing it would make `install-env norm --force` a download rather than a rebuild, and because an
+# environment MetaWrap2 can no longer reproduce is worse than a large one.
+name: metawrap2-norm
+channels:
+  - conda-forge
+dependencies:
+  - rust >=1.74

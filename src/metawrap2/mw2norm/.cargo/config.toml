@@ -1,0 +1,6 @@
+# Build offline from the vendored crates beside this file. install-env does not reach crates.io.
+[source.crates-io]
+replace-with = "vendored-sources"
+
+[source.vendored-sources]
+directory = "vendor"

@@ -195,6 +195,70 @@ def write_lockfile(module: str, env: str, plat: Optional[str] = None) -> Optiona
     return path
 
 
+#: Directory holding the vendored `mw2norm` source, its lockfile and its vendored crates.
+MW2NORM_SRC = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "mw2norm")
+
+
+def build_mw2norm(env: str, fh) -> int:
+    """Compile the vendored `mw2norm` into *env*'s ``bin/``, writing output to *fh*.
+
+    `mw2norm` is on no conda channel, so the norm env ships a Rust toolchain and the binary is
+    built here instead of installed by the solver. ``--offline`` with the crates vendored beside
+    the source means the compile needs no network, which is the case on a cluster node without an
+    outbound route.
+
+    The build runs with its working directory in `MW2NORM_SRC` rather than passing
+    ``--manifest-path``. Cargo discovers ``.cargo/config.toml`` by walking up from the working
+    directory and not from the manifest, so building from anywhere else silently ignores the source
+    replacement that points at the vendored crates, and ``--offline`` then fails against the
+    crates.io index. A machine with a warm cargo registry resolves anyway, which is what made this
+    look like it worked.
+
+    Returns the exit status of the first step that failed, or 0.
+    """
+    target = os.path.join(MW2NORM_SRC, "target", "release", "mw2norm")
+    build = [
+        "mamba",
+        "run",
+        "-n",
+        env,
+        "cargo",
+        "build",
+        "--release",
+        "--offline",
+    ]
+    fh.write("$ cd %s && %s\n\n" % (MW2NORM_SRC, " ".join(build)))
+    fh.flush()
+    rc = subprocess.call(build, cwd=MW2NORM_SRC, stdout=fh, stderr=subprocess.STDOUT)
+    if rc != 0:
+        return rc
+    # `mamba run ... which` resolves inside the env, which is where the binary has to land for
+    # `doctor` to find it and for the module to reach it the way it reaches every other tool.
+    out = subprocess.run(
+        [
+            "mamba",
+            "run",
+            "-n",
+            env,
+            "python",
+            "-c",
+            "import sys, os; print(os.path.dirname(sys.executable))",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    bindir = out.stdout.strip()
+    if not bindir or not os.path.isdir(bindir):
+        fh.write("\ncould not locate %s's bin directory; binary left at %s\n" % (env, target))
+        return 1
+    dest = os.path.join(bindir, "mw2norm")
+    fh.write("\n$ install %s -> %s\n" % (target, dest))
+    shutil.copy2(target, dest)
+    os.chmod(dest, 0o755)
+    return 0
+
+
 def _create_one(
     module: str, env: str, yaml: str, force: bool, log_dir: str, lock: Optional[str] = None
 ) -> Tuple[str, bool, str]:
@@ -220,6 +284,9 @@ def _create_one(
             rc = subprocess.call(cmd, stdout=fh, stderr=subprocess.STDOUT)
             if rc != 0 and cmd[2] == "create":
                 break
+        # The norm env is a toolchain, not the tool: the binary it exists for is compiled here.
+        if rc == 0 and module == "norm":
+            rc = build_mw2norm(env, fh)
     return module, rc == 0, log
 
 

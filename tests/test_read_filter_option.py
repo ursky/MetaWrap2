@@ -39,15 +39,21 @@ def test_the_filter_is_off_by_default(reads):
     assert args.filter_reads is False
 
 
-def test_the_exponent_defaults_to_one(reads):
-    """1.3 was measured on all six cohorts and is never better, so the default is the linear rule."""
+def test_the_filter_defaults_match_the_measured_operating_point(reads):
+    """k=20 towards 20x with a 2x per-sample cap is the point the benchmark recommends."""
     r1, r2 = reads
     args = _args(["-1", r1, "-2", r2, "-o", "out"])
-    assert args.filter_alpha == 1.0
     assert args.filter_target == 20.0
     assert args.filter_k == 20
-    assert args.filter_redundant_quantile == 0.25
     assert args.filter_per_sample_cap == 2.0
+
+
+def test_the_withdrawn_flags_are_gone(reads):
+    """The shipped mw2norm takes neither, so offering them would have lied about the run."""
+    r1, r2 = reads
+    args = _args(["-1", r1, "-2", r2, "-o", "out"])
+    assert not hasattr(args, "filter_alpha")
+    assert not hasattr(args, "filter_redundant_quantile")
 
 
 def test_the_flag_turns_it_on_and_options_carry(reads):
@@ -61,8 +67,6 @@ def test_the_flag_turns_it_on_and_options_carry(reads):
             "-o",
             "out",
             "--filter-reads",
-            "--filter-alpha",
-            "1.3",
             "--filter-target",
             "30",
             "--filter-memory",
@@ -70,7 +74,7 @@ def test_the_flag_turns_it_on_and_options_carry(reads):
         ]
     )
     assert args.filter_reads is True
-    assert (args.filter_alpha, args.filter_target, args.filter_memory) == (1.3, 30.0, 48.0)
+    assert (args.filter_target, args.filter_memory) == (30.0, 48.0)
 
 
 def test_the_command_names_every_sample_pair_once(tmp_path, reads, monkeypatch):
@@ -86,7 +90,8 @@ def test_the_command_names_every_sample_pair_once(tmp_path, reads, monkeypatch):
     cmd = seen["cmd"]
     assert cmd.count("--in ") == 1
     assert "%s,%s" % (r1, r2) in cmd
-    assert "--alpha 1" in cmd and "--target 20" in cmd
+    assert "--target 20" in cmd and "--k 20" in cmd
+    assert "--alpha" not in cmd and "--redundant-quantile" not in cmd
     assert out1.endswith("filtered_1.fastq.gz") and out2.endswith("filtered_2.fastq.gz")
 
 
@@ -157,3 +162,18 @@ def test_a_dry_run_does_not_need_mw2norm_installed(tmp_path, reads, monkeypatch)
     o1, o2 = assembly._filter_reads(args, None, str(out / "filtered_reads"), None)
     assert o1.endswith("filtered_1.fastq.gz")
     assert o2.endswith("filtered_2.fastq.gz")
+
+
+def test_the_filter_is_refused_on_a_long_read_only_run(tmp_path, monkeypatch):
+    """A long-read run has no pair to thin, and the command was built with the unset mates."""
+    lr = tmp_path / "lr.fq"
+    lr.write_text("@r\nACGT\n+\nIIII\n")
+    said = []
+    monkeypatch.setattr(
+        assembly,
+        "error",
+        lambda msg: said.append(msg) or (_ for _ in ()).throw(SystemExit(1)),
+    )
+    with pytest.raises(SystemExit):
+        assembly.main(["--long-reads", str(lr), "-o", str(tmp_path / "out"), "--filter-reads"])
+    assert "--filter-reads needs paired short reads" in said[0]

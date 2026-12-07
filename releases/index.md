@@ -5,6 +5,7 @@ One page per version: new features, changed defaults and the measurements behind
 
 | Version | Headline | Defaults that moved |
 |---|---|---|
+| [2.1.10](2.1.10.md) | `assembly --filter-reads` installs itself: `install-env norm` compiles the filter from vendored source with no network; `--filter-alpha` and `--filter-redundant-quantile` removed, the shipped filter takes neither | none |
 | [2.1.9](2.1.9.md) | Optional read filtering before co-assembly; minimap2 indexes sized to the assembly; unscored bins marked `pending`; `-1`/`-2` on `binning` and `coverage`; `-m` on `coverage`; three GitHub issues | none |
 | [2.1.8](2.1.8.md) | New default consolidator for `bin_refinement`, with no completeness gate and a novelty rule; `-x` as a ceiling; a gated bin set for later steps; `--near-threshold-margin`; co-assembly grouping benchmark over four cohorts | `bin_refinement` consolidates with `--consolidator refiner`; `-x` is a ceiling on the refiner's delivered bins; steps after `bin_refinement` read `BIN_REFINEMENT/passing_<c>_<x>_bins` |
 | [2.1.7](2.1.7.md) | `group_samples` chooses co-assembly groups under a memory ceiling; `--preset exhaustive`; three contributed fixes; end-to-end comparison with VEBA, nf-core/mag, Aviary and metagenome-ATLAS on six datasets | `cohort` groups its samples into co-assemblies (`--grouper anneal`); `--no-grouping` for one assembly per sample |
@@ -17,7 +18,6 @@ One page per version: new features, changed defaults and the measurements behind
 | [2.1.0](2.1.0.md) | Benchmark harness, first benchmarked default, chimerism detection | default tier = metaBAT2 + SemiBin2; GUNC on by default; depth identity floor 90% |
 | [2.0.1](2.0.1.md) | Pipeline driver, verified resume, run history, one-command install | none |
 | [2.0.0](2.0.0.md) | Python port of MetaWrap1 with the same algorithms, tools and results | none |
-
 ## Definitions
 
 A clean high-quality MAG is a bin that is ≥70% complete and ≤10% contaminated by CheckM2 and

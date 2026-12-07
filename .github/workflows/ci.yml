@@ -54,6 +54,18 @@ jobs:
       - name: Byte-compile the metawrap2 package
         run: python -m compileall -q src/metawrap2
 
+      # install-env builds this from the vendored source on the user's machine, so a build that
+      # works only where it was developed would reach users as a failed install. The toolchain the
+      # runner already has is enough; --offline proves the vendored crates are complete.
+      # Build from the source directory, not with --manifest-path from the root: cargo finds
+      # .cargo/config.toml by walking up from the working directory, so from elsewhere the source
+      # replacement pointing at vendor/ is ignored and --offline fails against the crates.io index.
+      - name: Build the vendored read filter (Linux)
+        working-directory: src/metawrap2/mw2norm
+        run: |
+          cargo build --release --offline
+          target/release/mw2norm --help
+
       # Every module must print its help and plan a whole run with no external tool installed.
       # This catches wiring mistakes (a bad command template, a missing argument) that unit tests
       # do not.
