@@ -44,8 +44,7 @@ def test_write_sheet_round_trip(tmp_path, reads_dir, monkeypatch, main, flags, c
     assert not study.steps_chosen
     assert study.extra("assembly") == []
     assert sorted((s.name, Path(s.r1), Path(s.r2)) for s in study.samples) == [
-        (name, reads_dir / f"{name}_1.fastq", reads_dir / f"{name}_2.fastq")
-        for name in ("A", "B")
+        (name, reads_dir / f"{name}_1.fastq", reads_dir / f"{name}_2.fastq") for name in ("A", "B")
     ]
 
 

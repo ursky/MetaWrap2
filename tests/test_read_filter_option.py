@@ -140,6 +140,7 @@ def test_a_missing_mw2norm_is_named_rather_than_left_to_the_shell(tmp_path, read
     out = tmp_path / "asm"
     args = _args(["-1", r1, "-2", r2, "-o", str(out), "--filter-reads"])
     monkeypatch.setattr(assembly, "dry_run", lambda: False)
+    monkeypatch.setattr(assembly, "conda_env_exists", lambda env: False)
     monkeypatch.setattr(assembly.shutil, "which", lambda name: None)
     said = []
     monkeypatch.setattr(
