@@ -99,7 +99,7 @@ EXTRACT_UNMAPPED = (
 #: signal a binner separates genomes by, so this module rewrites the reads it hands the assembler
 #: and leaves the paths it recorded for the run untouched.
 FILTER_READS = (
-    "mw2norm {inputs} --out-1 {o1} --out-2 {o2} --k {k} --target {target}"
+    "mw2norm --in {inputs} --out-1 {o1} --out-2 {o2} --k {k} --target {target}"
     " --per-sample-cap {cap} --threads {threads} --memory-gb {mem} --stats {stats}"
 )
 #: The filter's own default sketch size, used only when this run has no memory budget to pass on.
@@ -336,7 +336,7 @@ def _filter_reads(args, env, out_dir, settings):
     run(
         fill_command(
             FILTER_READS,
-            inputs="--in %s,%s" % (args.reads_1, args.reads_2),
+            inputs="%s,%s" % (args.reads_1, args.reads_2),
             o1=out_1,
             o2=out_2,
             k=args.filter_k,
