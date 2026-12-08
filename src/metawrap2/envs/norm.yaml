@@ -16,3 +16,4 @@ channels:
   - conda-forge
 dependencies:
   - rust >=1.74
+  - python >=3.9,<3.13
