@@ -44,6 +44,7 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import hashlib
+import json
 import os
 import re
 import shlex
@@ -387,6 +388,36 @@ def study_from_directory(directory: str) -> Study:
     files = [os.path.join(directory, f) for f in sorted(os.listdir(directory))]
     pairs = _reads.collect_pairs(files)  # raises with an actionable message if none
     return Study(samples=[Sample(name=name, r1=r1, r2=r2) for name, r1, r2 in pairs])
+
+
+def write_directory_sheet(directory: str, destination: str, *, coassemble: bool) -> None:
+    """Write an editable TOML sheet using the same read pairs as a directory run."""
+    study = study_from_directory(os.path.abspath(directory))
+
+    def quote(value: str) -> str:
+        # TOML basic strings accept JSON escapes and require DEL to be escaped.
+        return json.dumps(value, ensure_ascii=False).replace("\x7f", "\\u007f")
+
+    lines = [
+        "[settings]",
+        f"coassemble = {'true' if coassemble else 'false'}",
+        "",
+        "[modules]",
+        '# assembly = ["--filter-reads"]',
+    ]
+
+    for sample in study.samples:
+        lines.extend([
+            "",
+            "[[samples]]",
+            f"name = {quote(sample.name)}",
+            f"r1 = {quote(sample.r1)}",
+        ])
+        if sample.r2 is not None:
+            lines.append(f"r2 = {quote(sample.r2)}")
+
+    with open(destination, "x", encoding="utf-8") as fh:
+        fh.write("\n".join(lines) + "\n")
 
 
 #: The sheet `--example` prints. The binning tier comes from the binning module's default (the
@@ -2554,6 +2585,11 @@ def main(argv: List[str], prog: str = "metawrap2 run", cohort: bool = False) -> 
     )
     ap.add_argument("-o", "--output", help="study output directory")
     ap.add_argument(
+        "--write-sheet",
+        metavar="FILE.toml",
+        help="discover read pairs in the input directory, write a TOML sample sheet, and exit",
+    )
+    ap.add_argument(
         "-t",
         "--threads",
         type=int,
@@ -2650,6 +2686,25 @@ def main(argv: List[str], prog: str = "metawrap2 run", cohort: bool = False) -> 
 
     if args.example:
         print(example_sheet(cohort=cohort))
+        return 0
+    if args.write_sheet is not None:
+        if not args.sheet or not os.path.isdir(args.sheet):
+            ap.error("--write-sheet requires a directory of read files as input")
+        if not args.write_sheet.lower().endswith(".toml"):
+            ap.error("--write-sheet requires an output filename ending in .toml")
+
+        try:
+            write_directory_sheet(
+                args.sheet,
+                args.write_sheet,
+                coassemble=not (cohort or args.no_coassembly),
+            )
+        except FileExistsError:
+            ap.error(f"sample sheet already exists: {args.write_sheet}")
+        except (OSError, ValueError) as exc:
+            ap.error(str(exc))
+
+        print(f"Wrote sample sheet to {args.write_sheet}")
         return 0
     if not args.sheet or not args.output:
         ap.error(
