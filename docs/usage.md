@@ -82,6 +82,31 @@ metawrap2 cohort samples.toml -o study/ -t 32 -j 4   # assemble and bin each sam
 - The sheet is read once, when the run starts, so edits to it take effect on the next `--resume`;
   `[limits]` in `metawrap2.toml` is re-read by every step.
 
+### Generate a sample sheet from a directory
+
+Use `--write-sheet` to discover paired reads in a directory and save an editable TOML
+sample sheet. Choose the command you plan to run:
+
+```bash
+metawrap2 run inputs/full --write-sheet full.toml
+metawrap2 cohort inputs/full --write-sheet cohort.toml
+```
+
+Each command writes one `[[samples]]` entry per read pair, records absolute paths to
+both mates, and exits before starting the workflow or submitting jobs. Use a new
+`.toml` filename. The `-o` option is only needed when you launch the study.
+
+The sheet sets `coassemble = true` for `run` and `coassemble = false` for `cohort`
+or `run --no-coassembly`. It leaves the step list unset so the usual workflow defaults apply.
+
+To filter paired reads before a co-assembly, uncomment `assembly = ["--filter-reads"]`
+under `[modules]` in `full.toml`. Install the filter once, then run the edited sheet:
+
+```bash
+metawrap2 install-env norm
+metawrap2 run full.toml -o results/full_coassembly_filtered
+```
+
 ### What the pipeline passes on
 
 `bin_refinement` delivers every bin its consolidator chose. Under the refiner, its default, that is

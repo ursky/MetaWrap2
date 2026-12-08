@@ -407,12 +407,14 @@ def write_directory_sheet(directory: str, destination: str, *, coassemble: bool)
     ]
 
     for sample in study.samples:
-        lines.extend([
-            "",
-            "[[samples]]",
-            f"name = {quote(sample.name)}",
-            f"r1 = {quote(sample.r1)}",
-        ])
+        lines.extend(
+            [
+                "",
+                "[[samples]]",
+                f"name = {quote(sample.name)}",
+                f"r1 = {quote(sample.r1)}",
+            ]
+        )
         if sample.r2 is not None:
             lines.append(f"r2 = {quote(sample.r2)}")
 

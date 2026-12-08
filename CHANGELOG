@@ -1,3 +1,11 @@
+Unreleased
+	Added - run and cohort can export a sample sheet from a directory of paired reads
+		--write-sheet FILE.toml records sample names, absolute mate paths and the assembly mode,
+			then exits before workflow setup. Existing sheets are preserved.
+	Fixed - install-env norm could try to copy mw2norm into /usr/bin
+		metawrap2-norm now includes Python so the installer finds the environment's bin directory
+			when the host Python would otherwise be used.
+
 MetaWrap2 v=2.1.10
 	The read filter 2.1.9 added was unusable outside this project: mw2norm is on no conda channel and
 		the command assembly built for it carried two flags the available build rejects. It now installs
