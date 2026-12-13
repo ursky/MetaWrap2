@@ -71,3 +71,26 @@ def test_intact_steps_would_be_skipped_and_broken_ones_redone(study, capsys):
     assert status_cmd.main([str(study), "--audit"]) == 1
     out = capsys.readouterr().out
     assert "MISSING" in out and "kraken.out" in out
+
+
+def test_an_audit_of_a_manifest_file_still_scans_the_study_it_belongs_to(study, capsys):
+    """--audit takes a manifest file as `study`, and passed that file as the scan root.
+
+    `Manifest.audit` guards on os.path.isdir, so the scan for output no step declared was skipped
+    rather than reported as not performed.
+    """
+    (study / "stray.fa").write_text(">c1\nACGT\n")
+    path = status_cmd.manifest_path(str(study))
+    assert status_cmd.audit_root(path, path) == str(study)
+    assert status_cmd.main([path, "--audit"]) == 1
+    out = capsys.readouterr().out
+    assert "stray.fa" in out and "is not declared as any step's output" in out
+
+
+def test_a_manifest_outside_a_study_says_the_undeclared_scan_was_not_made(tmp_path, capsys):
+    """With nothing to scan the audit says so, so the reader knows the check was not made."""
+    loose = tmp_path / "manifest.json"
+    loose.write_text('{"steps": {}}')
+    assert status_cmd.audit_root(str(loose), str(loose)) is None
+    assert status_cmd.main([str(loose), "--audit"]) == 0
+    assert "was not scanned" in capsys.readouterr().out

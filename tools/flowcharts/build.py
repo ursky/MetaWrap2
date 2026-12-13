@@ -17,6 +17,10 @@ import shutil
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+#: HERE is <repo>/tools/flowcharts, so the repository is two levels up. Taking one level gave
+#: tools/docs/figures/, which does not exist, and the copy below raised FileNotFoundError after
+#: the export had already succeeded.
+REPO = os.path.dirname(os.path.dirname(HERE))
 sys.path.insert(0, HERE)
 sys.path.insert(0, os.path.join(HERE, "diagrams"))
 
@@ -45,9 +49,9 @@ def main(names) -> int:
         export(source, png)
         print("wrote", os.path.relpath(png, os.path.dirname(HERE)))
         if name in PUBLISHED:
-            shutil.copyfile(
-                png, os.path.join(os.path.dirname(HERE), "docs", "figures", PUBLISHED[name])
-            )
+            published = os.path.join(REPO, "docs", "figures", PUBLISHED[name])
+            shutil.copyfile(png, published)
+            print("copied to", os.path.relpath(published, REPO))
     return 0
 
 

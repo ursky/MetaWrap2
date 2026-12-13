@@ -23,7 +23,14 @@ def test_the_bin_extension_is_stripped_so_the_names_match_the_ko_table(tmp_path)
 
     Unmatched names would give an empty community profile.
     """
-    for label in ("bin_001.fasta", "bin_001.fa", "bin_001.fna", "bin_001.fas", "bin_001"):
+    for label in (
+        "bin_001.fasta",
+        "bin_001.fa",
+        "bin_001.fna",
+        "bin_001.fas",
+        "bin_001.fa.gz",
+        "bin_001",
+    ):
         path = _write_abundance(tmp_path / "a.tsv", "bins\ts1\n%s\t1.0\n" % label)
         assert "bin_001" in pathways._read_abundance(path)["s1"]
 
@@ -69,3 +76,33 @@ def test_a_missing_hierarchy_names_every_way_of_supplying_one():
     assert "install-db kegg" in source
     assert "KEGG_BRITE" in source
     assert "--brite-db" in source
+
+
+# ── --evidence ────────────────────────────────────────────────────────────────────────────────
+
+
+def _write_kos(path):
+    path.write_text(
+        "genome\tgene_id\tko\tevidence\n"
+        "bin.1\tc1_1\tK00001\tcurated\n"
+        "bin.1\tc1_2\tK00002\tno_threshold\n"
+        "bin.1\tc1_3\tK00003\trelative\n"
+    )
+    return str(path)
+
+
+def test_the_gene_level_profile_honours_the_evidence_flag(tmp_path):
+    """`--evidence curated` filters the gene-abundance and contig-depth profiles too.
+
+    They used to include every call, so `sample_hierarchy_by_gene_abundance.tsv` carried the
+    thresholdless KOs that the per-genome profile beside it had filtered out, with nothing in
+    either file to say so.
+    """
+    kos = _write_kos(tmp_path / "kos.tsv")
+
+    assert pathways._gene_kos(kos, "curated") == {"c1_1": ["K00001"]}
+    assert pathways._gene_kos(kos, "all") == {
+        "c1_1": ["K00001"],
+        "c1_2": ["K00002"],
+        "c1_3": ["K00003"],
+    }

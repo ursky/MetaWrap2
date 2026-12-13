@@ -70,3 +70,18 @@ def modules():
 def test_every_definition_in_the_snapshot_parses(modules):
     """All 573 snapshot definitions parse; an unparsed module would score 0 for every genome."""
     assert len(modules) == 573
+
+
+def test_a_definition_node_is_one_of_the_five_node_types():
+    """`Node` is the real union, so every isinstance dispatch over it is checked.
+
+    It was `Node = object` with the union only in a comment, which let `all_kos` read
+    `node.children` off whatever it was given behind a type: ignore.
+    """
+    tree = kegg.parse_definition("K00844 (K01810,K06830) -K12345")
+    assert isinstance(tree, kegg.Seq)
+    assert kegg.all_kos(tree) == {"K00844", "K01810", "K06830", "K12345"}
+
+    # Anything that is not a node is refused, as _required_sets already did.
+    with pytest.raises(TypeError):
+        kegg.all_kos("K00844")

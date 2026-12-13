@@ -1,0 +1,19 @@
+[package]
+name = "mw2depth"
+version = "0.1.0"
+edition = "2021"
+description = "Fold samtools depth rows into per-contig running sums for MetaWrap2"
+license = "MIT"
+
+# No dependencies, so there is no vendor/ directory and no .cargo/config.toml beside this file.
+# `cargo build --release --offline` resolves nothing and needs no network. mw2norm vendors its
+# crates because it uses flate2; a build that has nothing to fetch cannot be broken by a missing
+# `.cargo-checksum.json`, which is one of the three ways that integration was broken on arrival
+# (see releases/2.1.11.md).
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"

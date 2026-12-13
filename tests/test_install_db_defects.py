@@ -91,6 +91,52 @@ def test_an_escaping_member_is_still_refused(tmp_path):
     assert not (into / "absolute.dmp").exists()
 
 
+def test_the_archive_is_read_once_rather_than_twice(tmp_path, monkeypatch):
+    """`_extract` streams the archive instead of listing it and then extracting it.
+
+    `getmembers()` on a .tar.gz decompresses the whole stream to build the list, and `extractall`
+    then decompresses it again, which doubled the unpack time of the 90 GB Kraken2 and 110 GB
+    GTDB-Tk tarballs and held a TarInfo per member in memory while doing it.
+    """
+    archive = tmp_path / "db.tar.gz"
+    with tarfile.open(archive, "w:gz") as tf:
+        for name in ("a/names.dmp", "a/b/nodes.dmp"):
+            member = tarfile.TarInfo(name)
+            member.size = 2
+            tf.addfile(member, io.BytesIO(b"ok"))
+
+    def refuse(self):
+        raise AssertionError("getmembers reads the whole stream; extract member by member")
+
+    monkeypatch.setattr(tarfile.TarFile, "getmembers", refuse)
+    into = tmp_path / "db"
+
+    assert install_db._extract(str(archive), str(into)) is True
+    assert (into / "a" / "names.dmp").is_file()
+    assert (into / "a" / "b" / "nodes.dmp").is_file()
+
+
+def test_a_directory_member_cannot_lock_its_own_contents_out(tmp_path):
+    """A directory recorded without owner write permission still gets its files.
+
+    `extractall` applies directory modes after every member is out, for exactly this reason;
+    extracting member by member has to give the same guarantee.
+    """
+    archive = tmp_path / "db.tar"
+    with tarfile.open(archive, "w") as tf:
+        directory = tarfile.TarInfo("locked")
+        directory.type = tarfile.DIRTYPE
+        directory.mode = 0o500
+        tf.addfile(directory)
+        member = tarfile.TarInfo("locked/names.dmp")
+        member.size = 2
+        tf.addfile(member, io.BytesIO(b"ok"))
+    into = tmp_path / "db"
+
+    assert install_db._extract(str(archive), str(into)) is True
+    assert (into / "locked" / "names.dmp").is_file()
+
+
 def test_config_keys_are_written_as_each_database_lands(tmp_path, monkeypatch, capsys):
     """Each database's config key is written when it finishes, so an interrupted run keeps them.
 
@@ -406,7 +452,10 @@ def test_a_dry_run_reports_a_database_that_is_already_present(
     """A dry run checks for an existing install and reports that it would skip it."""
     databases = tmp_path / "dbs"
     (databases / "KRAKEN2").mkdir(parents=True)
-    (databases / "KRAKEN2" / "hash.k2d").write_text("x")
+    # All three files kraken2 opens. A directory holding only one of them is an interrupted
+    # unpack, which install-db re-installs rather than skipping.
+    for name in ("hash.k2d", "opts.k2d", "taxo.k2d"):
+        (databases / "KRAKEN2" / name).write_text("x")
 
     install_db.main(["kraken2", "--dir", str(databases), "--config", str(tmp_path / "c.toml")])
     out = capsys.readouterr().out

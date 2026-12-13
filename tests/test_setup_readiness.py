@@ -53,7 +53,9 @@ def envs(monkeypatch):
 
 def test_check_for_lists_only_what_the_command_needs(envs, tmp_path, capsys):
     kofam = tmp_path / "kofam"
-    kofam.mkdir()
+    (kofam / "profiles").mkdir(parents=True)
+    # An empty directory is INCOMPLETE, which is what an interrupted install leaves.
+    (kofam / "profiles" / "K00001.hmm").write_text("HMMER3/f\n")
     rc = check.main(
         [
             "--config",
@@ -74,6 +76,7 @@ def test_check_for_lists_only_what_the_command_needs(envs, tmp_path, capsys):
 def test_check_for_is_ready_when_everything_is_present(envs, tmp_path, capsys):
     genomad = tmp_path / "genomad"
     genomad.mkdir()
+    (genomad / "genomad_db.dbtype").write_bytes(b"\x00")
     config = _config(tmp_path, GENOMAD_DB=genomad)
     assert check.main(["--config", config, "--for", "viruses --skip-checkv -a A -o O"]) == 0
     assert capsys.readouterr().out.rstrip().splitlines()[-1] == "ready: yes"
@@ -141,6 +144,7 @@ def test_install_for_a_module_installs_what_it_needs(installing, tmp_path, capsy
 def test_install_for_skips_a_database_already_set_up(installing, tmp_path, capsys):
     genomad = tmp_path / "genomad"
     genomad.mkdir()
+    (genomad / "genomad_db.dbtype").write_bytes(b"\x00")
     config = _config(tmp_path, GENOMAD_DB=genomad)
     args = ["--config", config, "--dir", str(tmp_path / "dbs"), "--no-config-update"]
     assert install_db.main(args + ["--for", "viruses --skip-checkv"]) == 0

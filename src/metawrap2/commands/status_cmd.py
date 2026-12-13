@@ -40,12 +40,32 @@ def manifest_path(study_dir: str) -> str:
     return os.path.join(study_dir, _STATE_DIR, MANIFEST_NAME)
 
 
+def audit_root(study: str, path: str) -> Optional[str]:
+    """The study directory ``--audit`` scans for output no step declared.
+
+    *study* is what the user named and *path* is the manifest found from it. When the user named
+    the manifest file, the study directory is the one holding the state directory. Passing the file
+    itself left ``Manifest.audit``'s ``os.path.isdir`` guard false and the scan was skipped without
+    saying so. ``None`` when the manifest sits somewhere else, so the caller can say the scan was
+    not performed.
+    """
+    if os.path.isdir(study):
+        return os.path.abspath(study)
+    suffix = os.sep + os.path.join(_STATE_DIR, MANIFEST_NAME)
+    absolute = os.path.abspath(path)
+    if not absolute.endswith(suffix):
+        return None
+    root = absolute[: -len(suffix)]
+    return root if os.path.isdir(root) else None
+
+
 def execution_order(steps: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """The steps in the order a run performs them.
 
     The manifest is saved with sorted keys, so steps are reordered by the driver's ``ALL_STEPS``.
-    Steps not in ``ALL_STEPS`` (older manifests, renamed modules) go last. The sort is stable, so
-    samples within a stage keep their sheet order.
+    Steps not in ``ALL_STEPS`` (older manifests, renamed modules) go last. Every sample of one
+    stage shares a sort key, so within a stage they stay in the order ``Manifest.summary`` gave,
+    which is alphabetical by step name and not the sheet's order.
     """
     from .run import ALL_STEPS
 
@@ -118,10 +138,12 @@ def _print_step(manifest: Manifest, steps: List[Dict[str, Any]]) -> None:
     print()
 
 
-def _print_audit(manifest: Manifest, root: str) -> int:
+def _print_audit(manifest: Manifest, root: Optional[str]) -> int:
     from .run import Layout
 
-    problems = manifest.audit(root, ignore=Layout.DRIVER_OWNED)
+    problems = manifest.audit(root or "", ignore=Layout.DRIVER_OWNED)
+    if root is None:
+        print("\n  note       no study directory found, so output no step declares was not scanned")
     bad = problems["missing"] + problems["empty"] + problems["no_outputs"]
     print()
     for path in problems["missing"]:
@@ -185,7 +207,7 @@ def main(argv: List[str]) -> int:
         print(json.dumps(steps if args.step else manifest.data, indent=2, sort_keys=True))
         return 0
     if args.audit:
-        return _print_audit(manifest, os.path.abspath(args.study))
+        return _print_audit(manifest, audit_root(args.study, path))
     if not steps:
         print("\nThe manifest at %s records no steps yet.\n" % path)
         return 0

@@ -27,6 +27,7 @@ from ..command import run, runner
 from ..config import (
     LEGACY_ENV_ALIASES,
     MODULE_ENVS,
+    OPTIONAL_ENVS,
     conda_env_exists,
     env_prefix,
     explain_unknown_name,
@@ -163,13 +164,19 @@ def write_lockfile(module: str, env: str, plat: Optional[str] = None) -> Optiona
     Uses ``conda list --explicit --md5``, which lists the URL and checksum of every installed
     package. ``conda create --file`` recreates the env from it without conda-lock, and changes
     are readable in a diff.
+
+    The env is selected by prefix when one can be found, because ``-n`` only searches the active
+    conda root: an environment created with ``--prefix`` elsewhere (which the install docs
+    describe as supported) reported "could not lock" under ``-n``.
     """
     manager = shutil.which("conda") or shutil.which("mamba") or shutil.which("micromamba")
     if not manager:
         return None
+    prefix = env_prefix(env)
+    select = ["-p", prefix] if prefix else ["-n", env]
     try:
         out = subprocess.run(
-            [manager, "list", "-n", env, "--explicit", "--md5"],
+            [manager, "list"] + select + ["--explicit", "--md5"],
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
             text=True,
@@ -196,11 +203,22 @@ def write_lockfile(module: str, env: str, plat: Optional[str] = None) -> Optiona
 
 
 #: Directory holding the vendored `mw2norm` source, its lockfile and its vendored crates.
-MW2NORM_SRC = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "mw2norm")
+_PKG = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+MW2NORM_SRC = os.path.join(_PKG, "mw2norm")
+MW2DEPTH_SRC = os.path.join(_PKG, "mw2depth")
+
+#: The crates compiled into the norm env, as (tool, source). Both link only libc, so one toolchain
+#: builds both and the binaries are usable from any env they are copied into. mw2depth has no
+#: dependencies at all, so it needs no vendor tree.
+VENDORED_RUST = (("mw2norm", MW2NORM_SRC), ("mw2depth", MW2DEPTH_SRC))
+
+#: The env `mw2norm` is compiled into. Taken from the registry so an env rename follows, and read
+#: as an env name because callers reach it under two names ("norm" and "mw2norm").
+NORM_ENV = OPTIONAL_ENVS["mw2norm"]
 
 
-def build_mw2norm(env: str, fh) -> int:
-    """Compile the vendored `mw2norm` into *env*'s ``bin/``, writing output to *fh*.
+def _build_crate(tool: str, source: str, env: str, fh) -> int:
+    """Compile the vendored crate *tool* at *source* into *env*'s ``bin/``, output to *fh*.
 
     `mw2norm` is on no conda channel, so the norm env ships a Rust toolchain and the binary is
     built here instead of installed by the solver. ``--offline`` with the crates vendored beside
@@ -216,7 +234,7 @@ def build_mw2norm(env: str, fh) -> int:
 
     Returns the exit status of the first step that failed, or 0.
     """
-    target = os.path.join(MW2NORM_SRC, "target", "release", "mw2norm")
+    target = os.path.join(source, "target", "release", tool)
     build = [
         "mamba",
         "run",
@@ -227,9 +245,9 @@ def build_mw2norm(env: str, fh) -> int:
         "--release",
         "--offline",
     ]
-    fh.write("$ cd %s && %s\n\n" % (MW2NORM_SRC, " ".join(build)))
+    fh.write("$ cd %s && %s\n\n" % (source, " ".join(build)))
     fh.flush()
-    rc = subprocess.call(build, cwd=MW2NORM_SRC, stdout=fh, stderr=subprocess.STDOUT)
+    rc = subprocess.call(build, cwd=source, stdout=fh, stderr=subprocess.STDOUT)
     if rc != 0:
         return rc
     # `mamba run ... which` resolves inside the env, which is where the binary has to land for
@@ -252,10 +270,24 @@ def build_mw2norm(env: str, fh) -> int:
     if not bindir or not os.path.isdir(bindir):
         fh.write("\ncould not locate %s's bin directory; binary left at %s\n" % (env, target))
         return 1
-    dest = os.path.join(bindir, "mw2norm")
+    dest = os.path.join(bindir, tool)
     fh.write("\n$ install %s -> %s\n" % (target, dest))
     shutil.copy2(target, dest)
     os.chmod(dest, 0o755)
+    return 0
+
+
+def build_mw2norm(env: str, fh) -> int:
+    """Compile every vendored crate into *env*, returning the first non-zero status.
+
+    The name is kept because `_create_one` calls it and because the norm env is still what the
+    crates are built into. Both tools are built together: the toolchain is the expensive part and
+    it is already here, so a second crate costs a compile rather than another 300 MB env.
+    """
+    for tool, source in VENDORED_RUST:
+        rc = _build_crate(tool, source, env, fh)
+        if rc != 0:
+            return rc
     return 0
 
 
@@ -282,10 +314,17 @@ def _create_one(
             fh.write("$ %s\n\n" % " ".join(cmd))
             fh.flush()
             rc = subprocess.call(cmd, stdout=fh, stderr=subprocess.STDOUT)
-            if rc != 0 and cmd[2] == "create":
+            # A failed `env remove` is not fatal (the env may not exist); a failed create is.
+            # Matched on the word rather than on argv position, because the two create forms put
+            # it in different places ("mamba env create" against "mamba create -y").
+            if rc != 0 and "create" in cmd:
                 break
         # The norm env is a toolchain, not the tool: the binary it exists for is compiled here.
-        if rc == 0 and module == "norm":
+        #
+        # Gated on the env rather than on the name the caller typed. Both resolve to
+        # metawrap2-norm, and `quickstart` passes "mw2norm" (the OPTIONAL_ENVS key), so a check
+        # against "norm" built the toolchain and skipped the compile on every fresh install.
+        if rc == 0 and env == NORM_ENV:
             rc = build_mw2norm(env, fh)
     return module, rc == 0, log
 
@@ -459,10 +498,10 @@ def main(argv: List[str]) -> int:
         ) -> Tuple[str, bool, str]:
             """Create one env, printing when it starts and how long it took.
 
-            Solver output goes to the per-env log, and this step can be long (29 minutes for eleven
-            environments), so start and finish lines show progress. Each line names its env, since
-            workers interleave. Output is flushed because stdout is often a pipe (`tee`, `nohup`,
-            CI).
+            Solver output goes to the per-env log, and this step can be long (29 minutes for
+            eleven environments; a full quickstart builds fourteen), so start and finish lines
+            show progress. Each line names its env, since workers interleave. Output is flushed
+            because stdout is often a pipe (`tee`, `nohup`, CI).
             """
             print("  [%d/%d] %-22s solving..." % (position, total, env), flush=True)
             started = time.time()

@@ -16,14 +16,28 @@ Usage in a module::
         ckpt.done("align_reads")
 
 Stages are listed explicitly in each module, so the resumable stages are visible in the code.
+
+A stage whose output depends on parameters passes them to :meth:`Checkpoint.todo`::
+
+    if ckpt.todo("cluster", params=cluster_parameters(args, labels)):
+        _cluster(...)
+        ckpt.done("cluster")
+
+The marker then records a digest of those parameters, and a ``--resume`` with different ones
+re-runs the stage instead of reusing its output. Without this a marker said only "this stage
+finished once", so a re-run at a different identity threshold or with a different grouper kept
+the earlier result while the run's own record claimed the new parameters. The study driver does
+the same thing one level up, with each step's resume key (see
+:meth:`metawrap2.manifest.Manifest.can_skip`).
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
-from typing import Optional
+from typing import Any, Dict, Optional
 
 from . import command
 
@@ -42,16 +56,38 @@ def reset_progress() -> None:
     current_step = last_done = None
 
 
+def params_fingerprint(params: Any) -> str:
+    """A short, stable digest of the parameters that produced a stage's output.
+
+    Hashed from a sorted JSON form, so the digest does not depend on dict ordering. Values that
+    JSON cannot hold are rendered with ``str``, which is enough to tell one setting from another.
+    """
+    text = json.dumps(params, sort_keys=True, default=str)
+    return hashlib.sha256(text.encode()).hexdigest()[:16]
+
+
 class Checkpoint:
     def __init__(self, output_dir: str, resume: bool):
         self.dir = os.path.join(output_dir, _STEPS_SUBDIR)
         self.resume = resume
+        #: Fingerprint per stage, from the last :meth:`todo` call, written by :meth:`done`. Kept
+        #: here so a stage names its parameters in one place instead of in both calls.
+        self._fingerprints: Dict[str, str] = {}
+        #: Stages whose marker was rejected because their parameters changed, for a module that
+        #: wants to say so.
+        self.stale: Dict[str, str] = {}
 
     def _marker(self, step: str) -> str:
         return os.path.join(self.dir, step + ".done")
 
-    def finished(self, step: str) -> bool:
-        """True if a real (not ``--dry-run``) run recorded *step* as finished."""
+    def finished(self, step: str, fingerprint: Optional[str] = None) -> bool:
+        """True if a real (not ``--dry-run``) run recorded *step* as finished.
+
+        With *fingerprint*, a marker that records different parameters does not count as
+        finished. A marker with no recorded parameters does count: it was written by a version
+        that kept none, and treating that as changed would re-run every stage of every study on
+        upgrade.
+        """
         try:
             with open(self._marker(step)) as fh:
                 text = fh.read().strip()
@@ -63,19 +99,36 @@ class Checkpoint:
             marker = json.loads(text)
         except ValueError:
             return False
-        return (
+        if not (
             isinstance(marker, dict)
             and marker.get("status") == "done"
             and marker.get("dry_run") is False
-        )
+        ):
+            return False
+        recorded = marker.get("params")
+        if fingerprint is not None and recorded is not None and recorded != fingerprint:
+            self.stale[step] = str(recorded)
+            return False
+        return True
 
-    def todo(self, step: str) -> bool:
-        """True if *step* should run now (always, unless resuming and it already finished)."""
+    def todo(self, step: str, params: Any = None) -> bool:
+        """True if *step* should run now (always, unless resuming and it already finished).
+
+        *params* are the settings this stage's output depends on. A resume reuses the stage only
+        when they match the ones recorded with the marker.
+        """
         global current_step
-        run_now = not (self.resume and self.finished(step))
+        fingerprint = None if params is None else params_fingerprint(params)
+        if fingerprint is not None:
+            self._fingerprints[step] = fingerprint
+        run_now = not (self.resume and self.finished(step, fingerprint=fingerprint))
         if run_now:
             current_step = step
         return run_now
+
+    def changed_parameters(self, step: str) -> bool:
+        """Whether *step* is re-running because its parameters differ from the recorded ones."""
+        return step in self.stale
 
     def done(self, step: str) -> None:
         """Record that *step* finished. Writes nothing under ``--dry-run``, where nothing ran."""
@@ -86,8 +139,12 @@ class Checkpoint:
         if current_step == step:
             current_step = None
         os.makedirs(self.dir, exist_ok=True)
+        marker: Dict[str, Any] = {"status": "done", "dry_run": False}
+        fingerprint = self._fingerprints.get(step)
+        if fingerprint is not None:
+            marker["params"] = fingerprint
         with open(self._marker(step), "w") as fh:
-            json.dump({"status": "done", "dry_run": False}, fh)
+            json.dump(marker, fh, sort_keys=True)
             fh.write("\n")
 
     def clear(self, step: str) -> None:
@@ -102,10 +159,14 @@ class Checkpoint:
             os.remove(self._marker(step))
 
     def reset(self) -> None:
-        """Clear all markers (used for a fresh, non-resume run)."""
-        parent = os.path.dirname(self.dir)
-        if os.path.isdir(parent):
-            shutil.rmtree(parent, ignore_errors=True)
+        """Clear all markers (used for a fresh, non-resume run).
+
+        Removes the markers directory only. It used to remove its parent, ``<output>/.metawrap2``,
+        which is also where the study driver keeps ``run_steps/manifest.json`` and its generated
+        Slurm scripts, so a module whose ``-o`` was a study root dropped the study's resume state.
+        """
+        if os.path.isdir(self.dir):
+            shutil.rmtree(self.dir, ignore_errors=True)
 
 
 def make_checkpoint(output_dir: str) -> Checkpoint:

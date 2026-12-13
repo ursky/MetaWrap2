@@ -83,6 +83,39 @@ jobs:
           for root, _dirs, files in os.walk(os.path.join(installed, "data")):
               for name in sorted(files):
                   print("packaged:", os.path.relpath(os.path.join(root, name), installed))
+
+          # The read filter is compiled from source shipped inside the wheel, so every piece the
+          # offline build needs has to survive packaging. It did not: setuptools expands
+          # package-data with the glob module, which skips names beginning with a dot, so the
+          # vendored crates arrived without the .cargo-checksum.json files cargo verifies them
+          # against and without the .cargo/config.toml that points the build at them. That is
+          # invisible from a checkout, where all of it is simply on disk.
+          norm = os.path.join(installed, "mw2norm")
+          for piece in ("Cargo.toml", "Cargo.lock", "src/main.rs", ".cargo/config.toml"):
+              path = os.path.join(norm, *piece.split("/"))
+              assert os.path.isfile(path), "the wheel is missing mw2norm/%s" % piece
+          crates = sorted(
+              name
+              for name in os.listdir(os.path.join(norm, "vendor"))
+              if os.path.isdir(os.path.join(norm, "vendor", name))
+          )
+          assert crates, "the wheel ships no vendored crates"
+          for crate in crates:
+              checksum = os.path.join(norm, "vendor", crate, ".cargo-checksum.json")
+              assert os.path.isfile(checksum), "%s has no .cargo-checksum.json in the wheel" % crate
+          print("mw2norm source and %d vendored crates: %s" % (len(crates), ", ".join(crates)))
+
+          # The depth consumer ships its source too, and is compiled by install-env the same way.
+          # It vendors nothing, so there is no dot-prefixed path to lose here, but the source must
+          # still survive packaging or the fast depth path is unavailable from a wheel.
+          depth = os.path.join(installed, "mw2depth")
+          for piece in ("Cargo.toml", "Cargo.lock", "src/main.rs"):
+              path = os.path.join(depth, *piece.split("/"))
+              assert os.path.isfile(path), "the wheel is missing mw2depth/%s" % piece
+          assert not os.path.isdir(os.path.join(depth, "target")), (
+              "the wheel ships mw2depth/target, which holds absolute build paths"
+          )
+          print("mw2depth source present and no build output shipped")
           PY
 
       # Pfam's release is read from relnotes.txt beside whatever PFAM_DB names, which is the HMM

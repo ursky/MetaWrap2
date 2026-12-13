@@ -269,7 +269,7 @@ def test_the_driver_runs_the_grouper_before_planning_and_reads_its_table(
     driver.compute_groups(study, layout, 8, 16, "mw2.toml", ["--force"], False, grouper="linkage")
     step, threads, memory = recorded[0]
     assert step.name == "group_samples" and step.module == "group_samples"
-    assert step.argv[:4] == ["-o", layout.grouping_dir, "--grouper", "linkage"]
+    assert step.argv[:6] == ["-o", layout.grouping_dir, "-m", "16", "--grouper", "linkage"]
     # The raw reads, because read_qc has not run in this directory yet.
     assert step.argv[-6:] == [
         "raw/A_1.fastq.gz",
@@ -382,6 +382,39 @@ def test_grouping_is_in_the_cohort_defaults_and_not_in_the_coassembly_defaults(t
     assert "group_samples" in driver.COHORT_STEPS
     assert "group_samples" not in driver.DEFAULT_STEPS
     assert "group_samples" in driver.COHORT_ONLY_STEPS
+
+
+def test_a_run_that_assembles_each_sample_separately_groups_them_too(tmp_path):
+    """`run --no-coassembly` is the same analysis as `cohort`, so it gets the same defaults."""
+    per_sample = driver.Study(samples=[], coassemble=False)
+    assert per_sample.default_steps() == driver.COHORT_STEPS
+    assert "group_samples" in per_sample.default_steps()
+    assert "group_samples" not in driver.Study(samples=[], coassemble=True).default_steps()
+
+
+def test_the_grouping_step_carries_its_memory_ceiling_into_its_resume_key(tmp_path, monkeypatch):
+    """-m is the k-mer ceiling that sizes the groups, so a resume under another one re-groups.
+
+    Every other module's -m is a resource grant, which the driver appends after the step's own
+    argv and keeps out of the resume key so a resume with a different -j reuses what it can. That
+    would have let a cohort resumed at another ceiling keep a partition chosen for the first one.
+    """
+    layout = driver.Layout(str(tmp_path / "study"))
+    labels = {"A": "G00", "B": "G00", "C": "G01"}
+    recorded: list = []
+    monkeypatch.setattr(driver, "run_step", _fake_run_step(recorded, layout, labels))
+    # A fresh study each time: the first call fills in study.groups, and a study that is already
+    # grouped has nothing to compute.
+    for memory_gb in (16, 500):
+        study = driver.load_sheet(_sheet(tmp_path))
+        driver.compute_groups(study, layout, 8, memory_gb, None, [], False)
+    first, second = recorded[0][0], recorded[1][0]
+    assert first.argv[2:4] == ["-m", "16"] and second.argv[2:4] == ["-m", "500"]
+    assert first.resume_key != second.resume_key
+    # And the driver's own share is not appended after it, where argparse would prefer it.
+    built = first.command(8, None, [], memory_gb=500)
+    tail = built[built.index("group_samples") :]
+    assert tail.count("-m") == 1 and tail[tail.index("-m") + 1] == "16"
 
 
 def test_a_mixed_layout_cohort_is_not_grouped_and_says_why(tmp_path, monkeypatch, capsys):

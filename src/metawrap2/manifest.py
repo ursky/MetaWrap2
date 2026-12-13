@@ -74,17 +74,27 @@ def describe(path: str, whole_file: bool = False) -> Dict[str, Any]:
     """Record of one file or directory's current state, for later change detection."""
     entry: Dict[str, Any] = {"path": path}
     if os.path.isdir(path):
-        names = sorted(n for n in os.listdir(path) if not n.startswith("."))
+        # Every filesystem call is guarded, as in `fingerprint` above. describe() is called from
+        # `StepState.finish` inside the driver's `finally`, and a file that disappears between
+        # the listing and the getsize (a tool's temp file, a sibling `-j N` step, an NFS hiccup)
+        # raised FileNotFoundError there, replacing the step's real status with a traceback.
+        rows: List[str] = []
+        try:
+            names = sorted(n for n in os.listdir(path) if not n.startswith("."))
+        except OSError:
+            names = []
+        for name in names:
+            full = os.path.join(path, name)
+            try:
+                if os.path.isfile(full):
+                    rows.append("%s:%d" % (name, os.path.getsize(full)))
+            except OSError:
+                continue
         entry["kind"] = "directory"
         entry["entries"] = len(names)
         # A directory is fingerprinted by its file names and sizes, which change when e.g. a
         # binner is re-run.
-        listing = "\n".join(
-            "%s:%d" % (n, os.path.getsize(os.path.join(path, n)))
-            for n in names
-            if os.path.isfile(os.path.join(path, n))
-        )
-        entry["fingerprint"] = hashlib.sha256(listing.encode()).hexdigest()[:32]
+        entry["fingerprint"] = hashlib.sha256("\n".join(rows).encode()).hexdigest()[:32]
         return entry
     if not os.path.exists(path):
         entry["kind"] = "missing"
@@ -109,6 +119,25 @@ def unchanged(recorded: Dict[str, Any], whole_file: bool = False) -> bool:
     return current.get("fingerprint") == recorded.get("fingerprint")
 
 
+#: How many changed options a resume message names before it stops listing them.
+KEY_DIFFERENCE_SHOWN = 4
+
+
+def _key_difference(recorded: Sequence[str], wanted: Sequence[str]) -> str:
+    """The tokens that differ between two resume keys, for the re-run message.
+
+    Both lists in full would be a screenful of absolute paths, so only what changed is named.
+    """
+    gone = [token for token in recorded if token not in wanted]
+    added = [token for token in wanted if token not in recorded]
+    parts = []
+    if gone:
+        parts.append("was %s" % " ".join(gone[:KEY_DIFFERENCE_SHOWN]))
+    if added:
+        parts.append("now %s" % " ".join(added[:KEY_DIFFERENCE_SHOWN]))
+    return "; ".join(parts) or "the options are in a different order"
+
+
 class StepRecord:
     """One step's entry in the manifest."""
 
@@ -127,6 +156,16 @@ class StepRecord:
     @property
     def inputs(self) -> List[Dict[str, Any]]:
         return self.data.get("inputs", [])
+
+    @property
+    def resume_key(self) -> Optional[List[str]]:
+        """What the step was asked to do, or None for a step recorded before keys were kept.
+
+        None means "cannot tell", so :meth:`Manifest.can_skip` does not re-run on it. A manifest
+        written by an earlier version has no key for any step.
+        """
+        key = self.data.get("resume_key")
+        return [str(token) for token in key] if isinstance(key, list) else None
 
     def outputs_present(self) -> Optional[str]:
         """None if every recorded output still exists and is non-empty, else why not."""
@@ -208,8 +247,14 @@ class Manifest:
         command: Sequence[str],
         inputs: Iterable[str],
         grant: Optional[Dict[str, Any]] = None,
+        key: Optional[Sequence[str]] = None,
     ) -> float:
-        """Record that *name* is starting. Returns the start time to pass back to finish()."""
+        """Record that *name* is starting. Returns the start time to pass back to finish().
+
+        *key* is what the step was asked to do, without the parts the driver chooses per run (the
+        thread and memory shares, the config path, the global flags). :meth:`can_skip` compares
+        it, so a step re-run with different parameters is not skipped on its intact outputs.
+        """
         started = time.time()
         # Built before taking the lock, since `describe` reads every input and would block other
         # threads.
@@ -220,6 +265,8 @@ class Manifest:
             "inputs": [describe(p) for p in inputs],
             "outputs": [],
         }
+        if key is not None:
+            entry["resume_key"] = [str(token) for token in key]
         if grant:
             # The resources the step was granted, to compare with its measured usage (e.g. whether
             # a 40 GB peak was the whole grant or a fifth of it). Recorded at start so an
@@ -275,17 +322,27 @@ class Manifest:
         data = self.data["steps"].get(name)
         return StepRecord(name, data) if data else None
 
-    def can_skip(self, name: str, whole_file: bool = False) -> Tuple[bool, str]:
+    def can_skip(
+        self, name: str, whole_file: bool = False, key: Optional[Sequence[str]] = None
+    ) -> Tuple[bool, str]:
         """Whether *name* may be skipped on a resume, and the reason either way.
 
         A step is skipped only if it completed, all of its outputs are still present and
-        non-empty, and none of its inputs has changed.
+        non-empty, none of its inputs has changed, and it is being asked to do the same thing as
+        last time (*key*; see :meth:`start`). Without the key check, a study resumed with
+        different ``-c/-x`` thresholds or a different ``--aligner`` kept the outputs of the
+        earlier parameters while the reports claimed the new ones.
         """
         record = self.step(name)
         if record is None:
             return False, "no record of it in the manifest"
         if record.status != COMPLETED:
             return False, "last attempt %s" % record.status
+        recorded_key = record.resume_key
+        if key is not None and recorded_key is not None and list(key) != recorded_key:
+            return False, "it ran with different options (%s)" % _key_difference(
+                recorded_key, list(key)
+            )
         problem = record.outputs_present()
         if problem:
             return False, problem
@@ -297,7 +354,12 @@ class Manifest:
         )
 
     def summary(self) -> List[Dict[str, Any]]:
-        """Every step, in the order it was recorded, for `metawrap2 status`-style output."""
+        """Every step, for `metawrap2 status`-style output.
+
+        Alphabetical by step name, since :meth:`save` writes the manifest with sorted keys and a
+        reloaded manifest iterates in that order. Use ``commands.status_cmd.execution_order`` for
+        the order a run performs them in.
+        """
         return [dict(name=name, **data) for name, data in self.data["steps"].items()]
 
     def completed_usage(self) -> List[Tuple[str, Dict[str, Any]]]:

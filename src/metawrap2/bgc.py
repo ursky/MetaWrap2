@@ -164,10 +164,20 @@ def parse_clusters(
     clusters: List[GeneCluster] = []
     with open(path) as handle:
         reader = csv.DictReader(handle, delimiter="\t")
-        if reader.fieldnames and CLUSTER_COLUMNS["cluster"] not in reader.fieldnames:
+        # Every column is required. Checking only cluster_id let a renamed coordinate or
+        # probability column through, and the rows then carried 0 coordinates and no probability,
+        # which reads as a cluster at the start of its contig with no evidence behind it.
+        if reader.fieldnames is None:
             raise KeyError(
-                "%s does not look like a GECCO cluster table: no %r column"
-                % (path, CLUSTER_COLUMNS["cluster"])
+                "%s is empty, so it is not a GECCO cluster table. A genome with no clusters still "
+                "gets a header row, which is why annotate passes --force-tsv" % path
+            )
+        missing = [column for column in CLUSTER_COLUMNS.values() if column not in reader.fieldnames]
+        if missing:
+            raise KeyError(
+                "%s does not look like a GECCO cluster table: no %s column(s). Found %r. A GECCO "
+                "version that renames its columns needs CLUSTER_COLUMNS updated."
+                % (path, ", ".join(repr(name) for name in missing), list(reader.fieldnames))
             )
         for row in reader:
             contig = (row.get(CLUSTER_COLUMNS["contig"]) or "").strip()

@@ -393,6 +393,8 @@ def main(argv: List[str]) -> int:
         if ckpt.todo("consensus") and not dry_run():
             comm("finding consensus taxonomy for each bin")
             bin_taxonomy = os.path.join(args.output, "bin_taxonomy" + TSV_SUFFIX)
+            n_bins = 0
+            n_placed = 0
             with open(bin_taxonomy, "w") as out:
                 for filename, consensus in _classify_helper.consensus_taxonomy(
                     contig_taxonomy, args.bins
@@ -400,6 +402,16 @@ def main(argv: List[str]) -> int:
                     line = filename + "\t" + consensus
                     out.write(line + "\n")
                     print(line)
+                    n_bins += 1
+                    n_placed += 1 if consensus else 0
+            # An empty lineage for every bin means the per-contig table and the bins disagree
+            # about contig names, not that the bins are unplaceable.
+            if n_bins and not n_placed:
+                warning(
+                    "none of the %d bin(s) got a consensus lineage: no contig in them appears in "
+                    "%s. Check that the bins are the ones %s was built from."
+                    % (n_bins, contig_taxonomy, contig_taxonomy)
+                )
             comm("you will find the consensus taxonomy of each bin in %s" % bin_taxonomy)
             ckpt.done("consensus")
         elif dry_run():

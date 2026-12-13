@@ -27,7 +27,7 @@ from .. import kegg as _kegg
 from .. import sunburst as _sunburst
 from ..cliformat import make_parser
 from ..config import MODULE_ENVS, load_settings
-from ..constants import TSV_SUFFIX
+from ..constants import TSV_SUFFIX, bin_label
 from ..progress import bar
 from ._common import (
     absolutize_paths,
@@ -237,15 +237,21 @@ def _read_contig_depth(path: str) -> Dict[str, Dict[str, float]]:
     return dict(out)
 
 
-def _gene_kos(path: str) -> Dict[str, List[str]]:
+def _gene_kos(path: str, evidence: str) -> Dict[str, List[str]]:
     """gene -> its KOs, ignoring the genome column.
 
     Quantified catalogue genes are named by source, not genome, so only the gene id is matched.
     The ids agree when the catalogue itself was annotated; the caller warns when they do not.
+
+    *evidence* is honoured as in :func:`_read_kos`. Without it the gene-abundance and
+    contig-depth profiles included thresholdless KO calls that the per-genome profiles beside them
+    had filtered out, and nothing in the output said so.
     """
     out: Dict[str, List[str]] = defaultdict(list)
     with open(path) as fh:
         for row in csv.DictReader(fh, delimiter="\t"):
+            if evidence == "curated" and row.get("evidence") != "curated":
+                continue
             gene = (row.get("gene_id") or "").strip()
             ko = (row.get("ko") or "").strip()
             if gene and ko:
@@ -265,7 +271,6 @@ def _read_abundance(path: str) -> Dict[str, Dict[str, float]]:
         header = next(reader, None)
         if not header or len(header) < 2:
             error("%s does not look like an abundance table (no sample columns)" % path)
-            return {}
         samples = header[1:]
         # Add every sample up front, so main() can warn about a sample whose column did not parse.
         for sample in samples:
@@ -274,11 +279,9 @@ def _read_abundance(path: str) -> Dict[str, Dict[str, float]]:
             if len(row) < 2:
                 continue
             genome = row[0]
-            stem = genome
-            for extension in (".fasta", ".fa", ".fna", ".fas"):
-                if stem.endswith(extension):
-                    stem = stem[: -len(extension)]
-                    break
+            # The shared helper, so a gzipped bin (`bin.1.fa.gz`, which quant_bins can write)
+            # gets the same key as the plain one.
+            stem = bin_label(genome)
             for sample, value in zip(samples, row[1:]):
                 try:
                     out[sample][stem] = float(value)
@@ -432,7 +435,8 @@ def main(argv: List[str]) -> int:
                 "--brite-db. Module completeness is written."
             )
             announcement("PATHWAYS PIPELINE SUCCESSFULLY FINISHED!!!")
-            finish_run(rec, args.output)
+            # No finish_run here: the `finally` below runs it. Calling it twice wrote the
+            # provenance files twice and appended two history entries with one run_id.
             return 0
         tree = _hierarchy.load_hierarchy(brite)
         hierarchy_dir = os.path.join(args.output, HIERARCHY_DIR)
@@ -480,7 +484,7 @@ def main(argv: List[str]) -> int:
         gene_distributions: Dict[str, Dict[Tuple[str, str, str], float]] = {}
         if args.gene_abundance:
             per_sample_genes = _read_gene_abundance(args.gene_abundance)
-            gene_kos = _gene_kos(args.kos)
+            gene_kos = _gene_kos(args.kos, args.evidence)
             profiles: Dict[str, Dict[str, float]] = {}
             # Named differently from `abundance`, which holds the per-genome table above.
             for sample, gene_values in sorted(per_sample_genes.items()):
@@ -519,7 +523,7 @@ def main(argv: List[str]) -> int:
         contig_distributions: Dict[str, Dict[Tuple[str, str, str], float]] = {}
         if args.contig_depth:
             per_sample_contigs = _read_contig_depth(args.contig_depth)
-            contig_kos = _gene_kos(args.kos)
+            contig_kos = _gene_kos(args.kos, args.evidence)
             contig_profiles: Dict[str, Dict[str, float]] = {}
             contigs = {_hierarchy.contig_from_gene(gene) for gene in contig_kos}
             for sample, depths in sorted(per_sample_contigs.items()):

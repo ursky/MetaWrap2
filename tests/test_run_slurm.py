@@ -391,7 +391,13 @@ def test_a_dry_run_prints_the_sbatch_command_and_writes_nothing(tmp_path, monkey
     assert sbatch_line.startswith("[plan] sbatch --parsable ")
     assert "--partition=bigmem" in sbatch_line and "--time=48:00:00" in sbatch_line
     assert sbatch_line.endswith("assembly.sh")
-    assert "job runs:" in job_line and "--dry-run assembly" in job_line
+    assert "job runs:" in job_line
+    # The global flags come before the module name; the job's own allocation is passed as the
+    # budget ceiling between them (see allocation_flags).
+    tokens = job_line.split()
+    assert tokens.index("--dry-run") < tokens.index("assembly")
+    assert tokens[tokens.index("--max-threads") + 1] == "8"
+    assert tokens[tokens.index("--max-memory-gb") + 1] == "32"
 
 
 # --- a study's stages -----------------------------------------------------------------------

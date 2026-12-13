@@ -72,6 +72,20 @@ def test_a_second_pass_overwrites_pending_with_the_verdict(tmp_path):
     assert [rows[b]["gunc_pass"] for b in ("bin.1", "bin.2")] == ["yes", "yes"]
 
 
+def test_a_table_with_only_one_of_the_two_columns_is_annotated_rather_than_crashing(tmp_path):
+    """The columns are placed one at a time. Testing only for gunc_css and then indexing
+    gunc_pass raised KeyError on a table carrying one of them."""
+    path = tmp_path / "metawrap_70_10_bins.stats.tsv"
+    rows = [HEADER + ["gunc_css"], ["bin.1", "95.0", "1.0", "0.9"]]
+    write_rows_atomic(str(path), rows)
+    assert (
+        annotate_stats(str(path), {"bin.1": Verdict(css=0.01, passed=True, level="species")}) == 1
+    )
+    header, table = _table(str(path))
+    assert header.count("gunc_css") == 1 and header.count("gunc_pass") == 1
+    assert table["bin.1"]["gunc_css"] == "0.0100" and table["bin.1"]["gunc_pass"] == "yes"
+
+
 def test_flag_text_only_says_pending_when_asked():
     assert flag_text(None) == ""
     assert flag_text(None, pending=True) == FLAG_PENDING

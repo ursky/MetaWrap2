@@ -24,7 +24,7 @@ import threading
 from dataclasses import dataclass, replace
 from functools import lru_cache
 from types import TracebackType
-from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple, Type
+from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple, Type
 
 #: Defaults, as a fraction of the machine. Threads are capped at half, since a workstation usually
 #: runs other work and oversubscribed cores lose time to contention. Memory is higher because
@@ -92,25 +92,90 @@ def _read_int(path: str) -> Optional[int]:
     return int(match.group(0)) if match else None
 
 
+#: Root of the cgroup filesystem.
+CGROUP_ROOT = "/sys/fs/cgroup"
+
+
+def _own_cgroup_paths(leaf: str, controller: str = "") -> List[str]:
+    """Candidate paths of *leaf* for this process's cgroup, closest first, then the root's.
+
+    ``/sys/fs/cgroup/<leaf>`` is the limit of the root of the hierarchy as this process sees it,
+    which is its own cgroup only where it has a cgroup namespace rooted there (Docker, Podman,
+    recent Kubernetes). Slurm's cgroup plugin, a plain systemd unit with ``MemoryMax=`` or
+    ``CPUQuota=``, and LXC without a namespace put the process in a nested path such as
+    ``/sys/fs/cgroup/system.slice/slurmstepd.scope/job_123/memory.max``; the root file reads
+    ``max`` and was discarded, so a step in a ``--mem=64G`` job on a 512 GB node sized itself
+    from 512 GB and was OOM-killed at 64. The nested path comes from ``/proc/self/cgroup``.
+
+    Every level from the process's own cgroup up to the root is returned, because a limit can be
+    set on any ancestor.
+    """
+    paths: List[str] = []
+    try:
+        with open("/proc/self/cgroup") as handle:
+            lines = handle.read().splitlines()
+    except OSError:
+        lines = []
+    for line in lines:
+        # "hierarchy-id:controllers:path"; cgroup v2 writes "0::<path>".
+        fields = line.split(":", 2)
+        if len(fields) != 3:
+            continue
+        hierarchy, controllers, relative = fields
+        if hierarchy == "0" and controllers == "":
+            base = CGROUP_ROOT  # v2: one unified hierarchy
+        elif controller and controller in controllers.split(","):
+            base = os.path.join(CGROUP_ROOT, controller)
+        else:
+            continue
+        parts = [part for part in relative.split("/") if part]
+        while parts:
+            paths.append(os.path.join(base, *parts, leaf))
+            parts.pop()
+        paths.append(os.path.join(base, leaf))
+    paths.append(os.path.join(CGROUP_ROOT, leaf))
+    if controller:
+        paths.append(os.path.join(CGROUP_ROOT, controller, leaf))
+    # Keep the order (closest cgroup first) and drop repeats.
+    seen: Set[str] = set()
+    unique: List[str] = []
+    for path in paths:
+        if path not in seen:
+            seen.add(path)
+            unique.append(path)
+    return unique
+
+
 def _cgroup_cpu_quota() -> Optional[int]:
     """Cores the cgroup allows, rounded up, or None if unlimited or unreadable.
 
-    cgroup v2 writes ``quota period`` into one file; v1 splits it across two. Both are checked.
+    cgroup v2 writes ``quota period`` into one file; v1 splits it across two. Both are checked,
+    at this process's own cgroup and at each of its ancestors (see :func:`_own_cgroup_paths`).
+    The smallest limit found wins.
     """
-    try:
-        with open("/sys/fs/cgroup/cpu.max") as handle:
-            parts = handle.read().split()
+    limits: List[int] = []
+    for path in _own_cgroup_paths("cpu.max"):
+        try:
+            with open(path) as handle:
+                parts = handle.read().split()
+        except OSError:
+            continue
         if len(parts) == 2 and not parts[0].startswith("max"):
-            quota, period = int(parts[0]), int(parts[1])
+            try:
+                quota, period = int(parts[0]), int(parts[1])
+            except ValueError:
+                continue
             if quota > 0 and period > 0:
-                return max(1, -(-quota // period))
-    except (OSError, ValueError):
-        pass
-    quota_us = _read_int("/sys/fs/cgroup/cpu/cpu.cfs_quota_us")
-    period_us = _read_int("/sys/fs/cgroup/cpu/cpu.cfs_period_us")
-    if quota_us and quota_us > 0 and period_us and period_us > 0:
-        return max(1, -(-quota_us // period_us))
-    return None
+                limits.append(max(1, -(-quota // period)))
+    for quota_leaf, period_leaf in (("cpu.cfs_quota_us", "cpu.cfs_period_us"),):
+        quotas = _own_cgroup_paths(quota_leaf, controller="cpu")
+        periods = _own_cgroup_paths(period_leaf, controller="cpu")
+        for quota_path, period_path in zip(quotas, periods):
+            quota_us = _read_int(quota_path)
+            period_us = _read_int(period_path)
+            if quota_us and quota_us > 0 and period_us and period_us > 0:
+                limits.append(max(1, -(-quota_us // period_us)))
+    return min(limits) if limits else None
 
 
 def machine_cores() -> int:
@@ -137,7 +202,12 @@ def machine_memory_bytes() -> int:
         total = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
     except (AttributeError, OSError, ValueError):
         total = 0
-    for path in ("/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes"):
+    # This process's own cgroup and its ancestors, not just the root of the hierarchy; see
+    # _own_cgroup_paths.
+    candidates = _own_cgroup_paths("memory.max") + _own_cgroup_paths(
+        "memory.limit_in_bytes", controller="memory"
+    )
+    for path in candidates:
         limit = _read_int(path)
         if not limit or limit <= 0:
             continue
@@ -383,6 +453,21 @@ def human(size: Optional[float]) -> str:
     return "%.1f PB" % value
 
 
+def share(total: int, workers: int, minimum: int = 1) -> int:
+    """One of *workers* concurrent steps' share of *total*.
+
+    Integer division with a floor of *minimum*, so more workers than threads oversubscribes by at
+    most one thread each instead of issuing zero-thread commands. GPUs use ``minimum=0``: with
+    more workers than cards some workers get none and fall back to the CPU.
+
+    The one implementation of this arithmetic. :meth:`Budget.per_worker` and the study driver,
+    which divides its own ``-t``/``-m`` between the steps of a stage, both call it.
+    """
+    if workers < 1:
+        raise LimitsError("concurrency must be at least 1, got %r" % workers)
+    return max(minimum, total // workers)
+
+
 @dataclass(frozen=True)
 class Budget:
     """The resolved budget for a run: absolute numbers, decided once.
@@ -414,13 +499,11 @@ class Budget:
         zero-thread commands. GPUs divide the same way with a minimum of zero; with more workers
         than GPUs, some workers get none and must fall back to CPU.
         """
-        if concurrency < 1:
-            raise LimitsError("concurrency must be at least 1, got %r" % concurrency)
         return Budget(
-            threads=max(1, self.threads // concurrency),
-            memory_bytes=max(1, self.memory_bytes // concurrency),
+            threads=share(self.threads, concurrency),
+            memory_bytes=share(self.memory_bytes, concurrency),
             disk_fraction=self.disk_fraction,
-            gpus=self.gpus // concurrency,
+            gpus=share(self.gpus, concurrency, minimum=0),
             disk_check_interval=self.disk_check_interval,
             machine_cores=self.machine_cores,
             machine_memory_bytes=self.machine_memory_bytes,
@@ -942,6 +1025,12 @@ def parse_gpu_query(text: str) -> List[GpuState]:
         cells = [cell.strip() for cell in line.split(",")]
         if len(cells) < len(_GPU_QUERY_FIELDS) or not cells[0].isdigit():
             continue
+        if len(cells) > len(_GPU_QUERY_FIELDS):
+            # nvidia-smi's CSV is unquoted, so a comma in the product name shifts every later
+            # field and the numbers were read from the wrong cells. The name is the only free-text
+            # field, so the extra cells belong to it.
+            extra = len(cells) - len(_GPU_QUERY_FIELDS)
+            cells = cells[:2] + [", ".join(cells[2 : 3 + extra])] + cells[3 + extra :]
         states.append(
             GpuState(
                 index=int(cells[0]),

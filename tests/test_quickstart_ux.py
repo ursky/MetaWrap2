@@ -325,3 +325,35 @@ def test_a_full_install_builds_every_module_env_and_checkm2(quickstart_calls):
 def test_installing_only_reassemble_bins_also_builds_checkm2(quickstart_calls):
     assert quickstart.main(["--modules", "reassemble_bins", "--databases", "none"]) == 0
     assert "checkm2" in quickstart_calls["env"]["modules"]
+
+
+# --- the databases a named set of modules gets --------------------------------------------
+
+
+def test_the_databases_installed_are_the_ones_the_named_modules_read():
+    """`--modules X` resolves X's own databases, not the genome-recovery list.
+
+    The list was hard-wired to the binning path whatever --modules named, so
+    `quickstart --modules viruses` downloaded CheckM2's, GUNC's and the 9 GB host index, none of
+    which `viruses` reads, downloaded neither geNomad nor CheckV, and then failed its own
+    `doctor viruses` step on GENOMAD_DB.
+    """
+    assert quickstart._databases_for(["viruses"]) == ["genomad", "checkv"]
+    assert quickstart._databases_for(["read_qc"]) == ["host"]
+    assert quickstart._databases_for(["kraken2"]) == ["kraken2"]
+
+
+def test_an_opt_in_database_is_not_downloaded_without_its_flag():
+    """annotate's databases are each behind a flag, and eggNOG's alone is 48 GB."""
+    assert quickstart._databases_for(["annotate"]) == []
+
+
+def test_a_module_that_reads_no_database_resolves_to_nothing():
+    assert quickstart._databases_for(["assembly", "dereplicate"]) == []
+
+
+def test_the_genome_recovery_path_still_resolves_to_its_documented_databases():
+    """The derivation reproduces BINNING_DATABASES, which is what --binning-only promised."""
+    assert sorted(quickstart._databases_for(quickstart.BINNING_PATH)) == sorted(
+        quickstart.BINNING_DATABASES
+    )

@@ -33,4 +33,7 @@ benchmarks/coverage_fidelity.py
 dev/
 
 # Build artefacts of the vendored read filter, rebuilt by install-env.
-src/metawrap2/mw2norm/target/
+# Cargo build output of any vendored crate under src/metawrap2/. These hold absolute paths
+# and the toolchain's own location, which the hygiene check refuses, and they are rebuilt
+# by install-env on the user's machine rather than shipped.
+src/metawrap2/*/target/

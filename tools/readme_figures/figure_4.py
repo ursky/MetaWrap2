@@ -213,11 +213,14 @@ def panel_key(ax, keys, *, loc="lower right"):
 
     spec = {
         "ours": ("MetaWrap2 2.1.6", BLUE, "o", BLUE, "-"),
+        "ours_default": ("MetaWrap2 2.1.6, shipped default", BLUE, "o", BLUE, "-"),
+        "ours_variant": ("MetaWrap2, other configuration", BLUE, "o", "none", "none"),
         "magneto": ("MAGNETO", OTHER, "s", OTHER, "-"),
         "binchicken": ("Bin Chicken", OTHER, "P", OTHER_LIGHT, (0, (3.2, 2.0))),
         "random": ("random partition", GREY, "o", "none", "-"),
         "pooled": ("all samples pooled", GREY, "s", BAND, "none"),
         "single": ("one per sample", GREY, "^", BAND, "none"),
+        "donor": ("metadata partition, by donor", GREY, "D", "#ffffff", "none"),
         "default": ("ringed: that tool's own default", INK, "o", "none", "none"),
     }
     handles = []
@@ -713,7 +716,8 @@ def panel_flow(ax):
 # ---- Panels d and e, quality against measured peak memory ------------------------------------
 # Every arm of the cohort with both a quality value and a peak memory value, as (arm, class, peak
 # RSS GB, clean MAGs). Classes: "mw2" MetaWrap2, "magneto" MAGNETO, "bc" Bin Chicken, "random" the
-# random control, "ref" a metadata partition, "end" a fixed end.
+# random control, "ref" a metadata partition, "end" the per-sample end, "pooled" the
+# all-samples-pooled end.
 #
 # c, the gut cohort. Bin Chicken's five arms here are pale marks: 21 of the 50 samples are 44 bp
 # and yielded zero SingleM marker windows each, so these arms substitute SingleM on per-sample
@@ -747,6 +751,11 @@ GUT50_ARMS = [
     ("grid_binchicken_asm_k4", "bc", 12.42, 52),
     ("grid_magneto_k8", "magneto", 12.56, 67),
     ("grid_random_k4", "random", 12.74, 43),
+    # The shipped default's own automatic arm, the ringed point of panel b: 13 groups, 77 clean
+    # MAGs at 14.54 GB. It was missing from this panel while panel b drew it, which left the
+    # shipped default with no arm below 19.32 GB here and put the cheapest filled mark on an arm
+    # of the earlier objective instead.
+    ("mw2_default_autok", "mw2", 14.54, 77),
     ("grid_magneto_k4", "magneto", 14.71, 71),
     ("ward_cosine_k5", "mw2", 16.10, 70),
     ("magneto_k5", "magneto", 17.53, 73),
@@ -827,7 +836,7 @@ WATER36_ARMS = [
     ("grid_mw2_k16", "mw2", 54.08, 138),
     ("autok", "mw2", 54.12, 144),
     ("mw2_default_k12", "mw2", 54.12, 143),
-    ("coassembly_all", "end", 73.08, 162),
+    ("coassembly_all", "pooled", 73.08, 162),
 ]
 # MetaWrap2's 16-group arm is 138 MAGs at 54.08 GB, its most expensive arm on this cohort. It does
 # not change the MetaWrap2 step, 138 being below the 150 the step already holds from 47.45 GB, and
@@ -851,7 +860,10 @@ WATER36_PAIRS = []
 # ---- Panels f and g, what deciding the groups costs, per cohort -------------------------------
 # The grouping step alone: sketching or profiling the reads and choosing the partition, with no
 # assembly, no binning and no scoring in it. A random partition costs nothing to decide and is not
-# a row. 30 runs.
+# a row. Every cell of both panels is one execution measured three ways, its anonymous memory, its
+# `/usr/bin/time -v` MaxRSS and its cgroup `memory.peak` beside its own CPU and wall clock, so no
+# cell pairs a CPU figure from one run with a memory figure from another. Pairing two runs that way
+# is what put two cells of these panels wrong.
 #
 # Memory is the maximum anonymous memory charged to the whole process tree, sampled every 0.5 s from
 # cgroup v2 `memory.stat`. Two instruments were tried first and neither is usable here.
@@ -865,8 +877,9 @@ WATER36_PAIRS = []
 #
 # Each value below is one execution measured three ways:
 #
-#   gut cohort    MetaWrap2 0.80 anon / 0.894 time -v   MAGNETO 13.50   Bin Chicken 59.51
-#   water cohort  MetaWrap2 2.25 anon / 2.207 time -v   MAGNETO 13.64   Bin Chicken 41.62
+#   gut cohort      MetaWrap2 0.803 anon / 0.894 time -v   MAGNETO 13.500  Bin Chicken 59.506
+#   water cohort    MetaWrap2 2.247 anon / 2.207 time -v   MAGNETO 13.635  Bin Chicken 41.618
+#   designed cohort MetaWrap2 0.667 anon / 0.937 time -v   MAGNETO 19.005  not run
 #
 # MetaWrap2 takes max(anon, `time -v`) because 0.5 s sampling can undershoot a brief spike and
 # `time -v` is the tighter bound on a tool that forks no long-lived helper. That choice makes the
@@ -879,24 +892,26 @@ WATER36_PAIRS = []
 # three on both cohorts, 4.4x over MAGNETO on the gut cohort and 3.1x on the water cohort, which
 # is the other way round from what the earlier instrument showed.
 #
-# The margin this figure claims is 6.1x to 15.1x over MAGNETO and 18.5x to 66.6x over Bin Chicken,
-# replacing a 108x and before that a 131x that were built from mismatched instruments.
+# The margin this figure claims is 6.1x to 20.3x over MAGNETO and 18.5x to 66.6x over Bin Chicken
+# in memory, and 4.6x to 5.1x over MAGNETO and 9.0x to 10.8x over Bin Chicken in CPU. The 108x
+# margin this figure once carried was built from two instruments.
 #
-# Not drawn and not quoted: simka on the designed 20-sample cohort. Its earlier 108.59 GB was a
-# `memory.peak` figure and no anonymous-memory record exists for that run, so the cohort carries no
-# memory comparison.
+# The designed 20-sample cohort carries a memory comparison now, 0.94 GB here against simka's
+# 19.00, which is the largest memory margin of the three cohorts and the smallest CPU one. The
+# 108.59 GB that cohort once carried for simka was a `memory.peak` reading, and the same command
+# re-run gave 202.03 GB on that instrument, so no cell of these panels is taken from it. Anonymous
+# memory puts simka's working set at 13.5 to 19.5 GB across every cohort, flat in the cohort, which
+# is what a distance step over sketches should be.
 #
-# The MetaWrap2 values are a range over the five group counts it was asked for, k = 2, 4, 5, 7 and
-# 10, because the decision cost barely depends on k: memory is flat and CPU is flat except on the
-# water cohort. The competing tools choose k themselves here and have one value each.
+# Each cell is the k = 2 execution of its cohort, so the panels no longer carry how the decision
+# cost depends on the group count. It barely does, and docs/benchmarks.md has the k series.
 #
 # Bin Chicken's value on each cohort is that cohort's first run, the one that profiles its own
 # samples, because profiling is paid once and a further group count then costs seconds. On the water
-# cohort every later run reuses the first run's SingleM output. The two cohorts' runs are not
-# literally the same stage set: the gut run ended in a crash after profiling and target_elusive,
-# with its clustering timed separately as a 2.3 s resume, while the water run ran to completion; the
-# clustering step is seconds either way, so the value does not move. Cost does not track sample
-# count here, 8.16 CPU-hours over 36 samples against 5.29 over 50.
+# cohort every later run reuses the first run's SingleM output. Cost does not track sample count
+# here, 7.75 CPU-hours over 36 samples against 5.00 over 50. Three earlier figures for this tool
+# are not used: 5.38 and 8.16 CPU-hours from runs that carry no anonymous-memory reading, and
+# 5.29, which matches no table.
 #
 # Bin Chicken's 273 GB uncapped run is not drawn. That series is monotone by `time -v`, 3.21 GB at
 # n=2, 3.35 at n=4 and 273.47 at n=7, and the runs that look like a collapse at larger n differ by
@@ -906,19 +921,19 @@ WATER36_PAIRS = []
 #
 # (row label, CPU-hours or (lo, hi), peak memory GB or (lo, hi), class)
 DECISION_GUT = [
-    ("MetaWrap2 2.1.8", (0.470, 0.527), 0.894, "mw2"),
-    ("MAGNETO 1.3", 2.253, 13.50, "magneto"),
-    ("Bin Chicken 0.12.6", 5.294, 59.51, "bc"),
+    ("MetaWrap2 2.1.8", 0.4638, 0.894, "mw2"),
+    ("MAGNETO 1.3", 2.1547, 13.50, "magneto"),
+    ("Bin Chicken 0.12.6", 4.9985, 59.51, "bc"),
 ]
 DECISION_WATER = [
-    ("MetaWrap2 2.1.8", (0.884, 1.337), 2.247, "mw2"),
-    ("MAGNETO 1.3", 4.470, 13.64, "magneto"),
-    ("Bin Chicken 0.12.6", 8.1628, 41.62, "bc"),
+    ("MetaWrap2 2.1.8", 0.8658, 2.247, "mw2"),
+    ("MAGNETO 1.3", 4.4263, 13.64, "magneto"),
+    ("Bin Chicken 0.12.6", 7.7510, 41.62, "bc"),
 ]
 DECISION_SIM20 = (
-    "designed cohort: 0.84-0.88 CPU-h here against 2.93 for MAGNETO's distance "
-    "step; neither tool has an anonymous-memory figure on this cohort, so it carries "
-    "no memory comparison"
+    "designed cohort: 0.83 CPU-h and 0.94 GB here against MAGNETO's 2.58 and "
+    "19.00 GB, a margin of 20.3x in memory and 3.1x in CPU; Bin Chicken was not "
+    "run on that cohort and has no cell there"
 )
 
 # ---------------------------------------------------------------------------------------------
@@ -933,17 +948,49 @@ INK, NOTE, GRID = "#1a202c", "#4a5568", "#e2e8f0"
 BAND = "#dde6f2"
 NAC = "#a0aec0"  # a measurement that does not exist
 
+# A MetaWrap2 arm is drawn filled when it is the shipped default ("mw2") and open when it is
+# another configuration of this work ("mw2_var"), because the step is the best of either and the
+# two are not the same claim. is_shipped_default below names which is which.
 FILL = {
     "mw2": BLUE,
+    "mw2_var": "none",
     "magneto": OTHER,
     "bc": OTHER_LIGHT,
     "ref": "#ffffff",
     "random": "none",
     "end": GREY_LIGHT,
+    "pooled": BAND,
 }
-EDGE = {"mw2": BLUE, "magneto": OTHER, "bc": OTHER, "ref": GREY, "random": GREY, "end": GREY}
-MARK = {"mw2": "o", "magneto": "s", "bc": "P", "random": "o", "ref": "D", "end": "^"}
-MSIZE = {"mw2": 3.8, "magneto": 3.8, "bc": 4.4, "random": 3.4, "ref": 3.6, "end": 4.6}
+EDGE = {
+    "mw2": BLUE,
+    "mw2_var": BLUE,
+    "magneto": OTHER,
+    "bc": OTHER,
+    "ref": GREY,
+    "random": GREY,
+    "end": GREY,
+    "pooled": GREY,
+}
+MARK = {
+    "mw2": "o",
+    "mw2_var": "o",
+    "magneto": "s",
+    "bc": "P",
+    "random": "o",
+    "ref": "D",
+    "end": "^",
+    "pooled": "s",
+}
+MSIZE = {
+    "mw2": 3.8,
+    "mw2_var": 3.8,
+    "magneto": 3.8,
+    "bc": 4.4,
+    "random": 3.4,
+    "ref": 3.6,
+    "end": 4.6,
+    "pooled": 4.6,
+}
 SERIES = {
     "ours": (BLUE, "o", 4.2),
     "magneto": (OTHER, "s", 4.0),
@@ -1288,6 +1335,25 @@ def step_of(points, cls):
     return xs, ys
 
 
+#: The shipped grouper's own arms. Every other MetaWrap2 arm in the matched-memory panels is a
+#: variant or an ablation of it, drawn open so that the panel does not read as the shipped default
+#: reaching all of those points.
+SHIPPED_DEFAULT_PREFIXES = ("mw2_default", "grid_mw2", "autok")
+SHIPPED_DEFAULT_NAMED = {"anneal_k5", "anneal_cosine_k2"}
+
+
+def is_shipped_default(arm):
+    """True when *arm* is the shipped grouper rather than a variant or an ablation of it."""
+    return arm in SHIPPED_DEFAULT_NAMED or arm.startswith(SHIPPED_DEFAULT_PREFIXES)
+
+
+def draw_class(arm, cls):
+    """The class a point is drawn in, which splits MetaWrap2's arms by whether they ship."""
+    if cls == "mw2" and not is_shipped_default(arm):
+        return "mw2_var"
+    return cls
+
+
 def panel_memory(
     ax,
     points,
@@ -1333,6 +1399,7 @@ def panel_memory(
                 zorder=3,
             )
     for _arm, cls, gb, q in points:
+        cls = draw_class(_arm, cls)
         ax.plot(
             [gb],
             [q],
@@ -1418,17 +1485,22 @@ def fits(ax, renderer, x0, x1, y, text, size, margin=5):
     return width_px + margin <= seg_px
 
 
+# (dark, light, filled). Every row of f and g is the same scope, one grouping step, so the open
+# mark that means a partial scope in the cost panels of figure_2.py and figure_3.py has nothing to
+# mark here and all three rows are filled. Bin Chicken was open until now with no meaning behind
+# it.
 ARM_CLASS = {
     "mw2": (BLUE, BLUE_LIGHT, True),
     "magneto": (OTHER, OTHER_LIGHT, True),
-    "bc": (OTHER, OTHER_LIGHT, False),
+    "bc": (OTHER, OTHER_LIGHT, True),
 }
 
 
 #: The memory column, in axes fractions past the right spine: where it starts and how wide a bar
 #: can get. A bar's length is the log of its value over MEM_SPAN_GB, so 1 GB and 100 GB differ by
-#: two thirds of the column.
-MEM_X0, MEM_W = 1.03, 0.24
+#: two thirds of the column. The column is kept narrow enough that the longest value label of f
+#: ends clear of g's row labels, which it ran into at 0.24.
+MEM_X0, MEM_W = 1.03, 0.20
 MEM_SPAN_GB = (0.3, 300.0)
 
 
@@ -1543,11 +1615,10 @@ def _decision_panel(ax, rows, *, title, note=None, mem_note="MetaWrap2 by time -
         ha="left",
         va="center",
     )
-    # The instrument is not uniform and the panel has to say which row uses which. MAGNETO is
-    # always cgroup `memory.peak` over the process tree; Bin Chicken is cgroup on the gut cohort,
-    # where the two instruments ran together and disagreed 12-fold, and still `time -v` on the
-    # water cohort; MetaWrap2 is `time -v` in both, and on the one cohort where it has both its two
-    # instruments agree to 1.06x, so its cells move little either way.
+    # One instrument across the column, named on the figure: the running maximum of the anonymous
+    # memory charged to the whole process tree, from cgroup `memory.stat`. MetaWrap2's rows take
+    # the larger of that and their own `time -v`, which is the conservative choice on a tool that
+    # forks no long-lived helper and makes its margin smaller.
     ax.text(
         MEM_X0,
         len(rows) + 0.45,
@@ -1594,14 +1665,17 @@ def panel_cost(ax, renderer=None):
         title="Deciding the groups: 50 gut metagenomes",
         mem_note="max anonymous memory",
     )
-    # The designed cohort is the only one where all three were timed, and it carries the memory
-    # contrast this comparison is about, so it is printed here.
+    # Two things the panel cannot carry in a mark. The designed cohort has no panel of its own, so
+    # its comparison is stated here on the same instrument as the bars above, with the tool that
+    # was never run on it named as having no cell. The second sentence says which Bin Chicken run
+    # each cell above is, so that a reader does not take it for a run at every group count.
     ax.text(
         0.012,
         2.30,
-        "the designed 20-sample cohort: MetaWrap2 0.84-0.88 CPU-h against MAGNETO's\n"
-        "distance step at 2.93. Neither has an anonymous-memory figure there, so that cohort\n"
-        "carries no memory comparison. Bin Chicken was not timed on it.",
+        "designed 20-sample cohort, one execution each: 0.83 CPU-h and 0.94 GB here\n"
+        "against MAGNETO's 2.58 and 19.00 GB. Bin Chicken was not run there and has no\n"
+        "cell. Each Bin Chicken cell above is that cohort's first run, which profiles its\n"
+        "samples; a further group count then costs seconds.",
         transform=ax.get_yaxis_transform(),
         fontsize=4.7,
         color=NOTE,
@@ -1698,7 +1772,11 @@ def main():
         step_labels=(),
     )
 
-    panel_key(ax_c, ("ours", "magneto", "binchicken", "random", "single"), loc="lower right")
+    panel_key(
+        ax_c,
+        ("ours_default", "ours_variant", "magneto", "binchicken", "random", "donor", "single"),
+        loc="lower right",
+    )
 
     ax_d = axes_at(fig, *COL["right"], *ROW["memory"])
     panel_memory(
@@ -1722,7 +1800,11 @@ def main():
         notes=(),
     )
 
-    panel_key(ax_d, ("ours", "magneto", "binchicken", "random", "single"), loc="lower right")
+    panel_key(
+        ax_d,
+        ("ours_default", "ours_variant", "magneto", "binchicken", "random", "pooled", "single"),
+        loc="lower right",
+    )
 
     ax_e = axes_at(fig, 1.08, 3.02, *ROW["cost"])
     panel_cost(ax_e)

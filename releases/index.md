@@ -5,6 +5,7 @@ One page per version: new features, changed defaults and the measurements behind
 
 | Version | Headline | Defaults that moved |
 |---|---|---|
+| [2.1.11](2.1.11.md) | `assembly --filter-reads` runs for the first time and about 130 other defects are fixed, from wrong answers reported as success to unhandled interrupts. New `filter_reads` module, `--cleanup` on the modules that write large intermediates, `--write-sheet` to export a sample sheet from a directory of reads, and a depth stage 11x faster on 18 BAMs | none |
 | [2.1.10](2.1.10.md) | `assembly --filter-reads` installs itself: `install-env norm` compiles the filter from vendored source with no network; `--filter-alpha` and `--filter-redundant-quantile` removed, the shipped filter takes neither | none |
 | [2.1.9](2.1.9.md) | Optional read filtering before co-assembly; minimap2 indexes sized to the assembly; unscored bins marked `pending`; `-1`/`-2` on `binning` and `coverage`; `-m` on `coverage`; three GitHub issues | none |
 | [2.1.8](2.1.8.md) | New default consolidator for `bin_refinement`, with no completeness gate and a novelty rule; `-x` as a ceiling; a gated bin set for later steps; `--near-threshold-margin`; co-assembly grouping benchmark over four cohorts | `bin_refinement` consolidates with `--consolidator refiner`; `-x` is a ceiling on the refiner's delivered bins; steps after `bin_refinement` read `BIN_REFINEMENT/passing_<c>_<x>_bins` |

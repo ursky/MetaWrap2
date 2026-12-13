@@ -7,19 +7,23 @@ The >=90% / <=5% runs of the same tools were measured and are left out rather th
 Tool takes no quality target and has one run anyway.
 
 a, what the method does, in four stages, drawn rather than described: the overlap graph, the
-candidates cut from every clique, the score they are ranked by and the rule that admits one only
-while its sequence is still new. Nothing in it is measured; the numbers in it are the method's own
-constants. b, c, clean MAGs on the two real datasets, CheckM2 and GUNC joined per bin, best first.
+candidates cut from every clique, the score they are ranked by and the rule that admits a candidate
+only while at most a fifth of its bases are already held by a bin kept before it. Nothing in it is
+measured; the numbers in it are the method's own constants.
+b, c, clean MAGs on the two real datasets, CheckM2 and GUNC joined per bin, best first.
 The four CAMI cohorts have a gold standard, so they are counted against it alone and carry no
 estimator panel: d-g, distinct genomes recovered on those four cohorts, one AMBER run per cohort
 against one gold standard, rows best first by near-complete genomes. h, i, what the consolidation
 step costs, in wall-clock hours and in CPU-hours. Every count panel sits on one pair of columns, so
 a row is at one height and a column at one width throughout.
 
-One MetaWrap2 row, the consolidator 2.1.8 ships, measured on these bin sets in every panel. The
-stricter gated method it replaces is not drawn, since it is not what a reader of this release runs.
-Every arm a panel cannot measure keeps a row of its own, drawn as an open stub carrying its label,
-so nothing missing is ever drawn as a zero.
+One MetaWrap2 row, the consolidator 2.1.8 ships, measured against the gold standard of all four
+cohorts in d to g. On the two real datasets of b and c and in both cost panels it has no run over
+these bin sets, so it keeps its row as a labelled blank: the runs that exist for it read a
+different substrate, and a count or a cost from another substrate may not stand in for one of
+these. The stricter gated method it replaces is not drawn, since it is not what a reader of this
+release runs. Every arm a panel cannot measure keeps a row of its own, drawn as an open stub
+carrying its label, so nothing missing is ever drawn as a zero.
 
 Every arm consolidated the same filtered metaBAT2, SemiBin2 and COMEBin bin sets of one `deep`
 run and the assembly they came from, so the consolidator is the only thing that differs.
@@ -56,15 +60,19 @@ import matplotlib.pyplot as plt
 # target, each asked for in the tool's own units.
 # ---------------------------------------------------------------------------------------------
 ARMS = ["mw2", "mw1", "binette", "magscot", "unitem", "dastool"]
-# Each MetaWrap2 arm carries the release that produced it, because the consolidator changed between
-# releases: the strict method is 2.1.6's default and the refiner is what 2.1.8 ships.
+# The MetaWrap2 row is named by its consolidator rather than by a release, because three
+# consolidators have been the `bin_refinement` default: the strict refiner up to 2.1.6 and the
+# refiner since 2.1.8, which is the row drawn here. The release is in the README caption.
 ARM_LABELS = {
-    "mw1": "MetaWrap1 1.3.0",
+    # "method", because this row is MetaWrap1's consolidation method run over the same bin sets as
+    # every other row and not the MetaWrap1 pipeline, which is a row of figure_2.py. Its release is
+    # in the README caption, where the column is wide enough to hold it.
+    "mw1": "MetaWrap1 method",
     "binette": "Binette",
     "magscot": "MAGScoT",
     "unitem": "UniteM",
     "dastool": "DAS Tool",
-    "cov": "MetaWrap2 2.1.8",
+    "cov": "MetaWrap2 refiner",
 }
 RUNS = [
     "mw2|70/10",
@@ -92,19 +100,20 @@ HQ_RUN = {
 }
 REAL_RUN = HQ_RUN
 
-# "cov" is the MetaWrap2 consolidation method that now ships as the default. It fills c-f, and it
-# carries a row with no cell in every other panel, because the measurement that panel draws does
-# not exist for it:
-#   - on the two real datasets of a and b its only comparators are the end-to-end runs of
-#     figure_2.py, not the fixed-bin-set arms drawn here. The two measurements disagree on the same
-#     tools (the strict method at 249 bins and 239 / 81 on the Hadza sample and 132 bins and
-#     123 / 60 on the faecal-transplant series, against 277 bins and 267 / 143 and 123 bins and
-#     115 / 61 here), because in the end-to-end runs each pipeline assembles for itself and the
-#     consolidator is not the only variable;
-#   - its chimera check is recorded on two datasets only, before dereplicating its own output and
-#     on those same end-to-end bin sets;
-#   - its cost is recorded by step rather than by arm and dataset, and 76% of those CPU-hours are
-#     GUNC rescoring for the report, which the method never calls.
+# "cov" is the MetaWrap2 consolidation method that now ships as the default. It fills d to g, and
+# it keeps a labelled blank in b, c, h and i, because the measurement those panels draw does not
+# exist for it over these bin sets:
+#   - on the two real datasets of b and c, the runs that exist for it read a different substrate.
+#     Their recorded input bin counts and candidate pool match the `deep` binning pass of an
+#     end-to-end project, where each dataset is binned from its own assembly, and not the three
+#     bin sets this figure holds constant. One consolidator over one pair of bin sets cannot give
+#     two pool sizes. Those runs also report a high-quality count and no near-complete count, and
+#     these panels draw a high-quality total with its near-complete subset inside it; a
+#     near-complete count may not be inferred from a high-quality one;
+#   - its cost over these bin sets was never recorded. The runs that do carry a per-dataset cost
+#     worked a candidate pool half the size of the pool the five drawn rows worked, so their cells
+#     would read as the method costing half as much as its rivals when half of the difference is
+#     the smaller substrate.
 # Filling those rows needs the method measured the way each panel measures, not a value copied from
 # a different comparison.
 
@@ -147,7 +156,6 @@ DATASET_LABELS = {
 # (clean high-quality MAGs, clean near-complete MAGs, final bins, final bins failing GUNC)
 COUNTS = {
     "hadza": {
-        "cov|70/10": (263, 154, 604, 89),
         "mw1|70/10": (230, 132, 251, 10),
         "mw1|90/5": (150, 114, 155, 5),
         "binette|70/10": (260, 155, 281, 19),
@@ -159,7 +167,6 @@ COUNTS = {
         "dastool|no target": (180, 118, 241, 16),
     },
     "fmt": {
-        "cov|70/10": (109, 63, 225, 59),
         "mw1|70/10": (99, 51, 114, 8),
         "mw1|90/5": (58, 45, 63, 5),
         "binette|70/10": (104, 62, 120, 16),
@@ -220,20 +227,19 @@ COUNTS = {
     },
 }
 
-# The shipped refiner has a cell in a and b, measured on the bin sets this figure holds constant
-# and not on the end-to-end sets of figure_2.py. Each run read the three binner output directories
-# of its dataset, and the candidate pool it built from them is 8,231 candidates from 1,918 input
-# bins on the Hadza sample and 3,543 from 799 on the faecal-transplant series, which ties the pool
-# to those bin sets. Version 2.1.8 at its default consolidator, -c 70 -x 10, --no-score-cache, on
-# CPU.
-#   hadza  604 bins, 263 clean HQ, 154 clean NC, 89 failing GUNC, 45.44 CPU-h, 15.07 GB peak
-#   fmt    225 bins, 109 clean HQ,  63 clean NC, 59 failing GUNC, 24.00 CPU-h, 15.00 GB peak
-# Not dereplicated, which is the instrument of these two panels. The same method measured on the
-# end-to-end runs of figure_2.py sits on a different substrate and must not be read against these
-# two cells.
+# The shipped refiner has no cell in b or c and keeps a labelled blank in both. The two cells this
+# figure carried until now, 604 bins with 263 clean high-quality MAGs on the Hadza sample and 225
+# with 109 on the faecal-transplant series, are withdrawn. A later campaign of the same method
+# records its substrate, which the table behind those two cells did not, and it reads neither this
+# figure's bin sets nor the same runs: 628 bins and 235 clean high-quality MAGs on the Hadza sample
+# and 226 and 106 on the faecal-transplant series, over a candidate pool that matches an end-to-end
+# project's `deep` binning pass. That campaign reports no near-complete count either, and these
+# panels draw a high-quality total with its near-complete subset inside it. What fills b and c is
+# the refiner run over the same three bin sets per dataset the other five rows consolidated,
+# reporting both tiers.
 
 # ---------------------------------------------------------------------------------------------
-# c-f: distinct genomes recovered, every arm through one gold standard
+# d to g: distinct genomes recovered, every arm through one gold standard
 # ---------------------------------------------------------------------------------------------
 # One AMBER 2.0.7 run per cohort, with every arm inside that one run. The count is distinct genomes
 # recovered, so a genome recovered twice counts once.
@@ -276,8 +282,8 @@ GOLD_ROWS = {
         ("magscot", 193, 181),
         ("binette", 193, 180),
         ("unitem", 196, 178),
-        ("dastool", 186, 172),
         ("mw1", 189, 178),
+        ("dastool", 186, 172),
     ],
     "cami2_oral": [
         ("cov", 322, 284),
@@ -296,15 +302,14 @@ GOLD_ROWS = {
         ("mw1", 251, 215),
     ],
 }
-#: Which rows a panel draws as open stubs is a property of the cohort, not of the figure. The
-#: strict method and MetaWrap1 are scored through this gold standard on CAMI3 toy only, so c draws
-#: seven bars and no stub while d, e and f draw five bars and keep those two rows as stubs.
+#: Which rows a panel draws as open stubs is a property of the cohort, not of the figure.
 #: gold_stubs below reads each cohort's own block, so an arm with a cell on one cohort and none on
 #: another draws a bar where it has one and a labelled stub where it does not, in the same row of
-#: the same fixed order in every panel. The strict method's >=90% / <=5% run is measured on CAMI3
-#: toy at 244 high-quality and 223 near-complete genomes and is not drawn: this figure draws one
-#: run per tool, the >=70% / <=10% run, and a second target of the same tool gets no row and no
-#: stub anywhere in it.
+#: the same fixed order in every panel. With MetaWrap1's three CAMI2 cells measured, no cohort has
+#: a stub and d to g each draw six bars. The mechanism stays, because it is the cohort's own block
+#: that decides and not this figure. The >=90% / <=5% run of each tool is measured and is not
+#: drawn: this figure draws one run per tool, the >=70% / <=10% run, and a second target of the
+#: same tool gets no row and no stub anywhere in it.
 
 
 def gold_stubs(ds):
@@ -316,17 +321,19 @@ def gold_stubs(ds):
 # ---------------------------------------------------------------------------------------------
 # h, i: what the consolidation step costs
 # ---------------------------------------------------------------------------------------------
-# The coverage method has no per-dataset cost of the consolidation step: its cost is recorded by
-# step rather than by arm and dataset, and 76% of those CPU-hours are GUNC rescoring for the report
-# rather than the method. Both panels and the memory column draw it as an open stub.
-# These are the >=70% / <=10% runs, from each run's own wall-clock, CPU-time and peak resident-set
-# records.
+# The refiner has no cost of the consolidation step over these bin sets, so both panels keep its
+# row as a labelled blank. The row drawn here until now came from three sources in one line and is
+# withdrawn: two of its cells have no provenance, two belong to a different arm, and two match no
+# table. A later campaign does carry a per-dataset cost for the method on all six datasets, 0.69 to
+# 2.44 wall hours and 12.50 to 40.28 CPU-hours, and those are measurements rather than estimates.
+# They are left out because consolidation cost is set by the size of the candidate pool, and that
+# campaign worked a pool of 4,261 on CAMI3 toy where the five rows these panels draw worked 8,348.
+# A cost cell belongs here only from a run over this figure's own bin sets.
+# These are the >=70% / <=10% runs, from each run's own wall-clock and CPU-time records.
 # This is the cost of the consolidation step alone. The binners and the assembly are shared by
 # every arm of a dataset and are not in these numbers.
-# Peak memory is the largest resident set size of the step, in GB (10^9 bytes).
 # Order throughout: hadza, fmt, cami3_toy, cami2_gi, cami2_oral, cami2_skin.
 WALL_HOURS = {
-    "cov": [2.15, 1.12, 3.50, 1.29, 2.42, 2.61],
     "mw1": [3.8672, 3.6313, 11.8353, 6.4732, 10.3242, 10.0773],
     "binette": [0.2626, 0.1520, 0.3089, 0.1309, 0.2641, 0.2803],
     "magscot": [0.2848, 0.0955, 0.6025, 0.1900, 0.2957, 0.2659],
@@ -334,24 +341,28 @@ WALL_HOURS = {
     "dastool": [0.1895, 0.0555, 0.6686, 0.1149, 0.2626, 0.2282],
 }
 CPU_HOURS = {
-    "cov": [45.44, 24.00, 70.37, 30.64, 51.56, 55.66],
     "mw1": [21.83, 18.48, 82.30, 48.61, 69.94, 72.86],
     "binette": [2.80, 1.38, 4.48, 2.21, 3.02, 3.15],
     "magscot": [2.24, 0.93, 5.34, 1.53, 2.30, 2.23],
     "unitem": [5.79, 2.64, 10.94, 4.70, 6.67, 6.87],
     "dastool": [2.32, 0.91, 6.03, 1.45, 2.55, 2.37],
 }
+# Peak memory of the consolidation step, drawn by no panel and kept here because it is the
+# companion of the two time quantities above and docs/benchmarks.md reports it. It is the largest
+# resident set size of the step, in GB (10^9 bytes), which misses the peaks inside the CheckM2 and
+# GUNC forks: on the runs where both instruments exist, the running maximum of the process tree's
+# anonymous memory is 4.0 to 4.9 times the resident-set figure. The two may not be mixed in one
+# column, and the resident-set figure is a floor rather than a working set, which is why no panel
+# of this figure draws memory.
 PEAK_GB = {
-    "cov": [15.07, 15.00, 15.62, 15.54, 15.38, 15.39],
     "mw1": [37.6, 37.2, 37.6, 37.1, 37.2, 37.1],
     "binette": [21.6, 16.9, 39.7, 17.0, 25.4, 26.4],
     "magscot": [3.3, 1.4, 6.0, 1.7, 2.2, 1.9],
     "unitem": [1.4, 0.6, 2.4, 1.1, 1.6, 1.7],
     "dastool": [1.7, 1.1, 3.3, 1.4, 1.9, 1.8],
 }
-# cost_by_arm.tsv marks these three MetaWrap2 cells cache_affected: 58% to 60% of the candidate
-# pool was scored fresh and the rest was already in the score cache, so their wall-clock hours and
-# CPU-hours are lower bounds on a cold cache. Drawn as open markers, never as gaps.
+# Cells that are lower bounds rather than measurements, drawn as an open marker. The set is empty
+# because every cell these panels now draw is a competing tool's cold run.
 COST_LOWER_BOUND = set()
 
 # ---------------------------------------------------------------------------------------------
@@ -432,7 +443,7 @@ SCHEM_H, SCHEM_GAP_H = 2.16, 0.26
 SCHEM_LEFT = 0.049
 ROW_GAP_H, BOTTOM_H = 0.10, 0.03
 #: Width in inches kept for a panel's own arm labels, left of the axes and in the grid's gutter.
-#: Set by the longest label, "MetaWrap2 2.1.8" at 6.5 pt bold, with MetaWrap1's beside it.
+#: Set by the longest label, "MetaWrap2 refiner" at 6.5 pt bold, with MetaWrap1's beside it.
 LABEL_W, GUTTER_PAD = 1.10, 0.07
 LEFT, RIGHT = LABEL_W / FIG_W, 0.996
 
@@ -510,9 +521,11 @@ def panel_algorithm(ax):
         1.1,
     ]
     split = 10
-    #: Who got what. M and C each reach into the other genome, S holds part of one genome, and
-    #: M and S overlap, M and C overlap, S and C do not: the overlap graph is the chain C-M-S.
-    bins = {"M": [0, 1, 2, 3, 4, 15], "S": [3, 4, 5, 6, 7, 8, 9], "C": [0, 1] + list(range(10, 18))}
+    #: Who got what. C reaches into the other genome and holds all but one contig of its own, M and
+    #: S each hold part of one genome, and M and S overlap, M and C overlap, S and C do not: the
+    #: overlap graph is the chain C-M-S. The overlaps are small enough that C clears the admission
+    #: rule of quadrant 4, which the printed share of new bases in that quadrant is read from.
+    bins = {"M": [0, 1, 2, 3, 4], "S": [3, 4, 5, 6, 7, 8, 9], "C": [0] + list(range(10, 17))}
 
     # The contig axis, used at identical x by quadrant 1 and quadrant 4.
     AX0, AX1, GAP = 0.106, 0.372, 0.0016
@@ -672,7 +685,7 @@ def panel_algorithm(ax):
         rail(yy, h=H1)
         blocks(bins[key], yy, fill=fill, edge=edge, h=H1)
         tag(yy, "%s  %s" % (name, key), colour=edge, h=H1)
-    note(0.020, 0.616, "No binner holds a whole genome; two reach into the other.")
+    note(0.020, 0.616, "No binner holds a whole genome, and one reaches into the other.")
 
     # The key for both contig axes, in the space between quadrant 1 and quadrant 4.
     key = [
@@ -875,7 +888,7 @@ def panel_algorithm(ax):
     rows = [
         ("M or S", sorted(set(bins["M"] + bins["S"])), True),
         ("C", bins["C"], True),
-        ("M not S", [0, 1, 2, 15], False),
+        ("M not S", [0, 1, 2], False),
         ("M or C", sorted(set(bins["M"] + bins["C"])), False),
     ]
     kept = set()
@@ -917,16 +930,15 @@ def panel_algorithm(ax):
             ax.plot([AX0, AX1], [y + H / 2.0] * 2, color=STRUCK, lw=0.6, zorder=6)
 
     # Under the last row, which kept bin holds which part of it: neither holds all of it.
-    for span, text in (((0, 4), "all in M or S"), ((10, 17), "all in C")):
+    for span, text in (((0, 4), "all in M or S"), ((10, 16), "all in C")):
         x0, x1 = pos[span[0]][0], pos[span[1]][0] + pos[span[1]][1]
         ax.plot([x0, x0, x1, x1], [0.190, 0.184, 0.184, 0.190], color=WASH_INK, lw=0.5, zorder=5)
         note((x0 + x1) / 2.0, 0.180, text, size=4.6, colour=WASH_INK, ha="center")
     note(
         0.020,
         0.130,
-        "Kept only while over a fifth of its bases are new. M or C lies inside "
-        "M or S and C together,\nthough against either alone most of it looks new: "
-        "what a pairwise check cannot see.",
+        "Kept only while at most a fifth of its bases are already held by a bin kept before it.\n"
+        "M or C brings nothing: M or S and C hold every base of it between them.",
     )
 
 
@@ -1134,12 +1146,17 @@ ROW_KEYS = [key for group in ROW_GROUPS for key in group]
 def dataset_panel(ax, renderer, ds, ylabels):
     """One real dataset: clean MAGs of each tool, CheckM2 and GUNC joined per bin.
 
-    The default has no cell on these bin sets and is the panel's open stub; every other row is
+    The refiner has no run over these bin sets and is the panel's open stub; every other row is
     that tool's own main arm of this comparison.
     """
-    rows = {arm: COUNTS[ds][REAL_RUN[arm]][:2] for arm in ROW_KEYS if arm in REAL_RUN}
+    rows = {
+        arm: (COUNTS[ds][REAL_RUN[arm]][:2] if REAL_RUN[arm] in COUNTS[ds] else None)
+        for arm in ROW_KEYS
+        if arm in REAL_RUN
+    }
+    drawn = [v for v in rows.values() if v is not None]
     ypos = row_positions(ROW_GROUPS)
-    truncated_axis(ax, min(v[1] for v in rows.values()), max(v[0] for v in rows.values()))
+    truncated_axis(ax, min(v[1] for v in drawn), max(v[0] for v in drawn))
     two_tier_rows(ax, renderer, rows, ROW_GROUPS, ypos)
     row_axis(ax, ROW_KEYS, ypos, ylabels)
     ax.set_title(DATASET_LABELS[ds], loc="left", pad=3)
@@ -1149,10 +1166,10 @@ def dataset_panel(ax, renderer, ds, ylabels):
 def gold_panel(ax, renderer, ds, ylabels):
     """One cohort: distinct genomes each arm recovered, one AMBER run against one gold standard.
 
-    Which rows are stubs is the cohort's own: CAMI3 toy has the strict method and MetaWrap1
-    through this gold standard and draws every row as a bar, while the three CAMI2 cohorts have
-    neither and keep both rows as open stubs. Each row sits in the same place of the fixed order
-    whichever it is, so a reader reads down a row across the four panels.
+    Which rows are stubs is the cohort's own, read from its block of the gold-standard table.
+    Every arm is scored on all four cohorts, so these four panels draw six bars each. Each row
+    sits in the same place of the fixed order, so a reader reads down a row across the four
+    panels.
     """
     rows = {key: (hq, nc) for key, hq, nc in GOLD_ROWS[ds]}
     # every key of the cohort's block is a row of the fixed order, and what is left is its stubs
@@ -1175,9 +1192,8 @@ def arm_rows(ax, ylabels):
 def cost_panel(ax, table, fmt, xlim, ticks, xlabel, title, ylabels, memory=False):
     """One cost quantity of the consolidation step, one point per dataset and arm.
 
-    Open markers are the three MetaWrap2 cells of COST_LOWER_BOUND, lower bounds rather than
-    gaps. Peak memory rides along as a text column outside the axes, never as a second series.
-    The default's row, and its cell of the memory column, are open stubs.
+    Open markers are the cells of COST_LOWER_BOUND, lower bounds rather than gaps. The refiner's
+    row is an open stub, having no run over these bin sets to cost.
     """
     ax.set_xscale("log")
     ax.set_xlim(*xlim)

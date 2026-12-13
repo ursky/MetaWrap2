@@ -486,3 +486,31 @@ def test_every_genome_failing_fails_the_step(tmp_path, monkeypatch, capsys):
         )
     assert stopped.value.code == 1
     assert "no eggNOG-mapper output was produced" in _said(capsys)
+
+
+def test_a_truncated_annotation_file_is_refused_rather_than_read_as_complete(tmp_path):
+    """A row with fewer fields than the header means a truncated file, not a sparse row.
+
+    The header already pins the column count, so a short row is a killed emapper or a full disk.
+    Skipping it gave the genome a partial annotation table that the run reported as complete.
+    """
+    path = tmp_path / "x.emapper.annotations"
+    header = "#" + "\t".join(eggnog.ANNOTATION_COLUMNS) + "\n"
+    path.write_text(header + "gene_1\tseed\t1e-50\n")
+    with pytest.raises(eggnog.AnnotationFormatError) as caught:
+        eggnog.parse_annotations(str(path), "genome")
+    assert "truncated" in str(caught.value)
+
+
+def test_a_crlf_header_is_still_recognised(tmp_path):
+    """A file with Windows line endings is read, not rejected as not-emapper output.
+
+    `rstrip("\\n")` left a trailing carriage return on the last column name, so the whole header
+    failed to match and the genome's annotations were refused.
+    """
+    path = tmp_path / "x.emapper.annotations"
+    header = "#" + "\t".join(eggnog.ANNOTATION_COLUMNS) + "\r\n"
+    row = "\t".join(["gene_1"] + ["-"] * (len(eggnog.ANNOTATION_COLUMNS) - 1)) + "\r\n"
+    path.write_text(header + row)
+    rows = eggnog.parse_annotations(str(path), "genome")
+    assert [r.gene for r in rows] == ["gene_1"]

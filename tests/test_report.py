@@ -222,7 +222,7 @@ def test_assembly_numbers_are_quasts_own_rows_and_not_its_length_cuts(tmp_path, 
     shown.
     """
     ((name, metrics),) = R.assembly_stats([_run(tmp_path, "ASSEMBLY")])
-    assert name == "final_assembly"
+    assert name == os.path.join("run", "ASSEMBLY")
     assert metrics["N50"] == "4083" and metrics["Total length"] == "55479790"
     R.build_report([_run(tmp_path, "ASSEMBLY")], str(tmp_path / "r.pdf"))
     body = "\n".join(_page(pages, "Assembly")[1])
@@ -328,6 +328,134 @@ def test_the_abundance_heatmap_quant_bins_already_drew_is_embedded(tmp_path, pag
     sunburst.draw_from_krona_text(os.path.join(root, "QUANT", "unused.txt"), heatmap)
     R.build_report([root], str(tmp_path / "r.pdf"))
     assert _page(pages, "Abundance heatmap")[1] == [(heatmap, "")]
+
+
+def test_the_marker_the_report_reads_is_the_one_the_modules_write():
+    """The name is duplicated so the report does not import every module's dependencies."""
+    from metawrap2.modules import _common
+
+    assert R.INCOMPLETE_MARKER == _common.INCOMPLETE_MARKER
+
+
+def test_a_module_that_stopped_early_is_not_listed_as_a_clean_run(tmp_path, pages):
+    """run_config.json is written from a finally, so a crashed module left a complete record.
+
+    The outcome is the RUN_INCOMPLETE marker beside it, which the report never read: the summary
+    page could not distinguish "ran" from "ran and crashed", which is the distinction the "what
+    was not run" page claims to make.
+    """
+    root = _run(tmp_path, "REFINEMENT")
+    marker = os.path.join(root, "REFINEMENT", R.INCOMPLETE_MARKER)
+    Path(marker).write_text(
+        "metawrap2 bin_refinement stopped before finishing (failed) at now.\n"
+        "Step: checkm\nLast finished step: binning\nReason: checkm2 ran out of memory\n"
+    )
+    R.build_report([root], str(tmp_path / "r.pdf"))
+    _title, lines, footer = pages[0]
+    body = "\n".join(lines)
+    assert R.STOPPED_OUTCOME in body
+    assert R.INCOMPLETE_MARKER in footer
+    appendix = "\n".join(_page(pages, "Appendix: provenance")[1])
+    assert "checkm2 ran out of memory" in appendix
+
+
+def test_a_module_that_finished_is_marked_completed(tmp_path, pages):
+    """No marker means the run removed it on the way out, so the outcome column says completed."""
+    R.build_report([_run(tmp_path, "REFINEMENT")], str(tmp_path / "r.pdf"))
+    body = "\n".join(pages[0][1])
+    assert R.COMPLETED_OUTCOME in body and R.STOPPED_OUTCOME not in body
+    assert R.INCOMPLETE_MARKER not in pages[0][2]
+
+
+def test_each_assembly_row_names_the_directory_it_came_from(tmp_path, pages):
+    """QUAST names its column after the input FASTA, and every assembly is final_assembly.fasta.
+
+    A grouped study's rows were therefore all labelled final_assembly, with no column saying which
+    group held the 2.1 Mb N50.
+    """
+    root = str(tmp_path / "study")
+    for group in ("G00", "G01"):
+        shutil.copytree(os.path.join(FIXTURES, "ASSEMBLY"), os.path.join(root, group, "ASSEMBLY"))
+    names = [name for name, _metrics in R.assembly_stats([root])]
+    assert names == [
+        os.path.join("study", "G00", "ASSEMBLY"),
+        os.path.join("study", "G01", "ASSEMBLY"),
+    ]
+    assert len(set(names)) == len(names)
+
+
+def test_two_krona_inputs_of_one_name_get_a_png_and_a_page_each(tmp_path, pages):
+    """pathways run twice over per-sample bin sets writes the same krona file name twice.
+
+    Both wheels were drawn to one basename in the shared work directory, so the second overwrote
+    the first and a page showed the other bin set's figure under this one's caption.
+    """
+    root = str(tmp_path / "study")
+    for run_name in ("sampleA", "sampleB"):
+        shutil.copytree(
+            os.path.join(FIXTURES, "PATHWAYS"), os.path.join(root, run_name, "PATHWAYS")
+        )
+    drawn: list = []
+    original = R._sunburst.draw_from_krona_text
+
+    def record(krona_txt, out_png):
+        drawn.append((krona_txt, out_png))
+        return original(krona_txt, out_png)
+
+    R._sunburst.draw_from_krona_text = record
+    try:
+        R.build_report([root], str(tmp_path / "r.pdf"))
+    finally:
+        R._sunburst.draw_from_krona_text = original
+    pngs = [out for _source, out in drawn]
+    assert len(pngs) == len(set(pngs)), pngs
+    wheels = [entry for entry in pages if entry[0].startswith("Function:")]
+    assert len(wheels) == 2
+    captions = sorted(entry[2] for entry in wheels)
+    assert "sampleA" in captions[0] and "sampleB" in captions[1]
+
+
+def test_a_mate_whose_fastqc_zip_was_unpacked_is_counted_once(tmp_path):
+    """FastQC writes the HTML and the zip, and unpacking the zip in place doubled that mate."""
+    report_dir = tmp_path / "post-QC_report"
+    report_dir.mkdir()
+    for mate in (1, 2):
+        (report_dir / ("reads_%d_fastqc.html" % mate)).write_text(
+            "<td>Total Sequences</td><td>1000</td>"
+        )
+    assert R._fastqc_total(str(report_dir)) == 2000
+    unpacked = report_dir / "reads_1_fastqc"
+    unpacked.mkdir()
+    (unpacked / "fastqc_data.txt").write_text("Total Sequences\t1000\n")
+    assert R._fastqc_total(str(report_dir)) == 2000
+
+
+def test_a_breakdown_longer_than_the_page_says_what_it_left_out(tmp_path, pages):
+    """The listed counts add up to the row count above them, so a dropped tail is not silent."""
+    root = tmp_path / "run" / "AMR"
+    root.mkdir(parents=True)
+    rows = ["gene\tclass"] + ["g%d\tclass%02d" % (i, i) for i in range(R.BREAKDOWN_VALUES + 3)]
+    (root / "amr.tsv").write_text("\n".join(rows) + "\n")
+    (root / "virulence.tsv").write_text("gene\n")
+    R.build_report([str(tmp_path / "run")], str(tmp_path / "r.pdf"))
+    body = "\n".join(_page(pages, "Resistance and virulence")[1])
+    assert "3 more class value(s)" in body
+
+
+def test_the_heatmap_caption_says_the_cells_are_not_the_tables_units(tmp_path, pages):
+    """The table is the quantifier's own unit; the heatmap is CPM then log, with no note of it."""
+    root = _run(tmp_path, "QUANT")
+    heatmap = os.path.join(root, "QUANT", R.ABUNDANCE_HEATMAP)
+    shutil.copyfile(
+        os.path.join(FIXTURES, "PATHWAYS", "hierarchy", "krona", "genome.bin_001.all.txt"),
+        os.path.join(root, "QUANT", "unused.txt"),
+    )
+    from metawrap2 import sunburst
+
+    sunburst.draw_from_krona_text(os.path.join(root, "QUANT", "unused.txt"), heatmap)
+    R.build_report([root], str(tmp_path / "r.pdf"))
+    caption = _page(pages, "Abundance heatmap")[2]
+    assert "counts per million" in caption and "log" in caption
 
 
 def test_a_module_that_ran_and_found_nothing_is_not_reported_as_absent(tmp_path, pages):

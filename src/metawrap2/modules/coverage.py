@@ -26,6 +26,7 @@ import argparse
 import os
 from typing import Dict, Iterable, List, NamedTuple, Optional, Sequence, Tuple
 
+from .. import cleanup as _cleanup
 from .. import depth as _depth
 from ..aligners import ALIGNERS, DEFAULT_ALIGNER, INDEX_SUFFIXES
 from ..cliformat import make_parser, percent
@@ -182,6 +183,14 @@ def _parse_args(argv: List[str]) -> argparse.Namespace:
         action="store_true",
         help="keep the concatenated catalogue and its aligner index (the size of all the "
         "assemblies together; discarded by default once the tables are written)",
+    )
+    _cleanup.add_cleanup_arg(
+        p,
+        "the catalogue-wide depth table (%s, contigs by samples, hundreds of MB on a large "
+        "cohort), which nothing reads once it has been split" % CATALOGUE_DEPTH,
+        kept="The per-assembly slices under %s/ are the outputs and stay, as do the split BAMs; "
+        "the catalogue BAMs and the catalogue itself already go unless --keep-bams or "
+        "--keep-catalogue says otherwise." % DEPTH_DIR,
     )
     p.add_argument(
         "--min-identity",
@@ -356,14 +365,14 @@ def split_depth_table(
                 # Held open for the whole pass, so the catalogue table is read once.
                 handles[label] = open(path, "w")  # noqa: SIM115
                 handles[label].write(header)
-            unknown = set()
+            unknown: Dict[str, int] = {}
             for line in fh:
                 if not line.strip():
                     continue
                 name, tab, rest = line.partition("\t")
                 label, contig = split_catalogue_name(name, separator)
                 if label not in handles:
-                    unknown.add(label)
+                    unknown[label] = unknown.get(label, 0) + 1
                     continue
                 handles[label].write(contig + tab + rest)
                 written[label] += 1
@@ -373,9 +382,11 @@ def split_depth_table(
     if unknown:
         # Not fatal: a reused catalogue can hold more than this run's assemblies. The usual cause
         # is a label typo, which shows up as a short slice.
+        # Counted per label, not as a label count: the warning exists to make a label typo
+        # visible, and reporting the number of labels understated a 300,000-contig loss as "2".
         warning(
             "%d contig(s) in %s carry a label this run does not know (%s) and were not written to "
-            "any slice" % (sum(1 for _ in unknown), table, ", ".join(sorted(unknown)[:5]) or "none")
+            "any slice" % (sum(unknown.values()), table, ", ".join(sorted(unknown)[:5]) or "none")
         )
     empty = [label for label, rows in written.items() if not rows]
     if empty:
@@ -426,11 +437,11 @@ def sketch_reads(
         else collect_read_pairs(list(reads))
     )
     names = [entry[0] for entry in sets]
-    sketches = [os.path.join(sketch_dir, "%s.paired.bcsp" % name) for name in names]
+    # fairy names single-end and paired sketches differently, and the coverage call takes the
+    # sketch paths, so each case needs its own suffix.
+    suffix = ".single.bcsp" if (single_end or interleaved) else ".paired.bcsp"
+    sketches = [os.path.join(sketch_dir, name + suffix) for name in names]
     if single_end or interleaved:
-        # fairy names single-end and paired sketches differently, and the coverage call takes the
-        # sketch paths, so each case needs its own suffix.
-        sketches = [os.path.join(sketch_dir, "%s.single.bcsp" % name) for name in names]
         command = fill_command(
             FAIRY_SKETCH_SINGLE,
             reads=quoted_words([entry[1] for entry in sets]),
@@ -670,6 +681,37 @@ def _deprefix_kept_bams(
     _index_kept_bams(bams, threads, env)
 
 
+def cleanup_targets(output: str) -> List[str]:
+    """What ``--cleanup`` removes here: the catalogue-wide depth table, and nothing else.
+
+    One file, because everything else this module writes is either an output or already discarded.
+    The table holds every contig of every assembly against every sample, and
+    :func:`split_depth_table` has written each assembly's slice by the time this runs; the slices
+    are what the binning steps read with ``--depth``, and the study driver declares them as this
+    step's outputs. The split BAMs of ``--split-bams`` are declared outputs too, so they are not a
+    cleanup matter whatever they cost. The catalogue BAMs, the catalogue and its index go by
+    default already, and ``--keep-bams`` and ``--keep-catalogue`` decide those: the narrower
+    request wins, as in `binning`.
+    """
+    return [os.path.join(output, CATALOGUE_DEPTH)]
+
+
+def _cleanup_catalogue_table(args, assemblies: Sequence[Assembly], ckpt) -> None:
+    """Remove the catalogue-wide table once the slices are written (``--cleanup``).
+
+    The marker of the stage that built it is cleared with it, as `assembly` clears `filter_reads`
+    with the filtered pair, so a later ``--resume`` measures depth again instead of reaching the
+    split with no table to split.
+    """
+    announcement("REMOVING THE CATALOGUE-WIDE DEPTH TABLE")
+    table = os.path.join(args.output, CATALOGUE_DEPTH)
+    existed = os.path.isfile(table)
+    cleaner = _cleanup.Cleaner(args.output, keep=[a.path for a in assemblies] + list(args.reads))
+    cleaner.remove(cleanup_targets(args.output), "the catalogue-wide depth table")
+    if existed and not os.path.isfile(table):
+        ckpt.clear("fairy_depth_table" if args.coverage == "fairy" else "depth_table")
+
+
 def _sketches(sketch_dir: str) -> List[str]:
     """The sketches a previous run left behind, for a --resume that skips the sketching stage."""
     return [os.path.join(sketch_dir, f) for f in sorted(listdir(sketch_dir)) if f.endswith(".bcsp")]
@@ -805,12 +847,16 @@ def main(argv: List[str]) -> int:
                 # the binning run that reads the slice filters, so a later run can use a lower
                 # threshold. See metawrap2.depth for the algorithm.
                 bams = sorted(_bams(work))
+                # -t and -m are this run's whole budget, already capped by [limits], and the stage
+                # divides them between the BAMs it measures at once: a cohort's BAMs are measured
+                # in parallel and the budget is what says how many at a time.
                 _depth.write_depth_table(
                     bams,
                     depth_table,
                     samples=[os.path.splitext(os.path.basename(b))[0] for b in bams],
                     env=env,
                     threads=args.threads,
+                    memory_gb=args.memory,
                     percent_identity=args.min_identity,
                 )
                 ckpt.done("depth_table")
@@ -883,6 +929,9 @@ def main(argv: List[str]) -> int:
             for path in [catalogue] + [catalogue + suffix for suffix in INDEX_SUFFIXES]:
                 fs_remove(path)
             comm("removed the catalogue and its index (pass --keep-catalogue to keep them)")
+        # Last, and after --split-bams, so everything that reads the catalogue table has read it.
+        if args.cleanup:
+            _cleanup_catalogue_table(args, assemblies, ckpt)
 
         announcement("COVERAGE PIPELINE FINISHED SUCCESSFULLY!!!")
         comm("bin each sample with its own slice:")

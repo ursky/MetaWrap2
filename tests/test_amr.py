@@ -214,3 +214,63 @@ def test_rgi_output_parses_into_the_same_calls_as_amrfinder():
 
 
 # ── backend agreement ────────────────────────────────────────────────────────────────────────
+
+
+# ── clusters and the end-of-run summary ───────────────────────────────────────────────────────
+
+
+def test_a_cluster_spans_its_furthest_end_not_its_last_starting_gene():
+    """The cluster's end comes from every call in it.
+
+    Sorted by start, a short call nested inside a long one is last, so taking the end from the
+    last element reported a 1,501 bp span for a cluster that spans 8,001 bp. AMRFinderPlus does
+    this whenever it reports a gene and an internal point-mutation model on the same locus.
+    """
+    long_call = _call(symbol="gyrA", start=1000, end=9000)
+    nested = _call(symbol="gyrA_point", start=2000, end=2500)
+
+    (group,) = amr.cluster_calls([nested, long_call])
+    assert len(group) == 2
+    assert amr.cluster_span(group) == (1000, 9000)
+
+
+def test_an_overlapping_call_does_not_split_a_cluster():
+    """The gap is measured from the furthest end reached, so nested calls stay in one cluster."""
+    groups = amr.cluster_calls(
+        [
+            _call(symbol="a", start=1000, end=9000),
+            _call(symbol="b", start=2000, end=2500),
+            _call(symbol="c", start=9500, end=9800),
+        ],
+        max_gap=1000,
+    )
+    assert [len(group) for group in groups] == [3]
+
+
+def test_the_contig_end_count_uses_the_window_the_table_was_written_with():
+    """summarise counts at --mobility-window, the same distance every row's context used.
+
+    Counting at the module default instead made the headline number disagree with the context
+    column, overstating how edge-affected the call set is.
+    """
+    near_the_edge = _call(start=2000, end=2500, contig_length=5000)
+    assert near_the_edge.distance_to_contig_end == 1999
+
+    assert amr.summarise([near_the_edge], window=1000)["within_window_of_contig_end"] == 0
+    assert amr.summarise([near_the_edge], window=10_000)["within_window_of_contig_end"] == 1
+    # The default is still the module constant, for callers that have no flag.
+    assert amr.summarise([near_the_edge])["within_window_of_contig_end"] == 1
+
+
+def test_skipping_amrfinder_without_rgi_is_refused(tmp_path):
+    """`--skip-amrfinder` with no other backend is an error, not a resistome of nothing.
+
+    No backend ran, so amr.tsv, virulence.tsv and amr_clusters.tsv were written with headers only
+    and the module announced success, which reads as a genome with no resistance genes.
+    """
+    from metawrap2.modules import amr as amr_module
+
+    assembly = tmp_path / "assembly.fasta"
+    assembly.write_text(">c1\nACGT\n")
+    with pytest.raises(SystemExit):
+        amr_module.main(["-a", str(assembly), "-o", str(tmp_path / "out"), "--skip-amrfinder"])

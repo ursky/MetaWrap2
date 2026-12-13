@@ -470,3 +470,21 @@ def test_a_version_that_cannot_be_read_stops_the_comparison_before_it_starts(tmp
             str(tmp_path / "work"),
             say=lambda _m: None,
         )
+
+
+def test_two_bins_publishing_under_one_name_are_refused_with_both_paths(tmp_path):
+    """Two source bins whose labels collide get the runner's own error, not a bare OSError.
+
+    `bin_label` drops the extension, so ``bin.1.fa`` and ``bin.1.fasta`` publish under one name.
+    `run_comparison` records a RunnerError against the arm and carries on with the rest; an
+    OSError from the symlink bypassed that.
+    """
+    arm = tmp_path / "mw1"
+    source = arm / "external" / "out" / "final_bins"
+    source.mkdir(parents=True)
+    (source / "bin.1.fa").write_text(">c1\nACGT\n")
+    (source / "bin.1.fasta").write_text(">c2\nACGT\n")
+    with pytest.raises(runner_mod.RunnerError) as caught:
+        runner_mod.publish_external_bins(_external_variant(), str(arm))
+    message = str(caught.value)
+    assert "same name" in message and "bin.1.fasta" in message

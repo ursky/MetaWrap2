@@ -85,10 +85,11 @@ def test_score_labels_a_per_sample_module_by_its_sample_directories(tmp_path, ca
     # One row per sample, covering both mates.
     assert len(kept) == 2
     assert all(r.value == 2.0 for r in kept)
-    # Two reads and half a CPU-hour per sample: four reads and one CPU-hour in total.
-    (line,) = [ln for ln in out.splitlines() if "reads_kept" in ln and "fastp" in ln]
+    # Two reads and half a CPU-hour per sample: four reads and one CPU-hour in total, over the two
+    # samples the last column reports.
+    (line,) = [ln for ln in out.splitlines() if ln.split()[:2] == ["fastp", "reads_kept"]]
     # fastp is the default, so the line also carries the incumbent marker.
-    assert line.split()[:4] == ["fastp", "reads_kept", "4", "1"]
+    assert line.split()[:5] == ["fastp", "reads_kept", "4", "1", "2"]
 
 
 @pytest.mark.conda_envs
@@ -252,3 +253,40 @@ def test_score_caches_and_reuses_scores_per_scorer(tmp_path, monkeypatch):
         "metabat2_bins.checkm_scores.checkm2.json",
         "metabat2_bins.checkm_scores.checkm1.json",
     ]
+
+
+def test_a_native_checkm_report_is_attributed_to_the_bin_set_it_describes(tmp_path):
+    """Two native CheckM reports under one variant are recorded per bin set, not under one name.
+
+    CheckM writes into ``<bin set>.checkm/``. Recording both reports under the plain metric name
+    put them under one key, and the ranker keeps the last row, so the variant's headline MAG count
+    became whichever set ``os.walk`` reached last rather than the ranked one.
+    """
+    for name, bins in (
+        ("metabat2_bins", [("bin_001", 95, 1), ("bin_002", 80, 2)]),
+        ("maxbin2_bins", [("bin_001", 72, 4)]),
+    ):
+        report = tmp_path / (name + ".checkm")
+        report.mkdir()
+        with open(report / "quality_report.tsv", "w") as fh:
+            fh.write("Name\tCompleteness\tContamination\n")
+            fh.writelines("%s\t%d\t%d\n" % row for row in bins)
+
+    rows = cmd._collect_scores(
+        "tiny", "binner_set", "v", str(tmp_path), ranked_bin_set="metabat2_bins"
+    )
+    by_metric = {r.metric: r.value for r in rows}
+    assert by_metric["bins_high_quality"] == 2.0
+    assert by_metric["bins_high_quality__maxbin2_bins"] == 1.0
+    ranked = scoring.value_against_cost(
+        rows + [scoring.Row("tiny", "binner_set", "v", "cpu_hours", 2.0)], "bins_high_quality"
+    )
+    assert ranked[0].value == 2.0
+
+
+def test_a_native_report_in_the_variants_own_directory_stays_the_variants_figure(tmp_path):
+    """A report that names no bin set keeps the plain metric name, as it did before."""
+    with open(tmp_path / "quality_report.tsv", "w") as fh:
+        fh.write("Name\tCompleteness\tContamination\nbin_001\t95\t1\n")
+    rows = cmd._collect_scores("tiny", "binner_set", "v", str(tmp_path))
+    assert "bins_high_quality" in {r.metric for r in rows}

@@ -33,7 +33,11 @@ OK, MISSING, INCOMPLETE = "OK", "MISSING", "INCOMPLETE"
 #:
 #: ``required`` files must all be present. ``any_of`` is satisfied by one match, for databases
 #: whose filenames vary by build (the BLAST database's name is configurable; bmtagger's index is
-#: named after the host genome). A key absent from this table is only checked for existence.
+#: named after the host genome). A key absent from this table is checked for existence, and for a
+#: directory that is not empty.
+#:
+#: A spec also says what the database's key file is called, which is how `describe` accepts a
+#: configured value that names the file instead of its directory.
 DB_CONTENTS: Dict[str, Dict[str, Sequence[str]]] = {
     "KRAKEN2_DB": {
         "required": ("hash.k2d", "opts.k2d", "taxo.k2d"),
@@ -54,8 +58,12 @@ DB_CONTENTS: Dict[str, Dict[str, Sequence[str]]] = {
     },
     "BLASTDB": {
         "required": (),
-        # A BLAST database is a set of numbered volumes; any one .nin/.nal proves it was built.
-        "any_of": ("*.nin", "*.nal", "*.nsq"),
+        # A BLAST database is a set of numbered volumes, and an alias file (.nal/.nvl) stands in
+        # for a whole set. `.nin` is not accepted on its own: a download interrupted between
+        # volume files leaves one, and blastn then fails on the missing `.nsq`. The authority is
+        # `blastdb.find`, which also knows the configurable database name; this spec only sees
+        # the directory.
+        "any_of": ("*.nal", "*.nvl", "*.nsq"),
     },
     "GTDBTK_DATA_PATH": {
         "required": (),
@@ -64,6 +72,42 @@ DB_CONTENTS: Dict[str, Dict[str, Sequence[str]]] = {
     "BAKTA_DB": {
         "required": (),
         "any_of": ("bakta.db", "version.json"),
+    },
+    # The keys below have a spec so that a directory an interrupted install left half-populated
+    # is reported INCOMPLETE. Without one, `doctor` and `run`'s preflight passed an empty
+    # EGGNOG_DB or a KOFAM_DB holding only ko_list.gz, and the module then failed mid-run.
+    "PFAM_DB": {
+        "required": (),
+        # annotate takes either the gzipped or the unpacked HMMs.
+        "any_of": ("Pfam-A.hmm", "Pfam-A.hmm.gz"),
+    },
+    "CARD_DB": {
+        "required": ("card.json",),
+        "any_of": (),
+    },
+    "KOFAM_DB": {
+        "required": (),
+        # KOfam's tarball unpacks to profiles/, sometimes with the .hmm files one level up.
+        "any_of": ("profiles", "*.hmm"),
+    },
+    "DBCAN_DB": {
+        "required": ("dbCAN.hmm",),
+        "any_of": (),
+    },
+    "EGGNOG_DB": {
+        # Both files emapper opens, so a download interrupted between them is INCOMPLETE.
+        "required": ("eggnog.db", "eggnog_proteins.dmnd"),
+        "any_of": (),
+    },
+    "KEGG_BRITE": {
+        "required": ("ko_hierarchy.tsv.gz",),
+        "any_of": (),
+    },
+    "BRACKEN_DB": {
+        "required": (),
+        # One distribution per read length, named databaseNmers.kmer_distrib. Usually the Kraken2
+        # directory, which the pre-built standard download ships these in.
+        "any_of": ("*.kmer_distrib",),
     },
 }
 
@@ -78,6 +122,25 @@ def _matches(directory: str, pattern: str) -> List[str]:
         suffix = pattern[1:]
         return [n for n in names if n.endswith(suffix)]
     return [n for n in names if n == pattern]
+
+
+def _is_key_file(path: str, key: str) -> bool:
+    """Is *path* one of the files this database's spec names, rather than its directory?
+
+    True only for a file that exists and whose name the spec for *key* lists, so a path that is
+    neither a directory nor a recognised key file is still reported missing.
+    """
+    spec = DB_CONTENTS.get(key)
+    if spec is None or not os.path.isfile(path):
+        return False
+    name = os.path.basename(path)
+    for pattern in tuple(spec["required"]) + tuple(spec["any_of"]):
+        if pattern.startswith("*."):
+            if name.endswith(pattern[1:]):
+                return True
+        elif name == pattern:
+            return True
+    return False
 
 
 def key_files(path: str, key: str) -> List[str]:
@@ -163,17 +226,30 @@ def describe(path: str, key: str) -> Dict[str, Any]:
             entry["key_file_bytes"] = 0
         return entry
     if not os.path.isdir(path):
-        entry["status"] = MISSING
-        entry["problem"] = "not a directory"
-        return entry
+        if not _is_key_file(path, key):
+            entry["status"] = MISSING
+            entry["problem"] = "not a directory"
+            return entry
+        # `install-db` records the key file for pfam and card, and those modules take either the
+        # file or the directory holding it. Insisting on a directory made `check`, `doctor` and
+        # `run`'s preflight call a correctly installed database missing and abort the study,
+        # while `config.check_databases` (which only asks whether the path exists) called it
+        # present. The contents are described from the directory the file sits in; the reported
+        # path stays the configured one.
+        path = os.path.dirname(path) or "."
+    contents = key_files(path, key)
     absent = missing_files(path, key)
+    if not absent and key not in DB_CONTENTS and not contents:
+        # No spec to check against and nothing in the directory. `missing_files` has nothing to
+        # report for these keys, so an empty directory left by an interrupted install read as OK.
+        absent = ["its contents; the directory is empty"]
     entry["status"] = INCOMPLETE if absent else OK
     if absent:
         entry["missing"] = absent
-    entry["files"] = len(key_files(path, key))
+    entry["files"] = len(contents)
     entry["fingerprint"] = fingerprint(path, key)
     total = 0
-    for full in key_files(path, key):
+    for full in contents:
         try:
             total += os.path.getsize(full)
         except OSError:
@@ -229,12 +305,25 @@ def install_name(key: str) -> Optional[str]:
     return None
 
 
+#: What to do about a needed key that no `install-db` name installs. Only BRACKEN_DB is in this
+#: position, and "set it under [databases]" on its own left the user with nowhere to get the
+#: files: Bracken's distributions are written into the Kraken2 database directory, which is
+#: where the key usually points.
+_NO_INSTALLER_HINTS: Dict[str, str] = {
+    "BRACKEN_DB": (
+        "point it at the Kraken2 database directory (the pre-built k2_standard download ships "
+        "the distributions for 50 to 300 bp), or build them with `bracken-build`, then set it "
+        "under [databases] in metawrap2.toml"
+    ),
+}
+
+
 def install_hint(key: str) -> str:
     """How to get *key*: the install-db command, or where to set it."""
     name = install_name(key)
     if name:
         return "install with 'metawrap2 install-db %s'" % name
-    return "set it under [databases] in metawrap2.toml"
+    return _NO_INSTALLER_HINTS.get(key, "set it under [databases] in metawrap2.toml")
 
 
 def is_optional(need: DbNeed) -> bool:

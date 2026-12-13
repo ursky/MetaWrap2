@@ -120,7 +120,11 @@ def _as_float(value: str) -> Optional[float]:
         return None
 
 
-#: AMRFinderPlus' column names, as of 4.x. A missing contig column raises KeyError at parse time.
+#: AMRFinderPlus' column names, as of 4.x. Every one of them is required at parse time: 4.0
+#: renamed four of them (``Gene symbol`` to ``Element symbol``, ``Sequence name`` to
+#: ``Element name``, ``Element type``/``Element subtype`` to ``Type``/``Subtype``), and reading a
+#: renamed column with ``row.get`` gave every call an empty symbol and type, which the summary
+#: then reported as "0 AMR, 0 stress, 0 virulence" beside a table full of rows.
 AMRFINDER_COLUMNS = {
     "contig": "Contig id",
     "start": "Start",
@@ -153,10 +157,21 @@ def parse_amrfinder(
     calls: List[ArgCall] = []
     with open(path) as fh:
         reader = csv.DictReader(fh, delimiter="\t")
-        if reader.fieldnames and AMRFINDER_COLUMNS["contig"] not in reader.fieldnames:
+        missing = [
+            column
+            for column in AMRFINDER_COLUMNS.values()
+            if column not in (reader.fieldnames or ())
+        ]
+        if missing:
             raise KeyError(
-                "%s does not look like an AMRFinderPlus report: no %r column"
-                % (path, AMRFINDER_COLUMNS["contig"])
+                "%s does not look like an AMRFinderPlus report: no %s column(s). Found %r. "
+                "AMRFinderPlus renamed columns between 3.x and 4.x; this parser reads the 4.x "
+                "names, so pin ncbi-amrfinderplus >=4.0 or update AMRFINDER_COLUMNS."
+                % (
+                    path,
+                    ", ".join(repr(name) for name in missing),
+                    list(reader.fieldnames or []),
+                )
             )
         for row in reader:
             contig = row[AMRFINDER_COLUMNS["contig"]]
@@ -338,18 +353,37 @@ def cluster_calls(calls: Sequence[ArgCall], max_gap: int = 10_000) -> List[List[
     for contig_calls in by_contig.values():
         ordered = sorted(contig_calls, key=lambda c: (c.start, c.end))
         current = [ordered[0]]
+        # The gap is measured from the furthest end reached so far, not from the last call's end:
+        # a short call nested inside a long one starts later but ends earlier, and measuring from
+        # it split clusters that overlap.
+        reach = ordered[0].end
         for call in ordered[1:]:
-            if call.start - current[-1].end <= max_gap:
+            if call.start - reach <= max_gap:
                 current.append(call)
+                reach = max(reach, call.end)
             else:
                 clusters.append(current)
                 current = [call]
+                reach = call.end
         clusters.append(current)
     return sorted(clusters, key=lambda group: (-len(group), group[0].contig, group[0].start))
 
 
-def summarise(calls: Sequence[ArgCall]) -> Dict[str, int]:
-    """End-of-run counts, by element type, partial calls and calls near a contig end."""
+def cluster_span(group: Sequence[ArgCall]) -> Tuple[int, int]:
+    """(start, end) of a cluster, over every call in it.
+
+    The end comes from the whole group, since the last call to start is not always the last to
+    end: a point-mutation model nested inside a longer gene reported a span of its own length.
+    """
+    return min(call.start for call in group), max(call.end for call in group)
+
+
+def summarise(calls: Sequence[ArgCall], window: int = MOBILITY_WINDOW) -> Dict[str, int]:
+    """End-of-run counts, by element type, partial calls and calls near a contig end.
+
+    *window* is the same ``--mobility-window`` every per-row verdict uses, so the headline count
+    and the ``context`` column in the table cannot separate the calls at different distances.
+    """
     out = {
         "amr": 0,
         "stress": 0,
@@ -367,7 +401,7 @@ def summarise(calls: Sequence[ArgCall]) -> Dict[str, int]:
             out["virulence"] += 1
         if call.is_partial_method:
             out["partial_method"] += 1
-        if call.distance_to_contig_end < MOBILITY_WINDOW:
+        if call.distance_to_contig_end < window:
             out["within_window_of_contig_end"] += 1
     return out
 

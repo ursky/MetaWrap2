@@ -50,3 +50,40 @@ def test_the_full_build_still_runs_in_the_same_env(tmp_path, no_real_work):
     cmd, _kw = no_real_work[-1]
     assert MODULE_ENVS["classify_bins"] in cmd
     assert "update_blastdb.pl" in cmd
+
+
+def test_the_full_build_downloads_into_the_install_directory(tmp_path, no_real_work):
+    """`update_blastdb.pl` has no destination option and writes into its working directory.
+
+    Without `cwd` the ~300 GB of nt volumes landed wherever the user ran the command, usually
+    $HOME, while the install directory the config key was set to stayed empty. The disk
+    pre-check measured --dir too, so no headroom warning fired either.
+    """
+    install_db._install_blast(str(tmp_path), small=False)
+    cmd, kw = no_real_work[-1]
+    assert "update_blastdb.pl" in cmd
+    assert kw.get("cwd") == str(tmp_path), "the full download has no destination but its cwd"
+
+
+def test_the_full_build_is_not_reported_installed_without_a_database(tmp_path, monkeypatch):
+    """A downloader that exits 0 having fetched nothing is a failure, not a success.
+
+    `_install_blast` returned True unconditionally, so install-db printed "OK: blast installed",
+    wrote BLASTDB pointing at an empty directory, and `check classify_bins` then said it was
+    missing.
+    """
+    monkeypatch.setattr(install_db, "_run", lambda cmd, **kw: 0)
+    assert install_db._install_blast(str(tmp_path), small=False) is False
+
+
+def test_the_full_build_is_reported_installed_once_the_volumes_are_there(tmp_path, monkeypatch):
+    """The same check passes for a directory that really holds a database."""
+    monkeypatch.setattr(install_db, "_run", lambda cmd, **kw: 0)
+
+    def write_volumes(cmd, **kw):
+        for ext in (".nin", ".nsq"):
+            (tmp_path / ("nt" + ext)).write_text("x")
+        return 0
+
+    monkeypatch.setattr(install_db, "_run", write_volumes)
+    assert install_db._install_blast(str(tmp_path), small=False) is True

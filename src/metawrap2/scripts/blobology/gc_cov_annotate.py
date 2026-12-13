@@ -14,11 +14,18 @@ import re
 import subprocess
 import sys
 
-from metawrap2.io.seqio import iter_fasta
+from metawrap2.io.seqio import contig_id, iter_fasta
+from metawrap2.sam import CIGAR, EXCLUDED_FROM_COVERAGE, FLAG_FIELD, RNAME, reference_span
 
 _NODE_RE = re.compile(r"^(\d+)\s*\|\s*(\d+)\s*\|\s*(.+?)\s*\|")
 _NAME_RE = re.compile(r"^(\d+)\s*\|\s*(.+?)\s*\|.+scientific name")
-_CIGAR_RE = re.compile(r"(\d+)[MIDNP]")
+
+#: SAM flags excluded from the coverage sum, and the CIGAR span summed for the records that are
+#: kept. Both come from `metawrap2.sam`, which the depth table reads too, so the blobplot's y axis
+#: cannot drift from the depth table's definition without the change being visible in one file.
+#: Before 2.1.11 only 0x4 was excluded here, which summed every secondary and supplementary
+#: alignment into its contig as if it were another read.
+EXCLUDED_FLAGS = EXCLUDED_FROM_COVERAGE
 
 
 # NCBI renamed the top-level rank "superkingdom" to "domain", and current taxdumps have no
@@ -124,11 +131,21 @@ def main():
     sys.stderr.write("Loading assembly %s ...\n" % args.assembly)
     length, gccount, nonatgc, cov = {}, {}, {}, {}
     order = []
-    for seqid, seq in iter_fasta(args.assembly):
+    # Keyed on contig_id, the header up to the first whitespace, because that is what BLAST
+    # reports as qseqid, what the SAM RNAME field holds and what add_bins_to_blobplot matches
+    # against this table's seqid column. Keying on the whole header made every contig of an
+    # assembly whose headers carry a description (raw MEGAHIT writes
+    # "k141_0 flag=1 multi=2.0000 len=500") come out with zero coverage, "Not annotated" at every
+    # rank and "Unbinned", with one stderr line per alignment record.
+    for header, seq in iter_fasta(args.assembly):
+        seqid = contig_id(header)
         order.append(seqid)
         length[seqid] = len(seq)
-        gccount[seqid] = sum(1 for b in seq if b in "gcGC")
-        nonatgc[seqid] = sum(1 for b in seq if b not in "atgcATGC")
+        # str.count runs in C over the whole sequence; a generator over the bases ran at 35 Mbp/s,
+        # which is about 55 s of the run on a 1 Gbp assembly and has no producer to overlap with.
+        # Counting the eight characters and subtracting gives the same two numbers.
+        gccount[seqid] = sum(seq.count(base) for base in "gcGC")
+        nonatgc[seqid] = len(seq) - sum(seq.count(base) for base in "atgcATGC")
         cov[seqid] = {}
 
     # coverage per BAM (total aligned reference span / contig length), via samtools
@@ -145,13 +162,13 @@ def main():
             if not sam or sam[0] in "@#" or sam.strip() == "":
                 continue
             f = sam.rstrip("\n").split("\t")
-            if len(f) < 6 or (int(f[1]) & 4) == 4:
+            if len(f) < 6 or (int(f[FLAG_FIELD]) & EXCLUDED_FLAGS):
                 continue
-            ref = f[2]
+            ref = f[RNAME]
             if ref not in length:
                 sys.stderr.write("ContigID %s in %s but not in assembly\n" % (ref, bam))
                 continue
-            span = sum(int(n) for n in _CIGAR_RE.findall(f[5]))
+            span = reference_span(f[CIGAR])
             cov[ref][bam] = cov[ref].get(bam, 0.0) + span / length[ref]
         if proc.wait() != 0:
             sys.exit("samtools view failed on %s" % bam)

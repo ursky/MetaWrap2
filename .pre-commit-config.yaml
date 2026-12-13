@@ -64,8 +64,9 @@ repos:
       - id: pytest
         name: pytest
         # Run as a 2-core, 4 GB, nearly-full-disk machine, as CI does, so a test that depends on the
-        # local machine's cores or disk fails before the push.
-        entry: python tests/run_on_small_machine.py -q
+        # local machine's cores or disk fails before the push. -n auto splits the suite over the
+        # real cores of this machine, not the two the tests are shown.
+        entry: python tests/run_on_small_machine.py -q -n auto
         language: system
         stages: [pre-push]
         pass_filenames: false

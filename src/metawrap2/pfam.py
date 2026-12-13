@@ -113,8 +113,10 @@ def search(
     *proteins* is (gene id, sequence). Returns every included domain, so a protein with two
     domains gives two rows.
 
-    The gathering thresholds are read from the HMM file. A profile without one falls back to an
-    e-value cutoff, flagged in the row.
+    The gathering thresholds are read from the HMM file. A profile without one is searched in a
+    second pass under *max_evalue*, and its hits are flagged ``curated_cutoff=False``. Passing
+    such a profile with ``bit_cutoffs="gathering"`` raises pyhmmer's ``MissingCutoffs`` for the
+    whole set, which failed the genome rather than the one profile.
     """
     import pyhmmer
 
@@ -130,20 +132,45 @@ def search(
     curated: Dict[str, bool] = {}
     hits: List[DomainHit] = []
     with pyhmmer.plan7.HMMFile(hmm_path) as handle:
-        profiles = []
+        # Typed loosely for the same reason as `sequences` above: pyhmmer's stubs tie a profile
+        # to its alphabet, so a list of them does not satisfy the hmmsearch query type.
+        with_gathering: Any = []
+        without_gathering: Any = []
         for hmm in handle:
             accession = _as_text(hmm.accession or hmm.name)
-            curated[accession] = hmm.cutoffs.gathering_available()
-            profiles.append(hmm)
+            available = hmm.cutoffs.gathering_available()
+            curated[accession] = available
+            (with_gathering if available else without_gathering).append(hmm)
         # One pass over the profile set with all sequences, which lets the gathering thresholds
-        # come from the profiles.
-        results = pyhmmer.hmmsearch(
-            profiles,
-            sequences,
-            cpus=threads,
-            bit_cutoffs=CUTOFF_MODE,
-        )
-        hits.extend(_hits_from_hmmer(results, gene_of, curated))
+        # come from the profiles. The profiles without one go in a separate pass, because
+        # bit_cutoffs="gathering" applies to the whole set and raises on the first profile that
+        # has none.
+        if with_gathering:
+            hits.extend(
+                _hits_from_hmmer(
+                    pyhmmer.hmmsearch(
+                        with_gathering,
+                        sequences,
+                        cpus=threads,
+                        bit_cutoffs=CUTOFF_MODE,
+                    ),
+                    gene_of,
+                    curated,
+                )
+            )
+        if without_gathering:
+            hits.extend(
+                _hits_from_hmmer(
+                    pyhmmer.hmmsearch(
+                        without_gathering,
+                        sequences,
+                        cpus=threads,
+                        E=max_evalue,
+                    ),
+                    gene_of,
+                    curated,
+                )
+            )
     return hits
 
 

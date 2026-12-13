@@ -99,3 +99,31 @@ def test_the_report_prints_the_budget_table(tmp_path, capsys):
     assert rc == 0
     assert "granted" in out and "64 GB" in out
     assert "max_memory_fraction" in out  # tells the reader what to change
+
+
+def test_peak_memory_per_input_divides_each_peak_by_its_own_step(tmp_path):
+    """A step with no recorded peak RSS does not shift the other steps' input sizes.
+
+    The steps with a peak were filtered and the input sizes were not, so the figure paired the
+    second step's memory with the first step's input. A 200 MB smoke test followed by a cohort run
+    inflated it by three orders of magnitude.
+    """
+    small = 20 * 1024 * 1024
+    found = calibrate.observations(
+        [
+            study(
+                tmp_path,
+                {
+                    # First, and without a peak: an older run, or a step whose usage was not caught.
+                    "assembly:smoke": step(inputs=small, outputs=small),
+                    "assembly:cohort": step(inputs=200 * BIG, outputs=BIG, peak_gb=100),
+                },
+            )
+        ]
+    )
+    (row,) = calibrate.summarise(found)
+    per_input = row["max_rss_per_input_gb"]
+    expected = (100 * 1024**3) / ((200 * BIG) / 1024**3)
+    assert per_input == pytest.approx(expected)
+    # Pairing the cohort's peak with the smoke test's input gives this instead.
+    assert per_input < (100 * 1024**3) / (small / 1024**3)

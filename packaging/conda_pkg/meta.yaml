@@ -1,22 +1,33 @@
 package:
   name: metawrap2
-  version: "2.1.10"
+  version: "2.1.11"
 
+# git_rev pins the checkout to the release tag. Without it conda-build takes the remote HEAD, so
+# rebuilding this recipe after the release produced a package labelled 2.1.11 holding whatever
+# main had moved on to. Bump it with the version above; tests/test_packaging.py checks they agree.
 source:
   git_url: https://github.com/ursky/MetaWrap2.git
+  git_rev: v2.1.11
 
 build:
   noarch: python
   number: 0
   script: "{{ PYTHON }} -m pip install . -vv"
+  # Both names pyproject declares. `mw2` is the short alias the install docs tell users about.
   entry_points:
     - metawrap2 = metawrap2.cli:main
+    - mw2 = metawrap2.cli:main
 
 # The core package is light: python, biopython, and the plotting/table stack the bundled
 # helper scripts use (they run in the host interpreter, so these are required; keep this list
 # in step with [project].dependencies in pyproject.toml). The heavy per-module tools (spades,
 # checkm, salmon, kraken2, ...) live in per-module conda environments under
 # src/metawrap2/envs/ so each resolves independently. See src/metawrap2/envs/README.md.
+#
+# The upper bounds are the ones pyproject argues for, and for the same reason: with floors alone
+# the solver was free to take two untested majors, and `conda install metawrap2` reproduced
+# exactly the pandas 3 / numpy 2.5 failure the pyproject comment describes.
+# tests/test_packaging.py compares both ends of every bound against pyproject.
 requirements:
   host:
     - python >=3.10
@@ -24,16 +35,16 @@ requirements:
     - setuptools >=61
   run:
     - python >=3.10
-    - biopython >=1.79
-    - numpy >=1.20
-    - pandas >=1.3
-    - matplotlib-base >=3.5
-    - seaborn >=0.11
-    - scipy >=1.7
-    - tqdm >=4.60
-    - pyrodigal >=3.0
-    - pyhmmer >=0.10
-    - tomli  # [py<311]
+    - biopython >=1.79,<2
+    - numpy >=1.20,<3
+    - pandas >=1.3,<4
+    - matplotlib-base >=3.5,<4
+    - seaborn >=0.11,<0.14
+    - scipy >=1.7,<2
+    - tqdm >=4.60,<5
+    - pyrodigal >=3.0,<4
+    - pyhmmer >=0.10,<0.13
+    - tomli >=2.0,<3  # [py<311]
 
 about:
   home: https://github.com/ursky/MetaWrap2

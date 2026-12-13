@@ -61,24 +61,44 @@ def test_allocator_hands_out_the_least_used_card():
     assert driver.CardAllocator([]).acquire() is None
 
 
-def test_pin_rewrites_bare_cuda_and_sets_the_env_for_auto():
+def test_pin_chooses_the_card_through_the_environment_and_leaves_the_device_alone():
+    """The card goes in CUDA_VISIBLE_DEVICES, not into --device cuda:N.
+
+    gpu_cards takes its ids from an inherited CUDA_VISIBLE_DEVICES, so they are physical ids,
+    while an index in `--device cuda:N` is a position in the list the child can see. With
+    CUDA_VISIBLE_DEVICES=2,3 the two steps were launched with `--device cuda:2` and
+    `--device cuda:3` while only indices 0 and 1 existed inside each child.
+    """
     env: Dict[str, str] = {}
     argv = ["--preset", "deep"]
     driver.pin_to_card(argv, env, "cuda", "1")
-    assert argv == ["--preset", "deep", "--device", "cuda:1"] and env == {}
+    assert argv == ["--preset", "deep"] and env["CUDA_VISIBLE_DEVICES"] == "1"
 
+    env = {}
     argv = ["--device", "cuda", "-t", "4"]
     driver.pin_to_card(argv, env, "cuda", "1")
-    assert argv == ["--device", "cuda:1", "-t", "4"]
+    assert argv == ["--device", "cuda", "-t", "4"] and env["CUDA_VISIBLE_DEVICES"] == "1"
 
-    argv = ["--device=cuda"]
-    driver.pin_to_card(argv, env, "cuda", "0")
-    assert argv == ["--device=cuda:0"]
-
-    # auto keeps its CPU fallback, so the card is chosen through the environment.
+    # auto keeps its CPU fallback, and is pinned the same way.
+    env = {}
     argv = ["--semibin2", "--device", "auto"]
     driver.pin_to_card(argv, env, "auto", "1")
     assert argv == ["--semibin2", "--device", "auto"] and env["CUDA_VISIBLE_DEVICES"] == "1"
+
+
+def test_a_physical_card_id_is_passed_as_the_child_can_use_it(monkeypatch):
+    """On a node where the driver already sees a filtered list, the cards are physical ids.
+
+    CUDA_VISIBLE_DEVICES in the child names physical cards, so handing the id straight through
+    is right; putting it in `--device cuda:N` was not.
+    """
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "2,3")
+    assert driver.gpu_cards(2) == ["2", "3"]
+    env: Dict[str, str] = {}
+    argv = ["--preset", "deep", "--device", "cuda"]
+    driver.pin_to_card(argv, env, "cuda", "2")
+    assert env["CUDA_VISIBLE_DEVICES"] == "2"
+    assert "cuda:2" not in argv
 
 
 def test_banner_names_the_cards():
@@ -127,8 +147,7 @@ def test_concurrent_steps_run_on_different_cards(tmp_path, monkeypatch):
     def fake_run_measured(argv, env=None, **_kwargs):
         both_started.wait()  # both steps hold a card at the same time
         with lock:
-            seen.append(argv[argv.index("--device") + 1])
-        assert "CUDA_VISIBLE_DEVICES" not in env
+            seen.append(env["CUDA_VISIBLE_DEVICES"])
         return 0, {}
 
     banners: List[str] = []
@@ -136,7 +155,7 @@ def test_concurrent_steps_run_on_different_cards(tmp_path, monkeypatch):
     monkeypatch.setattr(driver, "announcement", banners.append)
     monkeypatch.setattr(driver, "comm", lambda *_a: None)
     assert driver.execute(steps, layout, _study(), 32, 2, None, [], state, False, 60, gpus=2) == 0
-    assert sorted(seen) == ["cuda:0", "cuda:1"]
+    assert sorted(seen) == ["0", "1"]
     assert banners[0].endswith("and 1 GPU each: cuda:0, cuda:1)")
     assert state.manifest.step("binning:A").data["grant"]["gpu"] in ("cuda:0", "cuda:1")
 

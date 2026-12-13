@@ -35,6 +35,7 @@ __all__ = [
     "AMBER_RESULTS",
     "AssessError",
     "amber_env",
+    "amber_labels",
     "assess_bins",
     "bin_dirs",
     "bins_to_bioboxes",
@@ -309,12 +310,21 @@ def contig_to_genome(path: str, lengths: Dict[str, int]) -> Tuple[Dict[str, str]
     return mapping, missing
 
 
+#: Below this share of the gold standard's contigs matching the assembly, the converted truth is
+#: reported as suspect. AMBER scores every variant against whatever was matched, so a truth that
+#: lost most of its rows raises every arm's completeness towards 1.0 with no other symptom. The
+#: expected share is all of them: on CAMI2's gastrointestinal challenge the reconstructed names
+#: match 210,618 of 210,618.
+MIN_GOLD_MATCHED_FRACTION = 0.9
+
+
 def gold_to_bioboxes(
     path: str,
     out_path: str,
     *,
     sample_id: str = "benchmark",
     lengths: Optional[Dict[str, int]] = None,
+    say=None,
 ) -> str:
     """Convert a gold-standard mapping at *path* into bioboxes format at *out_path*.
 
@@ -328,6 +338,10 @@ def gold_to_bioboxes(
     absent from the assembly are dropped so they do not inflate the recall denominators.
 
     Parsing is done by :func:`contig_to_genome`, shared with the abundance scoring.
+
+    How many of the gold standard's contigs were matched is reported through *say*, loudly when it
+    is under :data:`MIN_GOLD_MATCHED_FRACTION`. A re-published gold standard with different headers
+    leaves a fraction of the truth, which AMBER scores against without complaint.
     """
     with open(path, "r", encoding="utf-8", errors="replace") as fh:
         head = fh.read(4096)
@@ -359,6 +373,17 @@ def gold_to_bioboxes(
             "the contig id and its genome in the first two columns, over the contigs of the "
             "assembly the binners were given." % (path, missing)
         )
+    if say is not None:
+        total = len(mapping) + missing
+        matched = len(mapping) / total
+        say("    gold standard: matched %d of %d contig(s) to the assembly" % (len(mapping), total))
+        if matched < MIN_GOLD_MATCHED_FRACTION:
+            say(
+                "    WARNING: only %.1f%% of %s matched the assembly, so every variant is scored\n"
+                "    against that share of the truth and its completeness reads high. Check that\n"
+                "    --assembly names the contigs the binners were given and that the gold\n"
+                "    standard is the matching release." % (100 * matched, os.path.basename(path))
+            )
     return out_path
 
 
@@ -397,6 +422,22 @@ def gold_sample_id(gold: str) -> str:
             "@SampleID section first." % (gold, len(ids), ", ".join(ids))
         )
     return ids[0]
+
+
+def amber_labels(root: str, bin_dirs_: Sequence[str]) -> List[str]:
+    """Unique AMBER labels for *bin_dirs_*, which all live under *root*.
+
+    A bin set's directory name is its label, because that is the label the scorer matches against
+    the variant's ranked set. :func:`bin_dirs` also finds refined sets one level down, and two of
+    those refined at the same thresholds are both ``metawrap_<c>_<x>_bins``; a repeated label makes
+    :func:`run_amber` refuse the whole variant. Only the repeated ones fall back to their path
+    under *root*, so the common case keeps the name the scorer expects.
+    """
+    names = [os.path.basename(path) for path in bin_dirs_]
+    return [
+        name if names.count(name) == 1 else os.path.relpath(path, root).replace(os.sep, "__")
+        for path, name in zip(bin_dirs_, names)
+    ]
 
 
 def run_amber(
@@ -608,9 +649,12 @@ def assess_bins(
             try:
                 lengths = fasta_lengths(assembly) if assembly and os.path.isfile(assembly) else None
                 gold = gold_to_bioboxes(
-                    gold_binning, os.path.join(out_dir, "gold.binning"), lengths=lengths
+                    gold_binning,
+                    os.path.join(out_dir, "gold.binning"),
+                    lengths=lengths,
+                    say=say,
                 )
-                run_amber(dirs, gold, out_dir, threads=threads)
+                run_amber(dirs, gold, out_dir, labels=amber_labels(root, dirs), threads=threads)
                 outcome["amber"] = out_dir
             except Exception as exc:  # noqa: BLE001 - reported per variant, not fatal
                 outcome["amber"] = "failed: %s" % exc

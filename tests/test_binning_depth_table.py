@@ -70,6 +70,47 @@ def test_maxbin2_abundance_files_carry_the_means_not_the_variances(tmp_path, mon
     assert [os.path.basename(p) for p in listed] == ["mb2_sample_0.txt", "mb2_sample_1.txt"]
 
 
+def test_sample_columns_differing_after_a_dot_get_their_own_abundance_file():
+    """jgi names its columns after the BAM, so a.sorted.bam and a.filtered.bam meet here.
+
+    Stripping the extension with splitext() mapped both to mb2_a.txt, and MaxBin2 was handed one
+    sample's depths twice.
+    """
+    header = [
+        "contigName",
+        "contigLen",
+        "totalAvgDepth",
+        "SRR1.sorted.bam",
+        "SRR1.filtered.bam",
+        "SRR1.sorted.bam",
+    ]
+    means = binning.depth_means(header)
+    assert means == [3, 4, 5]
+    stems = binning.maxbin2_abundance_stems(header, means)
+    assert stems == ["SRR1.sorted", "SRR1.filtered", "SRR1.sorted_2"]
+    assert len(set(stems)) == len(means)
+
+
+def test_a_ragged_depth_table_is_named_rather_than_raising_an_index_error(tmp_path, monkeypatch):
+    work = tmp_path / "work_files"
+    work.mkdir()
+    depth = work / binning.DEPTH_TABLE
+    depth.write_text(DEPTH + "c3\t1000\t0.5\n")
+    monkeypatch.setattr(binning, "run", lambda cmd, **kw: None)
+    monkeypatch.setattr(binning, "announcement", lambda *a, **k: None)
+    monkeypatch.setattr(binning, "comm", lambda *a, **k: None)
+    monkeypatch.setattr(binning, "dry_run", lambda: False)
+    monkeypatch.setattr(binning, "error", lambda msg: (_ for _ in ()).throw(SystemExit(msg)))
+    args = type(
+        "Args",
+        (),
+        {"output": str(tmp_path / "out"), "threads": 1, "min_len": 1000, "universal": False},
+    )()
+    with pytest.raises(SystemExit) as raised:
+        binning._run_maxbin2(args, None, str(work), "assembly.fa", str(depth))
+    assert "c3" in str(raised.value) and "one value per sample column" in str(raised.value)
+
+
 # ─── the shared table, through main() ────────────────────────────────────────────────────
 
 #: Stub tools. The samtools stub records each `samtools depth` call in a file so a test can count

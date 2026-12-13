@@ -42,6 +42,9 @@ BINNING_PATH: Tuple[str, ...] = (
 #: scoring and chimerism check, and the host genome for read_qc. CheckM1's data is only needed for
 #: --checkm1 (`install-db checkm`). The large Kraken2 and BLAST databases are only used by
 #: kraken2/blobology/classify_bins and are left out.
+#:
+#: Stated here as what `--binning-only` is expected to install; the list actually used is derived
+#: from the modules named, and a test asserts the derivation over BINNING_PATH gives this set.
 BINNING_DATABASES: Tuple[str, ...] = ("checkm2", "gunc", "host")
 
 #: Parallel database downloads. They are network-bound; more than a few saturates the link.
@@ -64,6 +67,33 @@ def _default_tier_envs() -> List[str]:
         if env:
             name = env.removeprefix("metawrap2-")
             if name not in names:
+                names.append(name)
+    return names
+
+
+def _databases_for(modules: Sequence[str]) -> List[str]:
+    """The `install-db` names a default run of *modules* reads, in registry order.
+
+    A need gated on a ``when`` flag belongs to a path that was not asked for (annotate's
+    ``--eggnog`` alone is 48 GB), so it is left out. Everything else is read by a default run,
+    whether or not some flag could skip it.
+
+    Derived from `config.MODULE_DB_NEEDS` rather than hard-wired. The list used to be the
+    genome-recovery one whatever ``--modules`` named, so ``quickstart --modules viruses``
+    downloaded CheckM2's, GUNC's and the 9 GB host index, none of which `viruses` reads, and
+    downloaded neither geNomad nor CheckV, so step 3's `doctor viruses` then failed on
+    GENOMAD_DB after 24 GB of pointless download.
+    """
+    from .. import dbcheck
+    from ..config import MODULE_DB_NEEDS
+
+    names: List[str] = []
+    for module in modules:
+        for need in MODULE_DB_NEEDS.get(module, ()):
+            if need.when:
+                continue
+            name = dbcheck.install_name(need.key)
+            if name and name not in names:
                 names.append(name)
     return names
 
@@ -388,8 +418,9 @@ def main(argv: List[str]) -> int:
         # conda env.
         modules = []
 
-    # Only the genome-recovery path has a short database list; a full install needs all of them.
-    db_names = list(BINNING_DATABASES) if (args.binning_only or args.modules) else ["--all"]
+    # A named set of modules gets the databases those modules read; a full install needs all of
+    # them.
+    db_names = _databases_for(modules) if modules else ["--all"]
 
     if not _package_manager():
         warning(
@@ -420,8 +451,8 @@ def main(argv: List[str]) -> int:
         _step(1, "creating %d conda environment(s)" % len(unique))
         comm(
             "This step is slow. Each environment's solver output goes to its own log, so the\n"
-            "lines below are the only progress shown. Eleven environments took 29 minutes at\n"
-            "-t 4. Existing environments are skipped on a retry."
+            "lines below are the only progress shown. As a reference point, eleven of them\n"
+            "took 29 minutes at -t 4. Existing environments are skipped on a retry."
         )
         # Without --log-dir, install-env uses its own temp directory.
         if args.log_dir:
@@ -436,10 +467,16 @@ def main(argv: List[str]) -> int:
             return 1
 
     choice = args.databases
-    if choice is None:
+    if not db_names:
+        # Several modules read no database at all (assembly, dereplicate), so there is nothing to
+        # offer and nothing to check in step 3.
+        choice = "none"
+    elif choice is None:
         choice = _ask_about_databases(db_names, args.db_jobs)
 
-    if choice == "none":
+    if not db_names:
+        _skipped_step(2, "databases", "the modules asked for read no database")
+    elif choice == "none":
         _skipped_step(
             2,
             "databases",
@@ -466,7 +503,7 @@ def main(argv: List[str]) -> int:
         announcement("QUICKSTART FINISHED IN %s" % _elapsed(started))
         if not healthy:
             return 1
-        if choice == "none":
+        if choice == "none" and db_names:
             _print_database_guidance(db_names, args.db_jobs)
         return 0
 
@@ -487,7 +524,8 @@ def main(argv: List[str]) -> int:
 
     if choice == "none":
         comm("Environments are ready. No databases were downloaded.")
-        _print_database_guidance(db_names, args.db_jobs)
+        if db_names:
+            _print_database_guidance(db_names, args.db_jobs)
     else:
         comm("Everything checked out.")
     _print_next_steps(args.threads, small=choice == "small")

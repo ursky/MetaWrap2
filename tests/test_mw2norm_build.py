@@ -4,6 +4,8 @@ import io
 import os
 from pathlib import Path
 
+import pytest
+
 from metawrap2.commands import install_env as ie
 
 
@@ -48,6 +50,39 @@ def test_the_source_directory_carries_its_config_and_vendored_crates():
         assert os.path.isfile(os.path.join(vendor, crate, ".cargo-checksum.json")), (
             "%s has no .cargo-checksum.json" % crate
         )
+
+
+@pytest.mark.parametrize("name", ["norm", "mw2norm"])
+def test_the_compile_step_runs_under_every_name_the_norm_env_answers_to(
+    name, tmp_path, monkeypatch
+):
+    """`install-env` compiles the binary whichever of the env's two names was passed.
+
+    The step used to be gated on the name typed being "norm". `quickstart` passes "mw2norm" (the
+    OPTIONAL_ENVS key), so a fresh install built the Rust toolchain, skipped the compile, and then
+    failed its own `doctor` step with `mw2norm BROKEN`.
+    """
+    compiled = []
+    monkeypatch.setattr(ie.subprocess, "call", lambda *a, **kw: 0)
+    monkeypatch.setattr(ie, "build_mw2norm", lambda env, fh: compiled.append(env) or 0)
+
+    _module, ok, _log = ie._create_one(
+        name, "metawrap2-norm", "norm.yaml", force=False, log_dir=str(tmp_path)
+    )
+
+    assert ok
+    assert compiled == ["metawrap2-norm"], "the vendored binary was not compiled for '%s'" % name
+
+
+def test_no_other_env_triggers_the_rust_compile(tmp_path, monkeypatch):
+    """Only the toolchain env has a binary to build, so nothing else pays for a cargo call."""
+    compiled = []
+    monkeypatch.setattr(ie.subprocess, "call", lambda *a, **kw: 0)
+    monkeypatch.setattr(ie, "build_mw2norm", lambda env, fh: compiled.append(env) or 0)
+
+    ie._create_one("binning", "metawrap2-bins", "bins.yaml", force=False, log_dir=str(tmp_path))
+
+    assert compiled == []
 
 
 def test_the_lockfile_stays_at_version_3():

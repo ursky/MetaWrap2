@@ -97,6 +97,14 @@ def test_rrna_searched_and_entirely_absent_reads_as_none_not_unknown():
     assert RnaEvidence().describe_rrna() == mimag.UNKNOWN
 
 
+def test_a_partly_searched_genome_reports_the_measured_absence_and_the_gap():
+    """A measured absence beside an unmeasured gene used to read "unknown" on its own, which
+    contradicted the medium_quality tag assess() gives the same evidence."""
+    partial = RnaEvidence(rrna_5s=False, rrna_16s=None, rrna_23s=None, trna_types=None)
+    assert partial.describe_rrna() == "none+%s" % mimag.UNKNOWN
+    assert mimag.assess("b", 97.0, 2.0, partial).tag is MimagTag.MEDIUM
+
+
 def test_measured_rrna_with_unmeasured_trnas_stays_unverified():
     """With Infernal only, rRNAs are present and tRNAs uncounted, so the genome stays
     unverified."""
@@ -159,6 +167,23 @@ def test_infernal_does_not_mistake_the_eukaryotic_5_8s_family_for_5s(tmp_path):
 
     assert len(kept) == 3, "the fixture should hold exactly one 5_8S_rRNA row"
     assert mimag.parse_infernal_tblout(str(only_5_8s)).rrna_5s is False
+
+
+def test_a_bare_trna_product_is_read_from_the_gene_column_on_every_row(tmp_path):
+    """Bakta names the amino acid only in Gene for some tRNA features.
+
+    The fallback used to be gated on the whole file's tRNA list, so once any earlier row carried a
+    parsable Product it never fired again and the amino acids were under-counted.
+    """
+    rows = [
+        "#Sequence Id\tType\tStart\tStop\tStrand\tLocus Tag\tGene\tProduct\tDbXrefs",
+        "contig_1\ttRNA\t100\t175\t+\tTAG_1\t\ttRNA-Ala(nnn)\tSO:0000253",
+        "contig_1\ttRNA\t200\t275\t+\tTAG_2\ttRNA-Arg\ttRNA\tSO:0000253",
+        "contig_1\ttRNA\t300\t375\t+\tTAG_3\ttRNA-Asn\ttRNA\tSO:0000253",
+    ]
+    tsv = tmp_path / "bin_x.tsv"
+    tsv.write_text("\n".join(rows) + "\n")
+    assert mimag.parse_bakta_tsv(str(tsv)).trna_types == 3
 
 
 def test_infernal_alone_leaves_the_trna_criterion_unmeasured():

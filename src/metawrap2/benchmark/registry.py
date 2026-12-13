@@ -135,6 +135,9 @@ class Dataset:
     license: str = ""
     base_url: str = ""
     checksum: str = "md5"
+    #: Where the publisher's own checksum list lives, relative to *base_url*. Recorded as the
+    #: provenance of the pinned md5s and never fetched: reading it at fetch time would verify a
+    #: re-published file against its new checksum instead of the one this benchmark was built on.
     checksum_manifest: str = ""
     #: Set for a dataset that ships with the repository, as a path relative to the registry file.
     #: Mutually exclusive with *base_url*: a dataset is either fetched or committed.
@@ -442,6 +445,28 @@ def _external(entry: Dict[str, Any], where: str, module: str) -> External:
     return external
 
 
+def _check_metrics(metrics: Sequence[str], where: str) -> None:
+    """Reject a comparison that ranks on a metric no scorer emits.
+
+    `benchmark score` prints a metric only when it found rows for it, so a metric nothing produces
+    (a typo, or one that was planned and never implemented) leaves the comparison's question
+    unanswered without saying so.
+    """
+    from .scoring import KNOWN_METRICS
+
+    unknown = [m for m in metrics if m not in KNOWN_METRICS]
+    if unknown:
+        raise RegistryError(
+            "%s: declares metric(s) %s that no scorer produces, so nothing would ever be "
+            "ranked on them. Known metrics:\n%s"
+            % (
+                where,
+                ", ".join(repr(m) for m in unknown),
+                "\n".join("  %s" % m for m in sorted(KNOWN_METRICS)),
+            )
+        )
+
+
 def _check_dataset(dataset: Dataset) -> None:
     """Reject declarations that would otherwise fail later."""
     where = "dataset %r" % dataset.name
@@ -589,6 +614,8 @@ def load_configurations(path: Optional[str] = None) -> Dict[str, Comparison]:
                     external=external,
                 )
             )
+        metrics = tuple(table.get("metrics", ()))
+        _check_metrics(metrics, "%s: comparison %r" % (path, name))
         if len(variants) < 2:
             raise RegistryError(
                 "%s: comparison %r has %d variant(s); it needs at least two."
@@ -604,7 +631,7 @@ def load_configurations(path: Optional[str] = None) -> Dict[str, Comparison]:
             name=name,
             module=module,
             question=table.get("question", ""),
-            metrics=tuple(table.get("metrics", ())),
+            metrics=metrics,
             common_args=tuple(table.get("common_args", ())),
             variants=tuple(variants),
         )

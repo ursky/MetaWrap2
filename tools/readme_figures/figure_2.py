@@ -1,9 +1,10 @@
 """Figure 2: end-to-end pipelines from the same reads, with the two scorers in separate panels.
 
 One bar is one run, and every pipeline here ran once at its own defaults, so no row is a second
-reading of another row's bins. MetaWrap2 contributes two measured rows because two of its binning
-presets were run, `deep` and `default`, each also with the candidate k-mer read filter in front of
-the assembler on the two real datasets.
+reading of another row's bins. MetaWrap2 contributes four rows: its two binning presets, `deep` and
+`default`, and each of them again with the candidate k-mer read filter in front of the assembler.
+Every MetaWrap2 row is consolidated with the refiner of release 2.1.8, which is the consolidator
+`bin_refinement` runs by default.
 
 Each bar carries both of its run's totals. Its length is the high-quality count, >=70% complete
 and <=10% contaminated, and the near-complete count among those same bins, >=90% / <=5%, is drawn
@@ -17,20 +18,26 @@ The four simulated cohorts have a CAMI gold standard, so they carry no estimator
 where truth exists, only the truth-based count is drawn. c-f, those four cohorts scored by AMBER
 against the gold standard, on their own axes in their own panels. No panel mixes the two scorers,
 and the two are never summed or averaged. g, h, what each run cost per dataset, wall-clock hours
-and CPU-hours, beside the quality panels and never divided into them. A filled point is a whole
-pipeline and an open point one step of one, which is every scope the MetaWrap2 rows were measured
-on. The competitor pipelines ran concurrently on one large shared server, so a wall-clock ratio
-between two rows is not a speed-up.
+and CPU-hours, beside the quality panels and never divided into them. Three scopes are drawn as
+three marks: a filled point is a whole pipeline, an open circle the consolidation step alone, and
+an open diamond the filter, the co-assembly, the binning and the consolidation of one run. The read
+quality control every arm shares is held out of all three. The competitor pipelines ran
+concurrently on one large shared server, so a wall-clock ratio between two rows is not a speed-up.
 
-Both measured MetaWrap2 rows are 2.1.8 consolidations of an earlier pipeline run: the read QC, the
-assembly and the binning were reused and only the consolidation was re-run, which is why their cost
-cells in g and h cover the consolidation step alone. Every other row is a whole pipeline at its own
-defaults. No arm was dereplicated.
+The two unfiltered MetaWrap2 rows are 2.1.8 consolidations of an earlier pipeline run: the read QC,
+the assembly and the binning were reused and only the consolidation was re-run, which is why their
+cost cells in g and h cover the consolidation step alone. The two filtered rows were filtered,
+assembled, binned and consolidated in one pass on the four simulated cohorts, so their cost cells
+cover those four steps and are ten to twenty times the cells of the row above. Every other row is a
+whole pipeline at its own defaults. No arm was dereplicated.
 
 The same rows are drawn in the same order in every panel, so a pipeline sits at one height
 throughout and a cell with no measurement keeps its row: it reads "not measured" in grey italic and
 never as a zero. The two presets are not a controlled preset comparison, because they do not share
-one binning pass; see the note on MW2_DEFAULT below.
+one binning pass; see the note on MW2_DEFAULT below. The filtered deep row and the unfiltered deep
+row are not one training budget either: on the four simulated cohorts the filtered row's learned
+binners trained on a GPU and the unfiltered row's on a CPU, so the gap between the two there is the
+filter and the training together.
 
 Counts and costs are the measurements the tables in docs/benchmarks.md carry. Run this file to
 regenerate docs/figures/figure_2.png.
@@ -70,12 +77,12 @@ REAL = ["hadza", "fmt"]
 # ---------------------------------------------------------------------------------------------
 # Rows: one row per run, in one order used by every panel, seven of them measured and one empty.
 # ---------------------------------------------------------------------------------------------
-# The two measured MetaWrap2 rows are two binning presets of one release, `deep` and `default`, and
-# their labels say "preset" in full. Neither is ever shortened to "MetaWrap2 default": that names a
-# refiner, which is a different setting, and the refiner this figure cannot draw is the row below
-# them. The refiner vocabulary is "MetaWrap2 refiner" for the method the next release ships,
-# "MetaWrap2 strict refiner" for the one release 2.1.7 defaulted to, which is what every bar here
-# was consolidated with, and "MetaWrap2 refiner, max recall" for its opt-in recall setting.
+# The four MetaWrap2 rows are two binning presets, `deep` and `default`, each with and without the
+# read filter. Their labels say "preset" in full, because `default` also names a consolidator
+# setting and three different consolidators have been the `bin_refinement` default across these
+# releases. The release and the consolidator are the same on all four rows, the refiner of 2.1.8,
+# so they are stated in the docstring and the README caption rather than in four labels wide enough
+# to clip the panel letters.
 #
 # MetaWrap2's refiner, run end to end on these datasets, is not a row here. The counts that exist
 # for that method re-consolidate bin sets fixed in advance rather than running a pipeline from
@@ -96,10 +103,10 @@ ROWS = [
 # mw2_deep_7010 keeps the target in its key because its source columns are that table's 70/10 rows,
 # but no row now needs disambiguating by target, so the label names the preset alone.
 ROW_LABELS = {
-    "mw2_deep_7010": "MetaWrap2 deep, 2.1.8",
-    "mw2_deep_filtered": "MetaWrap2 deep + read filter",
-    "mw2_default": "MetaWrap2 default, 2.1.8",
-    "mw2_default_filtered": "MetaWrap2 default + read filter",
+    "mw2_deep_7010": "MetaWrap2 deep preset",
+    "mw2_deep_filtered": "MetaWrap2 deep + filter",
+    "mw2_default": "MetaWrap2 default preset",
+    "mw2_default_filtered": "MetaWrap2 default + filter",
     "mw1_e2e": "MetaWrap1",
     "veba": "VEBA",
     "nfcore": "nf-core/mag",
@@ -207,14 +214,17 @@ MW2_DEFAULT = {
 # and refinement ran on a different machine from every other row here. The counts are unaffected by
 # either: the bin set reproduced the source arm's 472 bins with identical CheckM2 completeness and
 # contamination on every bin, the only movement being GUNC's own CSS on 10 of 472 bins by at most
-# 0.04, which flips no pass and moves no count. The cost is not comparable at all, and the filter
-# and assembly terms were not measured in this run, so both cost panels carry a gap for this row
-# rather than a partial sum.
+# 0.04, which flips no pass and moves no count. The cost of those two runs is not comparable at
+# all, and the filter and assembly terms were never measured there, so both cost panels carry a gap
+# for them rather than a partial sum. The four simulated cohorts were filtered, assembled, binned
+# and consolidated in one campaign that timed every step, so they do carry cost cells; see the cost
+# block below. Those four cohorts have a gold standard, so their counts are in the AMBER block.
 MW2_DEFAULT_FILTERED = {"hadza": (198, 85, 472, 91), "fmt": (91, 51, 191, 62)}
 
 # The deep preset with the same filter in front of the assembler, same provenance and the same two
-# departures as the row above, so it carries no cost cell either. The two datasets disagree on the
-# high-quality tier, so no general claim is made from them:
+# departures as the row above on these two datasets, so its real-dataset cost cells are absent for
+# the same reason. The two datasets disagree on the high-quality tier, so no general claim is made
+# from them:
 #   fmt   127 / 81 against 119 / 64 unfiltered:  +8 clean HQ, +17 clean NC, 12 fewer bins
 #   hadza 235 / 115 against 244 / 98 unfiltered: -9 clean HQ, +17 clean NC, 9 fewer bins
 # -9 is outside this comparison's +-4 floor, so the Hadza deep arm is a real loss on clean HQ while
@@ -222,9 +232,11 @@ MW2_DEFAULT_FILTERED = {"hadza": (198, 85, 472, 91), "fmt": (91, 51, 191, 62)}
 # unfiltered row's 78, and a chimera admitted at >=70% / <=10% costs a high-quality bin while never
 # having been a candidate at >=90% / <=5%, which is the shape that moves the two tiers in opposite
 # directions. No mechanism is established.
-# Across all four filtered arms the near-complete tier gains every time, +28, +17, +13 and +17, and
-# the high-quality tier gains on three and loses on one. The filter is therefore not claimed to
-# improve the deep preset.
+# Across all four filtered arms on the real datasets the near-complete tier gains every time, +28,
+# +17, +13 and +17, and the high-quality tier gains on three and loses on one. The filter is
+# therefore not claimed to improve the deep preset. This row's four simulated cohorts are a
+# separate campaign of the same arm definition and are in the AMBER block below; those four
+# trained their learned binners on a GPU.
 MW2_DEEP_FILTERED = {"fmt": (127, 81, 219, 43), "hadza": (235, 115, 589, 97)}
 
 # The MetaWrap1 arm (clean HQ, clean NC, bins). It has no CPU-hour record, so it has no cost cell
@@ -259,10 +271,23 @@ MW1_E2E = {
 # CAMI's pooled gold standard. Each arm's two tiers come from that arm's one run and are not a
 # second run at a second target. These are a second scorer of the same bins, never a correction of
 # the CheckM2 counts in a-b.
+#
+# The two filtered rows carry these four cohorts from eight runs at 2.1.8 with the filter at
+# alpha = 1.0 and the learned binners trained on a GPU, filtered, assembled, binned and
+# consolidated in one campaign. Each arm's gold standard was built from that arm's own assembly
+# against CAMI's pooled gold standard, the same per-arm map every other cell here uses, and the
+# scored count equals the delivered bin count on all eight runs, so no cell is a count over a short
+# denominator. The filtered default row is the same arm as the unfiltered default row above it with
+# the filter added and the same training budget, so that pair is clean. The filtered deep row
+# trained on a GPU where the unfiltered deep row trained on a CPU, so the gap between those two,
+# +17, +12, +27 and +20 high-quality bins, is the filter and the training together and neither
+# alone.
 AMBER = {
     "cami3_toy": {
         "mw2_deep_7010": (91, 60),
+        "mw2_deep_filtered": (108, 82),
         "mw2_default": (99, 62),
+        "mw2_default_filtered": (101, 61),
         "mw1_e2e": (66, 25),
         "veba": (81, 48),
         "nfcore": (84, 54),
@@ -271,7 +296,9 @@ AMBER = {
     },
     "cami2_gi": {
         "mw2_deep_7010": (77, 51),
+        "mw2_deep_filtered": (89, 73),
         "mw2_default": (91, 65),
+        "mw2_default_filtered": (92, 68),
         "mw1_e2e": (55, 27),
         "veba": (70, 47),
         "nfcore": (66, 40),
@@ -280,7 +307,9 @@ AMBER = {
     },
     "cami2_oral": {
         "mw2_deep_7010": (75, 45),
+        "mw2_deep_filtered": (102, 74),
         "mw2_default": (97, 66),
+        "mw2_default_filtered": (93, 67),
         "mw1_e2e": (64, 37),
         "veba": (69, 36),
         "nfcore": (61, 41),
@@ -289,7 +318,9 @@ AMBER = {
     },
     "cami2_skin": {
         "mw2_deep_7010": (63, 38),
+        "mw2_deep_filtered": (83, 58),
         "mw2_default": (82, 53),
+        "mw2_default_filtered": (81, 44),
         "mw1_e2e": (45, 14),
         "veba": (50, 32),
         "nfcore": (52, 23),
@@ -298,10 +329,11 @@ AMBER = {
     },
 }
 
-# Costs. Two quantities, wall-clock hours and CPU-hours, as in Figure 3, and two scopes drawn as two marks:
-# a filled point is a whole pipeline from reads to bins, an open point is a step of one, which is
-# all that exists for the MetaWrap2 rows. The scope of each open row is in its caveat marker,
-# the same marker its label carries.
+# Costs. Two quantities, wall-clock hours and CPU-hours, and three scopes drawn as three marks: a
+# filled point is a whole pipeline from reads to bins, an open circle is the consolidation step of
+# one, and an open diamond is the filter, the co-assembly, the binning and the consolidation of
+# one. The read quality control every arm shares is held out of all three. The README caption names
+# each mark.
 #
 # Whole-pipeline CPU-hours are summed over a run's stages and attempts. A lower-bound mark means
 # work that was done but carries no CPU record, or a run that had not finished. nf-core/mag's hadza
@@ -319,11 +351,23 @@ AMBER = {
 #                these cells and do not run the same way round: the deep preset adds COMEBin, and
 #                the default arm's binning measured 30.2 CPU-hours on the Hadza sample against its
 #                23.5 for consolidation. A row of this panel is not a preset's total.
+#   the two filtered rows
+#                the filter pass, the co-assembly of the kept reads, the binning and the
+#                consolidation of one run, on the four simulated cohorts only. The two real
+#                datasets have no cost cell on either filtered row, for the reasons in the count
+#                blocks above, so each row reads four of six.
 # MetaWrap1 (‡) has no cost record of its own and keeps a stub in both panels.
-# Peak resident memory is measured for five of the seven rows and is in docs/benchmarks.md rather
-# than in this figure, which carries the two time quantities figure_3.py carries.
+# Peak resident memory is measured for five of the nine rows and is in docs/benchmarks.md rather
+# than in this figure, which carries the two time quantities.
 # Order throughout: hadza, fmt, cami3_toy, cami2_gi, cami2_oral, cami2_skin.
 STEP_SCOPE = {"mw2_deep_7010", "mw2_default", "mw1_e2e"}
+#: Rows measured from the filter pass through consolidation, with the shared read quality control
+#: left out. Neither of the other two scopes fits them, so they take a third mark, an open diamond:
+#: open because the row is not a whole pipeline, and a diamond rather than a circle because it is
+#: four steps where the two unfiltered MetaWrap2 rows are the consolidation step alone. A cell of
+#: one of these rows is ten to twenty times a cell of the row above it, so the two are not a
+#: filtered-against-unfiltered cost comparison.
+FILTERED_SCOPE = {"mw2_deep_filtered", "mw2_default_filtered"}
 #: Cells that are an estimate rather than this comparison's own measurement, drawn with the light
 #: shade inside the mark. MetaWrap1's two cells are its refinement step in a separate MetaWrap1
 #: run of these same two datasets, timed with the same instrument every other cell here uses: 16.7
@@ -336,7 +380,9 @@ STEP_SCOPE = {"mw2_deep_7010", "mw2_default", "mw1_e2e"}
 ESTIMATE = {("mw1_e2e", "hadza"), ("mw1_e2e", "fmt")}
 CPU_H = {
     "mw2_deep_7010": [43.04, 23.13, 30.62, 14.47, 15.19, 17.62],
+    "mw2_deep_filtered": [None, None, 161.12, 124.85, 140.87, 161.05],
     "mw2_default": [23.46, 10.93, 12.93, 8.54, 7.73, 9.13],
+    "mw2_default_filtered": [None, None, 99.49, 96.17, 90.14, 90.18],
     "mw1_e2e": [16.7, 15.7, None, None, None, None],
     "veba": [638.6, 158.6, 333.8, 203.8, 217.2, 196.5],
     "nfcore": [1591.65, 1422.8, 2135.2, 1459.9, 1494.2, 1642.8],
@@ -344,9 +390,13 @@ CPU_H = {
     "atlas": [202.8, 96.0, 163.1, 132.7, 122.3, 116.4],
 }
 WALL_H = {
-    # The MetaWrap2 rows, measured with the quality cells of the same runs.
+    # The MetaWrap2 rows, measured with the quality cells of the same runs. The filter pass is
+    # near-serial, so it is a larger share of the filtered rows' wall clock than of their
+    # CPU-hours.
     "mw2_deep_7010": [2.0008, 1.1164, 1.3575, 0.5736, 0.6473, 0.7811],
+    "mw2_deep_filtered": [None, None, 13.46, 7.22, 7.95, 9.44],
     "mw2_default": [0.446, 0.364, 0.447, 0.297, 0.252, 0.287],
+    "mw2_default_filtered": [None, None, 10.26, 5.70, 5.40, 5.98],
     "mw1_e2e": [1.30, 1.76, None, None, None, None],
     # The three competitor pipelines that kept per-stage cost records, summed over the stages and
     # attempts of a run in the same way its CPU-hours are summed and from the same records, so
@@ -406,10 +456,10 @@ plt.rcParams.update(
     }
 )
 BAR_H = 0.66
-# Every panel of the figure holds the same eight rows on the same value axis geometry, so that all
-# eight are the same height and one row is the same pitch everywhere. The top margin is the wider
-# of the two because the cost panel draws its estimate line above its first row; the other seven
-# panels are padded to the same span rather than drawn shorter, so no block has to stretch.
+# Every panel of the figure holds the same nine rows on the same value axis geometry, so that all
+# nine are the same height and one row is the same pitch everywhere. The top margin is the wider of
+# the two because the cost panel draws its estimate line above its first row; the other panels are
+# padded to the same span rather than drawn shorter, so no block has to stretch.
 Y_TOP, Y_BOTTOM = -0.70, len(ROWS) - 0.60
 
 
@@ -672,9 +722,8 @@ def dataset_panel(ax, renderer, ds, xlabel):
     helps. The chimera check is no longer here: with no zero on the panel a bar cannot grow
     leftward from one, so the share each run lets through has its own panel.
 
-    Two of the eight rows have no bar on either real dataset: the refiner run end to end, which
-    was never run, and on the Hadza sample nf-core/mag, which has no run there. Both read as the
-    one open stub this figure uses for a measurement not made, in the row where they stand.
+    Every one of the nine rows has a bar on both real datasets. A row that loses its run keeps its
+    place and reads as the one stub this figure uses for a measurement not made.
     """
     cells = checkm2_cells(ds)
     drawn = [c for c in cells.values() if c is not None]
@@ -751,10 +800,10 @@ def amber_panel(ax, renderer, ds, xlabel):
 def cost_panel(ax, table, title, xlabel, xlim, ticks, ticklabels, fmt):
     """One cost quantity per dataset for each run, one point per dataset.
 
-    A filled point is a whole pipeline, an open point a step of one, which is the only scope this
-    work's two rows were measured on; each open row's scope is in the caveat marker on its label
-    and in the legend. A right-pointing open mark is a lower bound, not a measurement. A row with
-    no record keeps its place and reads as a gap, never as a zero.
+    A filled point is a whole pipeline, an open circle the consolidation step of one, and an open
+    diamond the filter, co-assembly, binning and consolidation of one. A right-pointing open mark
+    is a lower bound, not a measurement. A row with no record keeps its place and reads as a gap,
+    never as a zero.
     """
     for y, row in enumerate(ROWS):
         cells = [(v, ds) for v, ds in zip(table.get(row) or [], DATASETS) if v is not None]
@@ -770,7 +819,18 @@ def cost_panel(ax, table, title, xlabel, xlim, ticks, ticklabels, fmt):
         bound = [v for v, ds in cells if (row, ds) in LOWER_BOUND]
         est = [v for v, ds in cells if (row, ds) in ESTIMATE and (row, ds) not in LOWER_BOUND]
         plain = [v for v, ds in cells if (row, ds) not in LOWER_BOUND and (row, ds) not in ESTIMATE]
-        if step:
+        if row in FILTERED_SCOPE:
+            ax.scatter(
+                plain,
+                [y] * len(plain),
+                s=19,
+                marker="D",
+                facecolors="white",
+                edgecolors=dark,
+                linewidths=0.8,
+                zorder=3,
+            )
+        elif step:
             ax.scatter(
                 plain,
                 [y] * len(plain),
@@ -826,7 +886,7 @@ def cost_panel(ax, table, title, xlabel, xlim, ticks, ticklabels, fmt):
 # the instrument, and everything else a reader needs is in the README caption.
 # Every one of the eight panels is on one geometry, two columns of equal width with a label column
 # of equal width in front of each, so that all four rows line up and every panel carries its own
-# arm labels. Each panel is 1.537 inches tall for its eight rows, a pitch of 0.190 inch per row,
+# arm labels. Each panel is 1.537 inches tall for its nine rows, a pitch of 0.171 inch per row,
 # and that is the pitch everywhere. The four truth panels are a two-by-two grid rather than one row
 # of four: in a row of four each was 1.3 inches of bar width and only the leftmost could carry
 # labels. Stacking all six count panels full width would read as well and would put the figure past
@@ -834,7 +894,7 @@ def cost_panel(ax, table, title, xlabel, xlim, ticks, ticklabels, fmt):
 # ---------------------------------------------------------------------------------------------
 # No key: every panel labels its own rows.
 FIG_W, FIG_H = 7.09, 7.785
-# The row-label column holds the widest label, "MetaWrap2 refiner, end to end", with the panel
+# The row-label column holds the widest label, "MetaWrap2 default + filter", with the panel
 # letter above its left end. COL_WSPACE is set so that the gap between the two columns of panels
 # holds the right-hand column's label column at the same width.
 COL_LEFT, COL_RIGHT = 0.1693, 0.99

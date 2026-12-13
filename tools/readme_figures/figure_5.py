@@ -52,10 +52,15 @@ import matplotlib.pyplot as plt
 # ---------------------------------------------------------------------------------------------
 ROW_GROUPS = [["none"], ["mw2norm_a10"], ["diginorm", "bbnorm"], ["random_a10"]]
 ROW_KEYS = [k for group in ROW_GROUPS for k in group]
+# A row label names what a reader would run. The filter row is `assembly --filter-reads`, which
+# runs the vendored mw2norm build at the operating point it uses with no flags, and that is the
+# arm drawn here; the flag is off by default. It is not labelled with a release, because the
+# release that first shipped the filter could not run it. `diginorm` is the command
+# `normalize-by-median` of khmer, so its row carries the package the command came from.
 ROW_LABELS = {
     "none": "all reads",
-    "mw2norm_a10": "MetaWrap2 2.1.9",
-    "diginorm": "diginorm 2.1.1",
+    "mw2norm_a10": "MetaWrap2 --filter-reads",
+    "diginorm": "khmer 2.1.1",
     "bbnorm": "bbnorm 39.06",
     "random_a10": "random read subsample",
 }
@@ -394,7 +399,14 @@ ASSEMBLY_WALL_H = {
 #: `Real:/user:/sys:/maxrss:` line per `megahit_core` invocation, by taking the maximum over those
 #: lines. The recovery was checked against the 12 arms that carry an independently measured figure,
 #: agreeing to 0.2% on CPU for 12 of 12, so these are recovered measurements and not estimates and
-#: not wall clock times threads.
+#: not wall clock times threads. It is now checked on memory as well: on six datasets a recovered
+#: arm was re-assembled under a cost wrapper and the recovery applied to that same execution's own
+#: log, and the two readings agree to within 0.027% on 6 of 6. The same re-runs reproduce the older
+#: logs these cells were read from to within 0.053%, so MEGAHIT's peak resident memory is
+#: reproducible across executions of one input and settings.
+#: This column is resident set size throughout. The runs behind it carry no anonymous-memory
+#: figure, so none is quoted here, and a cell of it may not be read against the anonymous memory
+#: figure_4.py draws.
 ASSEMBLY_RSS_GB = {
     "none": {
         "hadza": 61.82,
@@ -566,7 +578,7 @@ ROWS_PER_PANEL, GROUP_GAP = len(ROW_KEYS), 0.0
 PANEL_SPAN = (ROWS_PER_PANEL - 1) + GROUP_GAP
 ROW_PAD_TOP, ROW_PAD_BOTTOM = 0.62, 0.55
 PANEL_H = (PANEL_SPAN + ROW_PAD_TOP + ROW_PAD_BOTTOM) * ROW_H
-TOP_H, TITLE_H, XLABEL_H = 0.20, 0.16, 0.34
+TOP_H, TITLE_H, XLABEL_H = 0.20, 0.27, 0.34
 ROW_GAP_H, BOTTOM_H = 0.10, 0.03
 BAR_H = 0.74  # the bar height of Figures 2 and 3
 #: Width kept for a panel's own row labels, set by the longest, and for the removed column on the
@@ -840,10 +852,18 @@ def count_panel(ax, renderer, cells, key, *, title, xlabel, ylabels):
                 transform=trans,
                 fontweight="bold" if best else "normal",
             )
+    # Two lines per header, so each column names its quantity and its unit inside the width the
+    # column has. "peak GB" gave the unit without saying what was measured, and the removal column
+    # was headed "reads out" in a and b against "reads" in c to f for the same quantity.
     heads = (
-        [("reads out", 0.18), ("assembly", 0.52), ("peak GB", 0.84)]
+        [("reads\nremoved", 0.18), ("assembly\nhours", 0.52), ("peak\nRAM (GB)", 0.84)]
         if key not in POOLED
-        else [("reads", 0.12), ("gold bp", 0.36), ("assembly", 0.61), ("peak GB", 0.87)]
+        else [
+            ("reads\nremoved", 0.12),
+            ("gold\nbases", 0.36),
+            ("assembly\nhours", 0.61),
+            ("peak\nRAM (GB)", 0.87),
+        ]
     )
     for text, frac in heads:
         ax.text(
@@ -856,9 +876,11 @@ def count_panel(ax, renderer, cells, key, *, title, xlabel, ylabels):
             color=NOTE,
             clip_on=False,
             transform=trans,
+            linespacing=1.15,
         )
     ax.set_xlabel(xlabel, labelpad=1)
-    ax.set_title(title, loc="left", pad=3)
+    # The title clears the two-line column headers to its right, which rise above the axes.
+    ax.set_title(title, loc="left", pad=11)
 
 
 def _asm_rss(row, key):

@@ -131,6 +131,9 @@ def test_check_viruses_fails_when_genomad_db_is_unset(check_cmd, tmp_path, capsy
 def test_check_lists_only_the_modules_databases(check_cmd, tmp_path, capsys):
     genomad = tmp_path / "genomad_db"
     genomad.mkdir()
+    # A marker file, not just the directory: an empty directory is reported INCOMPLETE, which is
+    # what an interrupted download leaves behind.
+    (genomad / "genomad_db.dbtype").write_bytes(b"\x00")
     rc = check_cmd.main(["viruses", "--config", _config(tmp_path, GENOMAD_DB=genomad)])
     out = capsys.readouterr().out
     assert rc == 0
@@ -228,6 +231,7 @@ def test_a_database_needed_by_many_steps_is_reported_once():
 
 
 def test_a_path_flag_is_checked_instead_of_the_config(tmp_path):
+    (tmp_path / "genomad_db.dbtype").write_bytes(b"\x00")
     errors, _ = dbcheck.preflight(
         Settings(), [("viruses", ["--genomad-db", str(tmp_path), "--skip-checkv"])]
     )

@@ -158,6 +158,8 @@ def main(argv: List[str]) -> int:
             bin_files = list_bins(args.bins)
             if not bin_files:
                 error("No fasta bins (%s) found in %s." % ("/".join(FASTA_EXTENSIONS), args.bins))
+            annotated: List[str] = []
+            failed: List[str] = []
             for i in bar(bin_files, desc="annotating bins", unit=" bin", total=len(bin_files)):
                 bin_name = os.path.splitext(i)[0]
                 if not dry_run():
@@ -166,20 +168,35 @@ def main(argv: List[str]) -> int:
                 rc = _annotate_one(
                     args, tool, env, os.path.join(prokka_out, bin_name), bin_name, tmp_bin, bakta_db
                 )
-                if rc != 0:
+                gff = os.path.join(prokka_out, bin_name, bin_name + gff_ext)
+                if dry_run():
+                    annotated.append(bin_name)
+                    continue
+                os.remove(tmp_bin)
+                # A failed annotator leaves no usable GFF, so the two checks are one verdict.
+                # Aborting here after warning "continuing with the next bin" stopped the run on
+                # the first bad bin, which is not what the message promised and not what the
+                # surrounding modules do.
+                if rc != 0 or not (os.path.isfile(gff) and os.path.getsize(gff)):
+                    failed.append(bin_name)
                     warning(
-                        "Annotation of %s exited with an error; continuing with the next bin."
+                        "Annotation of %s wrote no GFF file; continuing with the next bin."
                         % bin_name
                     )
-                gff = os.path.join(prokka_out, bin_name, bin_name + gff_ext)
-                if not dry_run():
-                    if not (os.path.isfile(gff) and os.path.getsize(gff)):
-                        error("Annotation of %s wrote no GFF file." % bin_name)
-                    os.remove(tmp_bin)
+                    continue
+                annotated.append(bin_name)
 
-            if not dry_run() and not os.listdir(prokka_out):
-                error("%s produced no output for any of the bins." % tool)
-            comm("%s finished annotating all the bins." % tool.upper())
+            if not dry_run() and not annotated:
+                error(
+                    "%s failed on all %d bin(s); no annotation was produced. The usual cause is a "
+                    "missing or incomplete database." % (tool, len(bin_files))
+                )
+            if failed:
+                warning(
+                    "%s failed on %d of %d bin(s): %s. They are left out of the annotation tables."
+                    % (tool, len(failed), len(bin_files), ", ".join(failed))
+                )
+            comm("%s annotated %d of %d bins." % (tool.upper(), len(annotated), len(bin_files)))
             ckpt.done("prokka")
         else:
             comm("skipping %s annotation (already done; --resume)" % tool.upper())
@@ -193,11 +210,17 @@ def main(argv: List[str]) -> int:
             ensure_dir(translated)
             ensure_dir(untranslated)
             for i in sorted(os.listdir(prokka_out)):
-                _grep_product(
-                    os.path.join(prokka_out, i, i + gff_ext), os.path.join(funct, i + ".gff")
-                )
-                shutil.copy(os.path.join(prokka_out, i, i + ".faa"), translated)
-                shutil.copy(os.path.join(prokka_out, i, i + ".ffn"), untranslated)
+                gff = os.path.join(prokka_out, i, i + gff_ext)
+                faa = os.path.join(prokka_out, i, i + ".faa")
+                ffn = os.path.join(prokka_out, i, i + ".ffn")
+                # A bin the annotator failed on, or one a --resume interrupted mid-run, has a
+                # directory and no files in it. Copying unguarded raised FileNotFoundError.
+                if not all(os.path.isfile(path) for path in (gff, faa, ffn)):
+                    warning("%s has no complete annotation; leaving it out of the tables." % i)
+                    continue
+                _grep_product(gff, os.path.join(funct, i + ".gff"))
+                shutil.copy(faa, translated)
+                shutil.copy(ffn, untranslated)
 
             comm("You will find the bin annotation gff files in %s." % funct)
             warning(

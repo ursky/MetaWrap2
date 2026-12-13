@@ -1,8 +1,8 @@
 """`metawrap2 benchmark list|fetch|run|score`: benchmark MetaWrap2's options on known-truth data.
 
 Defaults are chosen on measured quality, with cost reported alongside. Datasets and comparisons
-are declared as data, and results go to a committed TSV so a changed default is reviewed with its
-numbers.
+are declared as data, and results go to an append-only TSV per dataset under ``benchmarks/results/``
+(gitignored), which the registry's notes quote the numbers from.
 
 Subcommands, in order of use:
 
@@ -37,7 +37,11 @@ from ..constants import is_refined_bins_dirname
 
 
 def default_results(dataset_name: str) -> str:
-    """Default results file for a dataset. It is committed, so a regression shows as a diff.
+    """Default results file for a dataset: one append-only TSV per dataset.
+
+    ``benchmarks/results/`` is gitignored, so this file is local to the machine that ran the
+    benchmark and a changed default is reviewed from the numbers quoted in the registry's notes,
+    not from a diff of this file.
 
     Relative to the registry (the checkout), not the current directory. A relative path wrote a
     second results file when scoring was run outside the repository root.
@@ -458,10 +462,17 @@ def _assess_variant(
     if not outstanding and not amber_outstanding:
         return bin_sets
 
-    print(
-        "  %-30s assessing %d bin set(s): %s"
-        % (variant, len(outstanding), ", ".join(os.path.basename(p) for p in outstanding))
-    )
+    if outstanding:
+        print(
+            "  %-30s assessing %d bin set(s): %s"
+            % (variant, len(outstanding), ", ".join(os.path.basename(p) for p in outstanding))
+        )
+    else:
+        # Only AMBER is left, and it scores every set of the variant in one run against the truth.
+        print(
+            "  %-30s every bin set is scored; running AMBER over all %d of them"
+            % (variant, len(bin_sets))
+        )
     _assess.assess_bins(
         root,
         metrics=metrics,
@@ -568,6 +579,30 @@ def _gunc_bin_set(path: str, root: str, sample: str) -> str:
     return "" if relative == _GUNC_FINAL_DIR else relative
 
 
+def _checkm_bin_set(path: str) -> str:
+    """Which bin set the native CheckM report at *path* describes, or the empty label.
+
+    CheckM writes into ``<bin set>.checkm/``, and MetaWrap1-style tables are named
+    ``<bin set>.checkm.tsv``, so the path names the bins. The label matters because two reports
+    recorded under the plain metric name share a key, and
+    :func:`metawrap2.benchmark.scoring.value_against_cost` keeps the last row: the variant's
+    headline MAG count would be whichever set ``os.walk`` reached last.
+
+    Anything else gives the empty label, which :func:`_for_bin_set` treats as the variant's own
+    figure, as a report sitting directly in the variant's directory is.
+    """
+    name = os.path.basename(path)
+    if name.endswith(".checkm.tsv"):
+        return name[: -len(".checkm.tsv")]
+    directory = os.path.dirname(path)
+    while directory and not directory.endswith(".checkm"):
+        parent = os.path.dirname(directory)
+        if parent == directory:
+            return ""
+        directory = parent
+    return os.path.basename(directory)[: -len(".checkm")] if directory else ""
+
+
 def _has_sibling_stats(path: str) -> bool:
     """True if a normalised ``.stats.tsv`` exists for the same bins as the native report at *path*.
 
@@ -646,9 +681,10 @@ def _collect_scores(
             elif name in ("quality_report.tsv",) or name.endswith(".checkm.tsv"):
                 if _has_sibling_stats(path):
                     continue
+                label = _checkm_bin_set(path)
                 counts = _scoring.quality_counts(_scoring.bin_quality(path))
                 for metric, count in sorted(counts.items()):
-                    add(metric, float(count), name, sample)
+                    add(_for_bin_set(metric, label, ranked_bin_set), float(count), name, sample)
             elif "maxCSS_level" in name and name.endswith(".tsv"):
                 fraction = _scoring.gunc_pass_fraction(path)
                 if fraction is not None:

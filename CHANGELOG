@@ -1,3 +1,47 @@
+MetaWrap2 v=2.1.11
+	assembly --filter-reads has never worked, and three separate defects each stopped it: the command
+		built for mw2norm held a flag and its value in one shell word, the vendored Rust source was in no
+		package-data pattern so install-env norm had nothing to build from a wheel, and quickstart asked
+		for the tool name where the compile step was gated on the environment name. 2.1.9 shipped the
+		feature unusable and 2.1.10 wrongly said it had been fixed.
+	About 130 further defects are fixed here. The ones that change a result: classify_bins wrote an empty bin_taxonomy.tsv and
+		reported success, viruses reported success when genomad failed on every input and wrote its
+		plasmid table without the header amr reads, the depth quantifier wrote genome length into a
+		sample abundance column, blobology gave all-zero coverage on any assembly with described
+		headers, Binning_refiner dropped contigs whose names contain a double underscore, duplicate
+		sample names dropped a sample's reads, and sam_to_fastq emitted reverse-strand reads without
+		reverse-complementing them. Stale state read as complete: --resume reused outputs after the
+		parameters changed, metaspades restarted from a leftover log under --force, truncated BAMs and
+		read splits were accepted. The run and cohort drivers never installed the stop-signal handlers
+		their modules rely on, so a scheduler kill orphaned process trees and Ctrl-C ran the rest of the
+		queue. Eight install and database defects, including dev/release.sh pushing main when no CI run
+		was found at all. -c and -x are now inclusive in every reader of this software's own
+		thresholds, where refinement.passes was strict and the post-consolidation cut was not, so a bin
+		at exactly the requested completeness or contamination was in one output of a run and missing
+		from the next step's input; mimag.assess stays strict because MIMAG is. No flag default moves,
+		but counts that were wrong will differ, and a bin on either bound is now kept.
+	Five additions. The read filter is a module of its own, metawrap2 filter_reads, so it can be run
+		without an assembly; it stays off by default on assembly and is on by default for each group's
+		assembly in a grouped study, though not for a whole-cohort co-assembly, which is the largest
+		group and where the filter costs the most. group_samples re-chooses its groups on a resume when
+		the settings that decide them change, which it did not notice before. --cleanup, off by default,
+		removes the large intermediates of read_qc, assembly, binning, reassemble_bins and coverage,
+		refusing anything outside the module's own output, anything a later step declares as an input,
+		and any path the user passed in. The depth stage of coverage and binning is about eleven times
+		faster on 18 BAMs, 60.1 seconds to 5.3, its row consumer now a dependency-free Rust program,
+		with the depth table byte-identical to the old path at every setting and BAM count tested.
+	run and cohort can export a sample sheet from a directory of paired reads. --write-sheet FILE.toml
+		records the pairs that discovery found, with absolute paths and the co-assembly mode, then
+		exits before workflow setup; an existing sheet is never overwritten. Contributed by Matthew
+		Nguyen in pull request 14.
+	reassemble_bins could recruit a chimeric read pair: mate pairing did not check that two records
+		name the same read, which is invisible on an aligner's own output and wrong on a re-sorted or
+		merged alignment. The SAM FLAG bits now have one definition rather than five copies, one of
+		which had drifted, and gc_cov_annotate's per-base GC scan is 5.2 times faster.
+	The checks a contributor and CI run are also faster: the suite runs in parallel, lint and format run
+		once per commit instead of once per interpreter, and a push tests the two ends of the supported
+		range.
+
 MetaWrap2 v=2.1.10
 	The read filter 2.1.9 added was unusable outside this project: mw2norm is on no conda channel and
 		the command assembly built for it carried two flags the available build rejects. It now installs

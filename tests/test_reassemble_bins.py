@@ -123,3 +123,30 @@ def test_every_module_that_scores_bins_defaults_to_checkm2():
     assert bin_refinement._parse_args(refine).checkm2 is True
     reassemble = ["-b", "b", "-o", "o", "-1", "r1", "-2", "r2"]
     assert reassemble_bins._parse_args(reassemble).checkm2 is True
+
+
+def test_concurrent_reassemblies_each_get_a_share_of_the_memory_budget(tmp_path):
+    """SPAdes sizes its pools from -m rather than waiting, so the whole budget each over-commits.
+
+    --parallel divided the threads one per bin and left memory alone, so a 32-core 128 GB host ran
+    32 spades.py processes each told it could use ~115 GB.
+    """
+    assert reassemble_bins.parallel_memory_gb(128, 1) == 128
+    assert reassemble_bins.parallel_memory_gb(128, 4) == 32
+    assert reassemble_bins.parallel_memory_gb(128, 32) == 4
+    # Never so small that every bin fails instead.
+    assert reassemble_bins.parallel_memory_gb(16, 64) == reassemble_bins.SPADES_MIN_MEMORY_GB
+
+
+def test_a_zero_cut_off_is_refused_because_it_writes_no_reads(capsys):
+    """The filter keeps pairs with *fewer* than the cut-off mismatches, so 0 keeps none.
+
+    --strict-cut-off 0 was accepted and produced no <bin>.strict_*.fastq, so SPAdes never ran for
+    the strict candidate, the style won zero bins, and the only hint was a 0 in the summary.
+    """
+    base = ["-b", "b", "-o", "o", "-1", "r1", "-2", "r2"]
+    with pytest.raises(SystemExit):
+        reassemble_bins._parse_args(base + ["--strict-cut-off", "0"])
+    with pytest.raises(SystemExit):
+        reassemble_bins._parse_args(base + ["--permissive-cut-off", "0"])
+    assert reassemble_bins._parse_args(base + ["--strict-cut-off", "1"]).strict == 1

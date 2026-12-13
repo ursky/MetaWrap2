@@ -162,14 +162,31 @@ else:
 
 
 # create folder to hold bins with renamed contig name
-combined_all_bins_file = "%s/%s/combined_all_bins.fasta" % (wd, output_folder)
 separator = "__"
+# MetaWrap2 modification: the per-contig assignments are collected here, while the folder, the
+# bin and the contig name are still three separate strings. Upstream concatenated every renamed
+# bin into one fasta and split the composite id back apart on the separator, which loses any
+# contig whose own name contains "__": the dict was keyed on the first field of the contig name
+# and the export loop below matched on the last, so such contigs were dropped from the written
+# bin and distinct contigs sharing a first field were merged into one entry. Contig names with
+# "__" arise from reference-derived assemblies and from the '='-to-'_' normalisation in
+# bin_refinement._fix_contig_naming.
+#: contig -> {input folder: the bin of that folder holding the contig}
+contig_bin_dict = {}
+contig_length_dict = {}
+#: Contigs a single bin set put in more than one of its own bins, which leaves the set's
+#: assignment for them ambiguous.
+ambiguous_contigs = 0
+#: Composite id -> contig name, for the first folder only, which is the file the export loop
+#: re-reads to pull sequences out of.
+first_folder_contig_names = {}
 for each_folder in input_bin_folder_list:
     sleep(1)
     print("Add folder/bin name to contig name for %s bins" % each_folder)
     os.mkdir("%s/%s/%s_new" % (wd, output_folder, each_folder))
     # add binning program and bin id to metabat_bin's contig name
-    each_folder_bins = folder_bins_dict[each_folder]
+    # Sorted so that an ambiguous assignment resolves the same way on every run.
+    each_folder_bins = sorted(folder_bins_dict[each_folder])
     for each_bin in each_folder_bins:
         bin_file_name, bin_file_ext = os.path.splitext(each_bin)
         each_bin_content = SeqIO.parse("%s/%s/%s" % (wd, each_folder, each_bin), "fasta")
@@ -179,13 +196,22 @@ for each_folder in input_bin_folder_list:
             "w",
         )
         for each_contig in each_bin_content:
+            each_contig_name = each_contig.id
             each_contig_new_id = "%s%s%s%s%s" % (
                 each_folder,
                 separator,
                 bin_file_name,
                 separator,
-                each_contig.id,
+                each_contig_name,
             )
+            assignments = contig_bin_dict.setdefault(each_contig_name, {})
+            if each_folder in assignments:
+                ambiguous_contigs += 1
+            else:
+                assignments[each_folder] = "%s%s%s" % (each_folder, separator, bin_file_name)
+            contig_length_dict[each_contig_name] = len(each_contig.seq)
+            if each_folder == input_bin_folder_list[0]:
+                first_folder_contig_names[each_contig_new_id] = each_contig_name
             each_contig.id = each_contig_new_id
             each_contig.description = ""
             SeqIO.write(each_contig, new, "fasta")
@@ -197,41 +223,26 @@ for each_folder in input_bin_folder_list:
     )
     os.system("rm -r %s/%s/%s_new" % (wd, output_folder, each_folder))
 
-# combine all modified bins together
 sleep(1)
-print("Combine all bins together")
-# MetaWrap2 modification: concatenate one combined-bins file per input folder, in order, for
-# any number of folders (upstream had separate branches for 2 and 3).
-pwd_combined_folder_bins = [
-    "%s/%s/combined_%s_bins.fa" % (wd, output_folder, folder) for folder in input_bin_folder_list
-]
-with open(combined_all_bins_file, "w") as combined_out:
-    for each_combined in pwd_combined_folder_bins:
-        with open(each_combined) as each_in:
-            shutil.copyfileobj(each_in, combined_out)
+if ambiguous_contigs:
+    print(
+        "%d contig(s) are in more than one bin of the same bin set; for that set the first of "
+        "its bins in name order was used" % ambiguous_contigs
+    )
 
-combined_all_bins = SeqIO.parse(combined_all_bins_file, "fasta")
-contig_bin_dict = {}
-contig_length_dict = {}
-for each in combined_all_bins:
-    each_id_split = each.id.split(separator)
-    folder_name = each_id_split[0]
-    bin_name = each_id_split[1]
-    contig_id = each_id_split[2]
-    length = len(each.seq)
-    if contig_id not in contig_bin_dict:
-        contig_bin_dict[contig_id] = ["%s%s%s" % (folder_name, separator, bin_name)]
-        contig_length_dict[contig_id] = length
-    elif contig_id in contig_bin_dict:
-        contig_bin_dict[contig_id].append("%s%s%s" % (folder_name, separator, bin_name))
 contig_assignments_file = "%s/%s/contig_assignments.txt" % (wd, output_folder)
 contig_assignments = open(contig_assignments_file, "w")
 
 
-for each in contig_bin_dict:
-    if len(contig_bin_dict[each]) == len(input_bin_folder_list):
+# MetaWrap2 modification: the test is on how many distinct bin sets claim the contig. Upstream
+# counted bin memberships, so a contig in two bins of one set and in no bin of another passed the
+# "every input set agrees" test for two sets, and the refined bin it seeded came from one binner.
+for each in sorted(contig_bin_dict):
+    assignments = contig_bin_dict[each]
+    if len(assignments) == len(input_bin_folder_list):
+        sources = [assignments[folder] for folder in input_bin_folder_list]
         contig_assignments.write(
-            "%s\t%s\t%s\n" % ("\t".join(contig_bin_dict[each]), each, contig_length_dict[each])
+            "%s\t%s\t%s\n" % ("\t".join(sources), each, contig_length_dict[each])
         )
 
 contig_assignments.close()
@@ -264,7 +275,6 @@ for each in contig_assignments_sorted:
         current_match_contigs.append(current_contig)
         current_length_total += current_length
     elif current_match != matched_bins:
-        refined_bin_name = "refined_bin%s" % n
         if current_length_total >= bin_size_cutoff:
             contig_assignments_sorted_one_line.write(
                 "Refined_%s\t%s\t%sbp\t%s\n"
@@ -342,9 +352,14 @@ for each_refined_bin in refined_bins:
     refined_bin_handle = open(refined_bin_file, "w")
     input_contigs_file = "%s/%s/combined_%s_bins.fa" % (wd, output_folder, input_bin_folder_list[0])
     input_contigs = SeqIO.parse(input_contigs_file, "fasta")
+    # MetaWrap2 modification: the contig name comes from the map built while the ids were
+    # composed, so a contig whose name contains the separator still matches. Each contig is
+    # written at most once: the first folder's combined file holds it once per bin it is in.
+    wanted = set(each_refined_bin_contig)
     for each_input_contig in input_contigs:
-        each_input_contig_id = each_input_contig.id.split(separator)[-1]
-        if each_input_contig_id in each_refined_bin_contig:
+        each_input_contig_id = first_folder_contig_names.get(each_input_contig.id)
+        if each_input_contig_id in wanted:
+            wanted.discard(each_input_contig_id)
             each_input_contig.id = each_input_contig_id
             each_input_contig.description = ""
             SeqIO.write(each_input_contig, refined_bin_handle, "fasta")
@@ -358,7 +373,6 @@ separated_2_handle.close()
 sleep(1)
 print("\nDeleting temporary files")
 os.system("rm %s" % contig_assignments_file)
-os.system("rm %s" % (combined_all_bins_file))
 os.system("rm %s/%s/*.fa" % (wd, output_folder))
 os.system("rm %s" % (contig_assignments_file_sorted))
 os.system("rm %s" % (contig_assignments_file_sorted_one_line))

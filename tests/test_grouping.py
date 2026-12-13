@@ -214,6 +214,32 @@ def test_a_cut_at_k_returns_k_groups_whatever_the_merge_heights_are():
     assert grouping.ward_partition(distance, 2) == [[0, 1], [2]]
 
 
+def test_a_similarity_the_pairwise_table_was_not_read_for_is_named(tmp_path):
+    """`read_pairwise` keeps four fields; any other one gave a bare KeyError on the first row."""
+    pairs = {("A", "B"): {"average_containment": 0.5}, ("B", "A"): {"average_containment": 0.5}}
+    with pytest.raises(ValueError, match="max_containment_ani"):
+        grouping.distance_matrix(pairs, ["A", "B"], field_name="max_containment_ani")
+
+
+def test_the_annealer_reports_the_changes_it_accepted_and_the_ones_it_proposed():
+    """`moves` is the accepted-move counter hill_climb keeps, so anneal must not put its budget there."""
+    result = grouping.anneal(BLOCKS, [[0, 2], [1, 3]], TH, iterations=200, rng_seed=1)
+    assert result.proposals == 200
+    assert result.moves + result.swaps <= 200
+    assert result.moves >= 0 and result.swaps >= 0
+
+
+def test_two_groups_of_equal_load_are_split_in_group_order():
+    """Technical replicates give equal loads, and quicksort broke the tie by NumPy's internals."""
+    # Four samples, each holding its own pair of hashes, so every group of two carries two hashes.
+    counts = np.zeros((8, 4), dtype=np.int32)
+    for sample in range(4):
+        counts[2 * sample : 2 * sample + 2, sample] = 20
+    first = grouping.divide(counts, TH, budget_hashes=2)
+    for _ in range(5):
+        assert grouping.divide(counts, TH, budget_hashes=2) == first
+
+
 def test_a_pair_the_comparison_omitted_counts_as_sharing_nothing(tmp_path):
     """branchwater's pairwise omits pairs below its threshold; a missing row is distance 1.0."""
     path = tmp_path / "pairwise.csv"
@@ -256,6 +282,69 @@ def test_a_group_table_without_a_header_is_refused(tmp_path):
     path.write_text("A\tG00\nB\tG00\n")
     with pytest.raises(ValueError, match="sample<TAB>group"):
         grouping.read_groups(str(path))
+
+
+def test_a_partition_the_user_supplied_keeps_its_own_group_names():
+    """`--grouper none` writes back the names the partition came with, so the step is idempotent."""
+    given = {"S1": "healthy", "S2": "healthy", "S3": "disease", "S4": "disease"}
+    samples = ["S1", "S2", "S3", "S4"]
+    groups = grouping.groups_from_labels(given, samples)
+    assert grouping.group_names(groups, samples, given) == ["healthy", "disease"]
+    assert grouping.group_labels(groups, samples, given) == [
+        ("S1", "healthy"),
+        ("S2", "healthy"),
+        ("S3", "disease"),
+        ("S4", "disease"),
+    ]
+
+
+def test_a_search_that_moved_samples_off_its_seed_drops_the_seeds_names():
+    """The seed's names no longer describe the partition, so the numbered names are used."""
+    given = {"S1": "healthy", "S2": "healthy", "S3": "disease", "S4": "disease"}
+    samples = ["S1", "S2", "S3", "S4"]
+    moved = grouping.group_names([[0, 2], [1, 3]], samples, given)
+    assert moved == ["G00", "G01"]
+
+
+def test_two_groups_that_would_share_a_supplied_name_fall_back_to_the_numbers():
+    """One directory cannot hold two co-assemblies, so a colliding label is not carried over."""
+    given = dict.fromkeys(["A", "B", "C", "D"], "site1")
+    names = grouping.group_names([[0, 1], [2, 3]], ["A", "B", "C", "D"], given)
+    assert names == ["G00", "G01"]
+
+
+def test_a_group_name_that_cannot_be_a_directory_is_refused(tmp_path):
+    """Group names become assembly directory names, so they are checked on the way in."""
+    path = tmp_path / "groups.tsv"
+    path.write_text("sample\tgroup\nA\tsite/1\n")
+    with pytest.raises(ValueError, match="cannot be a directory name"):
+        grouping.read_groups(str(path))
+
+
+def test_a_sample_named_twice_in_a_group_table_is_refused(tmp_path):
+    """The table folds to one entry per name, so a repeat would drop a read set unannounced."""
+    path = tmp_path / "groups.tsv"
+    path.write_text("sample\tgroup\nA\tG00\nB\tG00\nA\tG01\n")
+    with pytest.raises(ValueError, match="more than once"):
+        grouping.read_groups(str(path))
+
+
+def test_two_samples_of_one_name_get_a_row_and_a_stats_label_each():
+    """A label looked up by sample name reported two groups as one and lost the other.
+
+    `collect_pairs` names a sample after its file, so two cohorts sharing accession basenames
+    reach here as one name twice. Both tables are keyed on the group's position instead.
+    """
+    counts = np.array([[6, 6, 0], [0, 0, 6]], dtype=np.int32)
+    matrix = _matrix(counts, samples=["A", "B", "A"])
+    rows = grouping.stats_rows(matrix, [[0, 1], [2]], TH)
+    assert [row["group"] for row in rows] == ["G00", "G01"]
+    assert [row["members"] for row in rows] == ["A;B", "A"]
+    assert grouping.group_labels([[0, 1], [2]], ["A", "B", "A"]) == [
+        ("A", "G00"),
+        ("B", "G00"),
+        ("A", "G01"),
+    ]
 
 
 def test_the_rescued_column_is_the_only_reader_of_t_low():

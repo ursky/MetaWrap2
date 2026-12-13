@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "metawrap2"
-version = "2.1.10"
+version = "2.1.11"
 description = "MetaWrap2: a benchmarked pipeline for genome-resolved metagenomics, from reads to MAGs and their functions"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -69,9 +69,18 @@ biom = ["biom-format>=2.1.16", "h5py>=3.0"]
 # ANCOM-BC for differential abundance. scikit-bio has it natively as of 0.7.1; other
 # implementations are R packages.
 stats = ["scikit-bio>=0.7.1"]
+# YAML sample sheets. `run`, `cohort` and `install-db --for-sheet` accept .toml or .yaml, and the
+# YAML path needs PyYAML. Optional because TOML is the documented format and is in the standard
+# library; declared so `pip install 'metawrap2[yaml]'` is an answer to the ImportError
+# `commands.run` raises, which previously named no extra because there was none.
+yaml = ["PyYAML>=6,<7"]
 dev = [
     "pytest>=7.0",
     "pytest-cov>=4.0",
+    # The suite is CPU-bound and process-parallel: `-n auto` runs it in about half the time on a
+    # CI runner and in a third of it on a workstation. tests/run_on_small_machine.py resolves
+    # `auto` against the real host, since it has already told this process the machine is small.
+    "pytest-xdist>=3.0",
     # Lint/type tools are pinned so CI, the pre-push hooks and local runs use the same versions
     # (a newer tool with new rules can break CI).
     "ruff==0.16.8",
@@ -108,7 +117,36 @@ where = ["src"]
 # src/metawrap2/data/kegg/modules_table.tsv for wheel installs (`pip install -e .` reads the
 # checkout and did not show it). Everything under data/ is a reference table some module loads
 # at runtime; tests/test_packaging_data.py fails if any of them is not covered.
-"metawrap2" = ["envs/*.yaml", "envs/locks/*.lock", "envs/README.md", "data/**/*"]
+#
+# mw2norm/ is the vendored Rust source `metawrap2 install-env norm` compiles, for the same reason
+# the env yamls ship: it is needed after a plain `pip install metawrap2`, where there is no
+# checkout to build from. mw2norm/ has no __init__.py, so packages.find does not see it and every
+# file it needs has to be named here.
+#
+# The dotted paths are listed separately because setuptools expands these patterns with `glob`,
+# which skips names beginning with a dot. Omitting them shipped a tree cargo rejects: `.cargo/
+# config.toml` is what redirects crates.io to vendor/ (and cargo only finds it by walking up from
+# the working directory), and `--offline` verifies each vendored crate against its own
+# `.cargo-checksum.json`. mw2norm/target/ is a build directory and is deliberately not shipped.
+"metawrap2" = [
+    "envs/*.yaml",
+    "envs/locks/*.lock",
+    "envs/README.md",
+    "data/**/*",
+    # mw2depth has no dependencies, so it needs no vendor tree and no dotted paths.
+    "mw2depth/Cargo.toml",
+    "mw2depth/Cargo.lock",
+    "mw2depth/src/**/*",
+    "mw2norm/Cargo.toml",
+    "mw2norm/Cargo.lock",
+    "mw2norm/.cargo/config.toml",
+    "mw2norm/src/**/*",
+    "mw2norm/vendor/**/*",
+    "mw2norm/vendor/*/.cargo-checksum.json",
+    "mw2norm/vendor/*/.cargo_vcs_info.json",
+    "mw2norm/vendor/*/.rustfmt.toml",
+    "mw2norm/vendor/*/.github/**/*",
+]
 
 [tool.ruff]
 line-length = 100
@@ -151,9 +189,14 @@ known_first_party = ["metawrap2"]
 extend_skip_glob = ["src/metawrap2/vendor/*"]
 
 [tool.mypy]
-# No fixed python_version: each CI matrix job runs mypy under its own interpreter, so it both
-# checks that Python version and parses third-party stubs (e.g. numpy's PEP 695 `type` aliases)
-# with a matching grammar. Pinning to 3.10 made mypy reject newer numpy stubs on 3.12/3.13.
+# No fixed python_version: mypy checks the code against the interpreter it runs under, and parses
+# third-party stubs (e.g. numpy's PEP 695 `type` aliases) with a matching grammar. Pinning to 3.10
+# while running on a newer interpreter made mypy reject newer numpy stubs on 3.12/3.13.
+#
+# Because the verdict depends on the interpreter, mypy does not run once alongside ruff and black.
+# CI gives it its own `types` job over 3.10 and 3.14, the two ends of requires-python, each with
+# that version's own dependencies installed; dev/check_release.sh runs the same two locally.
+# Running only on the floor stopped catching typing regressions that appear on 3.11 and later.
 files = ["src/metawrap2"]
 exclude = "src/metawrap2/vendor"
 # Settings for a codebase with untyped scientific dependencies: annotations are checked where

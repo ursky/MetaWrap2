@@ -13,7 +13,7 @@ to cell abundance and must not be divided by genome size. Only read counts (raw 
 ``aligned_bases / MAG_length``, so it biases the gene content term ``n(g,k)``, not the abundance
 term.
 
-Three units are reported:
+Two units are reported, one file each:
 
 =================================  ==========================================================
 unit                               what it is comparable across
@@ -22,8 +22,11 @@ unit                               what it is comparable across
                                    CoDA methods and must not go into a raw t-test
 ``per_genome_equivalent``          samples, which is what makes it the unit to report; needs
                                    SingleM's prokaryotic_fraction as the denominator
-``length_normalised``              genes, since a short gene otherwise collects fewer reads
 =================================  ==========================================================
+
+A per-kilobase unit is not offered. It would need a length for each KO or module, and a KO is a
+set of genes of different lengths, so there is no length to divide by. Read counts are made
+cell-proportional through :attr:`GenomeAbundance.cell_proportional` instead.
 
 The module also reports the fraction of a sample's functional signal attributable to MAGs. Across
 92,187 metagenomes about 10% of assembled base pairs reach a medium- or high-quality MAG, and the
@@ -40,18 +43,21 @@ from typing import Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 
 class Unit(Enum):
-    """The denominator a value is expressed over. Written on every row."""
+    """The denominator a value is expressed over. Written on every row.
+
+    Every member is written to a file, so a reader who sees one here can look for the table. A
+    ``length_normalised`` member was declared with no writer, which sent readers looking for a
+    ``*_length_normalised.tsv`` that is never produced.
+    """
 
     RELATIVE = "relative"
     PER_GENOME_EQUIVALENT = "per_genome_equivalent"
-    LENGTH_NORMALISED = "length_normalised"
 
 
 #: What each unit may be compared across. Written into the output beside each value.
 UNIT_COMPARABLE: Mapping[str, str] = {
     Unit.RELATIVE.value: "within one sample only; compositional, needs CoDA methods",
     Unit.PER_GENOME_EQUIVALENT.value: "across samples",
-    Unit.LENGTH_NORMALISED.value: "across gene families within one sample",
 }
 
 
@@ -138,21 +144,6 @@ def to_genome_equivalents(
             % (prokaryotic_fraction,)
         )
     return {feature: value / prokaryotic_fraction for feature, value in features.items()}
-
-
-def to_length_normalised(
-    features: Mapping[str, float], lengths: Mapping[str, float]
-) -> Dict[str, float]:
-    """Per kilobase of the feature, so two gene families can be compared with each other.
-
-    Needed for between-gene comparisons: at equal cellular abundance a 3 kb gene collects ten times
-    the reads of a 300 bp gene. A feature with no known length is passed through unchanged.
-    """
-    out: Dict[str, float] = {}
-    for feature, value in features.items():
-        length = lengths.get(feature)
-        out[feature] = value / (length / 1000.0) if length else value
-    return out
 
 
 @dataclass(frozen=True)
@@ -280,14 +271,18 @@ def contributors_per_feature(
     """How many genomes contribute to each feature in one sample.
 
     Distinguishes a feature carried by one genome from one carried by many at the same abundance.
+
+    A copy number of 0 is not a contribution, which is how :func:`feature_abundance` treats it.
+    Counting those genomes inflated every count with genomes that do not carry the feature.
     """
     counts: Dict[str, int] = defaultdict(int)
     present = {
         entry.genome for entry in abundances if entry.sample == sample and entry.cell_proportional
     }
     for genome in present:
-        for feature in per_genome.get(genome, {}):
-            counts[feature] += 1
+        for feature, copies in per_genome.get(genome, {}).items():
+            if copies:
+                counts[feature] += 1
     return dict(counts)
 
 

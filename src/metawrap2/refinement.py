@@ -17,11 +17,29 @@ from __future__ import annotations
 import os
 import shutil
 import sys
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 
 from .constants import BIN_EXTENSION, OVERLAP_THRESHOLD, STATS_SUFFIX, bin_filename, bin_stem
 from .io.seqio import contig_id, iter_fasta
 from .utils import bin_name_from_filename, quality_score
+
+
+def is_stats_header(cut: Sequence[str]) -> bool:
+    """Whether a split ``.stats`` row is the header rather than a bin.
+
+    The completeness column holds a number in a bin's row and the column's name in the header, so
+    the name is looked for in that cell. Every reader used to skip any row containing
+    "completeness" or "compl" anywhere, which dropped a bin named that way from the quality cut
+    with no message.
+
+    The first cell is checked too, in case a table arrives with its columns in another order,
+    which would otherwise be read as a bin and raise ValueError.
+    """
+    if not cut:
+        return False
+    if cut[0].strip().lower() in ("bin", "bin id", "bin_id", "genome", "name"):
+        return True
+    return len(cut) > 1 and cut[1].strip().lower().startswith("compl")
 
 
 def _read_stats(path: str) -> Tuple[str, Dict[str, str], Dict[str, Tuple[float, ...]]]:
@@ -36,11 +54,13 @@ def _read_stats(path: str) -> Tuple[str, Dict[str, str], Dict[str, Tuple[float, 
     stats: Dict[str, Tuple[float, ...]] = {}
     with open(path) as fh:
         for line in fh:
-            if "completeness" in line:
-                header = line
-                continue
             cut = line.rstrip("\n").split("\t")
             if len(cut) < 3:
+                continue
+            # The header is recognised by its completeness cell. Searching the whole line for
+            # "completeness" dropped any bin whose name contains it.
+            if is_stats_header(cut):
+                header = line
                 continue
             name = cut[0] + BIN_EXTENSION
             raw[name] = line
@@ -59,10 +79,15 @@ def _bin_contig_lengths(bin_path: str) -> Dict[str, int]:
 
 
 def _overlap_percent(a: Dict[str, int], b: Dict[str, int]) -> float:
-    """Return the max directional length-overlap percentage between two bins."""
-    match_a = sum(b[c] for c in a if c in b)
+    """Return the max directional length-overlap percentage between two bins.
+
+    Each direction is measured with that bin's own lengths. The shared part used to be summed
+    from the other bin, which gives the same number while both sets hold the same sequence for a
+    shared contig and skews the ratio as soon as one side is trimmed.
+    """
+    match_a = sum(a[c] for c in a if c in b)
     mismatch_a = sum(a[c] for c in a if c not in b)
-    match_b = sum(a[c] for c in b if c in a)
+    match_b = sum(b[c] for c in b if c in a)
     mismatch_b = sum(b[c] for c in b if c not in a)
     ratio_a = 100.0 * match_a / (match_a + mismatch_a) if (match_a + mismatch_a) else 0.0
     ratio_b = 100.0 * match_b / (match_b + mismatch_b) if (match_b + mismatch_b) else 0.0
@@ -74,10 +99,23 @@ def passes(
 ) -> bool:
     """Return whether a bin passes the quality thresholds.
 
-    Both comparisons are strict, as in the original MetaWrap1 and all benchmark runs. Every code
-    path uses this function so a bin exactly on a threshold is treated the same everywhere.
+    Both comparisons are inclusive, which is what `-c` and `-x` mean everywhere else: the help
+    text, the module documentation and every figure axis state the thresholds as ">=" completeness
+    and "<=" contamination, and the post-consolidation cut has always read them that way
+    (`bin_refinement.good_bins` and its tiered and refiner variants, and
+    `scripts/choose_best_bin.py`).
+
+    This function was strict on both bounds until 2.1.11, so a bin at exactly the requested
+    completeness or contamination was kept by the cut and dropped by every selector that calls
+    this: `select_passing`, `copy_passing`, `consolidate` and `consolidation.select`. The same bin
+    was therefore in `metawrap_70_10_bins` and absent from `passing_70_10_bins`, which is a
+    difference no threshold a user typed can explain.
+
+    `mimag.assess` is strict on its high-quality bounds and stays strict. It implements the
+    published MIMAG definition of a high-quality draft, which is more than 90% complete and less
+    than 5% contaminated, and that is a standard rather than a setting of this software.
     """
-    return completeness > min_completion and contamination < max_contamination
+    return completeness >= min_completion and contamination <= max_contamination
 
 
 def select_passing(
@@ -216,7 +254,9 @@ def consolidate(
 
     with open(out_folder + STATS_SUFFIX, "w") as fh:
         fh.write("".join(new_summary))
-    return bin_ct
+    # bin_ct is the next bin number, so the count is one less. It used to be returned as it
+    # stands, which reads as one bin for an empty merge.
+    return bin_ct - 1
 
 
 def dereplicate(stats_file: str, bins_folder: str, out_folder: str, mode: str = "best") -> None:
@@ -229,10 +269,8 @@ def dereplicate(stats_file: str, bins_folder: str, out_folder: str, mode: str = 
     bin_scores: Dict[str, float] = {}
     with open(stats_file) as fh:
         for line in fh:
-            if "completeness" in line:
-                continue
             cut = line.rstrip("\n").split("\t")
-            if len(cut) < 3:
+            if len(cut) < 3 or is_stats_header(cut):
                 continue
             extra = float(cut[5]) if len(cut) > 5 else 0.0
             bin_scores[cut[0]] = quality_score(float(cut[1]), float(cut[2]), extra)

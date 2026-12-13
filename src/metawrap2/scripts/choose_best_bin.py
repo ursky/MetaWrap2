@@ -24,6 +24,7 @@ import sys
 from typing import Dict, Iterable, List, NamedTuple, Optional, Tuple
 
 from ..constants import CONTAMINATION_WEIGHT
+from ..refinement import is_stats_header
 
 #: Column positions in a MetaWrap2 ``.stats`` file (see metawrap2.checkm.STATS_HEADER).
 _BIN, _COMPLETENESS, _CONTAMINATION, _N50 = 0, 1, 2, 5
@@ -58,9 +59,12 @@ def parse_stats(lines: Iterable[str]) -> List[BinVersion]:
     """Parse ``.stats`` lines into :class:`BinVersion` records, skipping the header."""
     versions: List[BinVersion] = []
     for line in lines:
-        if "contamination" in line:  # header row
-            continue
         cut = line.rstrip("\n").split("\t")
+        # The header is recognised by its completeness cell, through the one helper every
+        # .stats reader uses. Searching the whole line for "contamination" dropped any bin whose
+        # name holds it, with no message; see `refinement.is_stats_header`.
+        if is_stats_header(cut):
+            continue
         if len(cut) <= _N50:
             continue
         name = cut[_BIN]
@@ -86,7 +90,15 @@ def parse_stats(lines: Iterable[str]) -> List[BinVersion]:
 def choose_best(
     versions: Iterable[BinVersion], min_completeness: float, max_contamination: float
 ) -> Dict[str, BinVersion]:
-    """Return the winning version per bin, considering only versions passing the thresholds."""
+    """Return the winning version per bin, considering only versions passing the thresholds.
+
+    Both bounds are inclusive, so a version scored at exactly *min_completeness* or exactly
+    *max_contamination* is kept. `refinement.passes`, which every selector inside
+    `bin_refinement` and the driver's `gate_refined_bins` use, is strict on both. The two
+    therefore disagree about a bin scored on a threshold; see `refinement.passes` for the record
+    of that difference. Left as it is here, because changing it would move the bins
+    `reassemble_bins` delivers.
+    """
     best: Dict[str, BinVersion] = {}
     for version in versions:
         if version.completeness < min_completeness or version.contamination > max_contamination:

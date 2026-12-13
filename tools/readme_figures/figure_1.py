@@ -2,9 +2,11 @@
 
 Three panels, none of them measured. a, across the full width, the genome-recovery path from reads
 to a non-redundant genome catalogue and on to the analyses it feeds, keyed by three fills (white
-for data, light blue for a step, ochre for the two steps new in MetaWrap2) and carrying how a study
-is run on that path: one sample sheet drives the track, every step that has run leaves a record,
-and --resume re-enters at the first step whose record cannot be verified. b and c sit side by side
+for data, light blue for a step, ochre for the two steps whose method is new in MetaWrap2) and
+carrying how a study is run on that path: one sample sheet drives the track, every step that has
+run leaves a record, and --resume re-enters at the first step whose record cannot be verified. The
+ochre marks the method rather than the step name, since `bin_refinement` is a MetaWrap1 module and
+what is new is how it consolidates. b and c sit side by side
 below it: b, how bin consolidation builds each candidate bin as an explicit selection over the same
 row of contigs and then chooses among them; c, what the recovered genomes are used for, as the
 catalogue, the kinds of question it answers, and the modules and tools behind each question.
@@ -42,7 +44,7 @@ ACCENT, ACCENT_FILL = "#b7791f", "#fdf3dc"
 KINDS = {
     # kind: (facecolor, edgecolor, linewidth, linestyle). Three fills carry meaning and each one
     # is in panel a's key: white for the data a run reads and writes, light blue for a step, and
-    # ochre for the two steps new in MetaWrap2. Nothing else is coloured.
+    # ochre for the two steps whose method is new in MetaWrap2. Nothing else is coloured.
     "input": ("white", GREY, 0.7, "-"),
     "core": (SPINE_FILL, BLUE, 0.7, "-"),
     "genome": (SPINE_FILL, BLUE, 0.7, "-"),
@@ -116,7 +118,10 @@ CANDIDATE_BINS = [
 ]
 CONSOLIDATION_STEPS = [
     ("score", "CheckM2 on every candidate bin"),
-    ("select", "highest score first, with no contig in two bins"),
+    # The shipped rule, from src/metawrap2/consolidation.py: a candidate is admitted while at most
+    # a fifth of its bases are already covered by a bin kept before it (--max-covered, default
+    # 0.20). Kept bins may therefore share a contig, which "no contig in two bins" denied.
+    ("select", "best score first, unless a fifth of its bases are already kept"),
     ("chimera check", "GUNC on every kept bin, and a MIMAG tier"),
 ]
 
@@ -319,11 +324,11 @@ def record_mark(ax, x, y, done):
 def panel_a(ax):
     """The recovery path, with the provenance a run leaves on it."""
     header(ax, X0, 6.79, "a", A_TITLE, A_RULE)
-    # The key covers every fill used anywhere in the figure: data, step, new in MetaWrap2.
+    # The key covers every fill used anywhere in the figure: data, step, new method.
     for x_sw, kind, label, colour in (
         (4.42, "input", "data", GREY),
         (5.23, "core", "a step", BLUE),
-        (6.20, "new", "new in MetaWrap2", ACCENT),
+        (6.20, "new", "new method", ACCENT),
     ):
         rbox(ax, x_sw, 6.73, 0.16, 0.10, kind, rounding=0.03)
         note(ax, x_sw + 0.13, 6.76, label, size=5.8, color=colour)

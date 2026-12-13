@@ -175,3 +175,62 @@ def test_three_binners_bins_are_not_summed_into_one_variants_count(tmp_path):
     )
     plain = [r for r in rows if r.metric == "bins_near_complete"]
     assert [r.value for r in plain] == [3.0], "the refined set is the variant's number"
+
+
+# ── labels and the share of the truth that matched ─────────────────────────────────────────────
+
+
+def test_two_refined_sets_at_the_same_thresholds_get_labels_amber_accepts(tmp_path):
+    """A variant with two sets of the same name keeps its AMBER metrics.
+
+    `bin_dirs` also finds refined sets one level down, and every such set is
+    ``metawrap_<c>_<x>_bins``. Passing basenames as labels made `run_amber` refuse the whole
+    variant with "the same label more than once", so it lost every AMBER metric where
+    `_ranked_bin_set` only declines to rank.
+    """
+    root = tmp_path / "variant"
+    bin_set(str(root), "metawrap_70_10_bins", {"bin_001": ["c1"]})
+    bin_set(str(root / "nested"), "metawrap_70_10_bins", {"bin_002": ["c1"]})
+    dirs = assess.bin_dirs(str(root))
+    assert len(dirs) == 2, dirs
+
+    labels = assess.amber_labels(str(root), dirs)
+    assert len(set(labels)) == 2, labels
+    assert "nested__metawrap_70_10_bins" in labels
+
+    # One set keeps its plain basename, which is the label the scorer matches the ranked set on.
+    single = tmp_path / "one"
+    bin_set(str(single), "metabat2_bins", {"bin_001": ["c1"]})
+    assert assess.amber_labels(str(single), assess.bin_dirs(str(single))) == ["metabat2_bins"]
+
+
+def test_a_gold_standard_that_mostly_misses_the_assembly_says_so(tmp_path):
+    """The converted truth reports how much of it matched, loudly when most of it did not.
+
+    A re-published gold standard with different headers leaves a fraction of the truth, which AMBER
+    then scores every variant against: completeness rises towards 1.0 for every arm with no other
+    symptom.
+    """
+    gold = tmp_path / "mapping.tsv"
+    gold.write_text("".join("c%d\tgenome_%d\n" % (i, i) for i in range(10)))
+    said = []
+    assess.gold_to_bioboxes(
+        str(gold),
+        str(tmp_path / "gold.binning"),
+        lengths={"c0": 500},
+        say=said.append,
+    )
+    report = "\n".join(said)
+    assert "matched 1 of 10 contig(s)" in report, report
+    assert "WARNING" in report and "10.0%" in report
+
+    said = []
+    assess.gold_to_bioboxes(
+        str(gold),
+        str(tmp_path / "all.binning"),
+        lengths={"c%d" % i: 500 for i in range(10)},
+        say=said.append,
+    )
+    report = "\n".join(said)
+    assert "matched 10 of 10 contig(s)" in report, report
+    assert "WARNING" not in report

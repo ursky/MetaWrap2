@@ -89,7 +89,10 @@ def build_table(quant_dir: str, bin_folder: str, assembly: str, out: TextIO) -> 
         ct = 0
         with open(os.path.join(quant_dir, salmon_file)) as fh:
             for line in fh:
-                if "transcript" in line:
+                # The one line to skip is summarize_salmon_files' "transcript\tcount" header.
+                # A substring test over the whole line also dropped any contig whose name holds
+                # the word, such as NODE_12_transcript_3.
+                if line.startswith("transcript\t"):
                     continue
                 contig = line.split("\t")[0]
                 if contig not in bins:

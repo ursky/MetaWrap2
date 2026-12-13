@@ -82,6 +82,60 @@ metawrap2 cohort samples.toml -o study/ -t 32 -j 4   # assemble and bin each sam
 - The sheet is read once, when the run starts, so edits to it take effect on the next `--resume`;
   `[limits]` in `metawrap2.toml` is re-read by every step.
 
+### Intermediate files
+
+Several steps write far more than they deliver. One deeply sequenced sample, 287 million read pairs
+against a 1.2 GB assembly, left a 13 GB BAM with 33 GB of `samtools sort` temporaries beside it in
+one binning run's `work_files`. metaSPAdes keeps a working directory per k and its corrected copy of
+the reads. A reassembly writes one read set per bin per cut-off.
+
+`run --cleanup` and `cohort --cleanup` pass `--cleanup` to the steps that have such files of their
+own: `read_qc`, `assembly`, `binning` and `reassemble_bins`. Each step deletes its own
+intermediates once its results are written and reports what went and how much that freed. The flag
+is off by default, and it is also available on those modules directly
+([Modules](modules.md#read_qc)).
+
+What is never deleted:
+
+- anything another step reads. Each step declares its inputs and outputs to the driver, so the
+  bins, assemblies, depth tables and clean reads the next step opens are not targets.
+- the files named on the command line, even where the module copied them. `binning` copies the
+  assembly into `work_files/assembly.fa` and the copy goes; the file given with `-a` stays.
+- `CLEAN_READS/ALL_READS_*.fastq` and `CLEAN_READS/GROUP_*.fastq`, which the driver writes. Both
+  `assembly` and `reassemble_bins` declare them as inputs, and a `--resume` re-runs a step whose
+  declared input is missing, so deleting them would buy disk with a repeated co-assembly. Remove
+  them by hand after the study if the space is needed.
+- a BAM that was symlinked in from somewhere else (`binning --bams`).
+
+Under `--dry-run` nothing is removed and the sizes are printed. A step that a `--resume` skips is
+not cleaned, because it does not run; clean a finished step by running that module with
+`--cleanup`.
+
+### Generate a sample sheet from a directory
+
+A directory of reads is the quickest way to start a study, and it has nowhere to put a module's
+options. `--write-sheet` turns one into the other: it discovers the read pairs exactly as a
+directory run would, writes them to an editable TOML sheet, and exits without starting anything.
+
+```bash
+metawrap2 run inputs/full --write-sheet full.toml
+metawrap2 cohort inputs/full --write-sheet cohort.toml
+```
+
+One `[[samples]]` entry per pair, with absolute paths to both mates, so the sheet can be read from
+any working directory. No jobs are submitted and `-o` is not needed; the output filename must end
+in `.toml`, and an existing sheet is never overwritten.
+
+`coassemble` is set from the command: `true` for `run`, `false` for `cohort` or
+`run --no-coassembly`. The step list is left out on purpose, so the sheet still means each mode's
+own default plan. The `[modules]` block carries one commented line, `assembly =
+["--no-filter-reads"]`, because `run` and `cohort` filter reads before assembly by default;
+uncomment it to assemble every read instead.
+
+```bash
+metawrap2 run full.toml -o results/full_coassembly
+```
+
 ### What the pipeline passes on
 
 `bin_refinement` delivers every bin its consolidator chose. Under the refiner, its default, that is

@@ -24,6 +24,7 @@ import gzip
 import os
 import shutil
 import subprocess
+import tempfile
 import zlib
 from typing import List, Optional, Sequence
 
@@ -120,6 +121,10 @@ def _tail_text(path: str) -> str:
 #: stay in cache.
 SCAN_CHUNK = 8 * 1024 * 1024
 
+#: How much of pigz's error output to quote. A file with a warning per member can produce
+#: megabytes of it.
+PIGZ_ERROR_BYTES = 4096
+
 
 def _scan_lines(path: str):
     """Stream *path* once and return ``(first_line, line_count, ends_with_newline)``.
@@ -135,12 +140,18 @@ def _scan_lines(path: str):
     first = b""
     count = 0
     last_byte = b""
-    use_pigz = detect_compression(path) == "gzip" and shutil.which("pigz")
+    pigz = shutil.which("pigz") if detect_compression(path) == "gzip" else None
     process = None
-    if use_pigz:
-        process = subprocess.Popen(
-            ["pigz", "-dc", path], stdout=subprocess.PIPE, stderr=subprocess.PIPE
-        )
+    errors = None
+    if pigz:
+        # stderr goes to a temporary file, not a pipe. Read to the end only after draining
+        # stdout, an unread stderr pipe blocked pigz once it had written one pipe buffer (~64 KB)
+        # of warnings, which is what a concatenated download with many trailing-garbage
+        # complaints produces: the file this check exists to catch hung the validation step with
+        # no output.
+        errors = tempfile.TemporaryFile()  # noqa: SIM115 - closed in the finally below
+        # The resolved path, so the binary found by `which` is the one that runs.
+        process = subprocess.Popen([pigz, "-dc", path], stdout=subprocess.PIPE, stderr=errors)
         assert process.stdout is not None
         stream = process.stdout
     else:
@@ -158,14 +169,18 @@ def _scan_lines(path: str):
     finally:
         stream.close()
         if process is not None:
-            stderr = process.stderr.read() if process.stderr is not None else b""
-            if process.stderr is not None:
-                process.stderr.close()
-            if process.wait() != 0:
+            returncode = process.wait()
+            message = b""
+            if errors is not None:
+                errors.seek(0)
+                message = errors.read()[-PIGZ_ERROR_BYTES:]
+                errors.close()
+            if returncode != 0:
                 # Raised as a read error so it is reported like a bad gzip: pigz exits non-zero on
                 # a truncated member.
                 raise OSError(
-                    "pigz could not read %s: %s" % (path, stderr.decode("utf-8", "replace").strip())
+                    "pigz could not read %s: %s"
+                    % (path, message.decode("utf-8", "replace").strip())
                 )
     ends_with_newline = last_byte == b"\n"
     if last_byte and not ends_with_newline:
@@ -184,12 +199,29 @@ def compression_mismatch(path: str, what: str = "file") -> Optional[str]:
 
     MetaWrap2 reads either way (it sniffs the first bytes), but the tools decide by the suffix: a
     gzipped ``reads_1.fastq`` is read as text, and FastQC failed on it with a 38-line traceback.
+
+    The other direction is caught too: a plain-text file named ``.gz`` is handed to the tools as
+    a gzip stream, and they fail on it several modules later with no message naming the file.
     """
     found = detect_compression(path)
     lower = path.lower()
     named = next((kind for kind, sfx in _COMPRESSION_SUFFIXES.items() if lower.endswith(sfx)), None)
-    if found == "none" or found == named:
+    if found == named:
         return None
+    if found == "none":
+        if named is None:
+            return None  # plain text, named as plain text
+        return (
+            "%s is named %s but holds no %s stream, so the tools would read it as the wrong "
+            "format (%s). Rename it without %s (or compress it) and re-run."
+            % (
+                _describe(path),
+                _COMPRESSION_SUFFIXES[named],
+                named,
+                what,
+                _COMPRESSION_SUFFIXES[named],
+            )
+        )
     suffix = _COMPRESSION_SUFFIXES[found]
     base = os.path.basename(path)
     if named is None:

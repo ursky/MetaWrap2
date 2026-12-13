@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import os
 
+import pytest
+
 from metawrap2 import bgc
 
 FIXTURES = os.path.join(os.path.dirname(__file__), "fixtures", "bgc")
@@ -53,3 +55,26 @@ def test_clusters_at_a_contig_edge_are_flagged_as_truncated():
 
 
 # ── the per-genome summary ───────────────────────────────────────────────────────────────────
+
+
+def test_a_cluster_table_missing_a_column_the_parser_reads_is_refused(tmp_path):
+    """A renamed coordinate or probability column is an error.
+
+    Only ``cluster_id`` was checked; the rest were read with row.get, so a schema change gave
+    every cluster coordinates of 0 and no probability, which reads as a cluster at the start of
+    its contig with no evidence behind it.
+    """
+    path = tmp_path / "clusters.tsv"
+    header = [c.replace("average_p", "avg_p") for c in bgc.CLUSTER_COLUMNS.values()]
+    path.write_text("\t".join(header) + "\n")
+    with pytest.raises(KeyError) as caught:
+        bgc.parse_clusters(str(path), "genome")
+    assert "average_p" in str(caught.value)
+
+
+def test_an_empty_cluster_table_is_not_a_genome_without_clusters(tmp_path):
+    """A zero-byte table is an error; annotate passes --force-tsv so a header is always there."""
+    path = tmp_path / "clusters.tsv"
+    path.write_text("")
+    with pytest.raises(KeyError):
+        bgc.parse_clusters(str(path), "genome")

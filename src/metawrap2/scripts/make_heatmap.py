@@ -12,6 +12,7 @@ numpy/pandas/matplotlib/seaborn, which live in the module's conda environment; i
 
 from __future__ import annotations
 
+import os
 import sys
 from typing import List
 
@@ -23,6 +24,14 @@ def load_data(filename: str):
     df = pd.read_csv(filename, sep="\t", index_col=0)
     # remove all-zero rows
     df = df[(df.T != 0).any()]
+    # A sample in which no genome was detected has no column total to divide by, so it became inf,
+    # which np.log keeps and seaborn's linkage then refuses. Drop it and name it: the step runs
+    # after quantification has succeeded.
+    totals = df.sum(axis=0)
+    empty = [name for name in df.columns if not totals[name]]
+    for name in empty:
+        print("%s has no abundance in any genome; left out of the heatmap" % name)
+    df = df.drop(columns=empty)
     # standardize columns by total sum in each column, then to counts-per-million
     df = df.div(df.sum(axis=0), axis=1)
     df = 1000000 * df
@@ -54,7 +63,9 @@ def main(argv: List[str]) -> int:
     import matplotlib.pyplot as plt
     import numpy as np
 
-    plt.rc("font", family="arial")
+    # Arial is not a font matplotlib ships, and naming it gave one findfont warning per text
+    # artist on most Linux images.
+    plt.rc("font", family="sans-serif")
 
     table = argv[0]
     df = load_data(table)
@@ -65,7 +76,8 @@ def main(argv: List[str]) -> int:
 
     draw_clustermap(df, lut=False)
 
-    out = argv[1] if len(argv) > 1 else ".".join(table.split(".")[:-1]) + ".png"
+    # splitext, so a table with no extension writes "abundances.png" and not the hidden ".png".
+    out = argv[1] if len(argv) > 1 else os.path.splitext(table)[0] + ".png"
     plt.savefig(out, bbox_inches="tight", dpi=300)
     return 0
 

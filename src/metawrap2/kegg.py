@@ -38,7 +38,19 @@ import csv
 import os
 import re
 from dataclasses import dataclass, field
-from typing import Dict, FrozenSet, Iterable, Iterator, List, Optional, Sequence, Set, Tuple
+from typing import (
+    Dict,
+    FrozenSet,
+    Iterable,
+    Iterator,
+    List,
+    Optional,
+    Sequence,
+    Set,
+    Tuple,
+    TypeAlias,
+    Union,
+)
 
 #: The vendored snapshot. See data/kegg/SNAPSHOT.md for its provenance and how to move it.
 MODULES_TABLE = os.path.join(os.path.dirname(__file__), "data", "kegg", "modules_table.tsv")
@@ -104,7 +116,14 @@ class Optional_:
     child: Node
 
 
-Node = object  # Ko | Seq | All | Or | Optional_, named for readability in signatures
+#: A node of a parsed definition. The real union, not ``object``: with ``object`` every
+#: ``isinstance`` dispatch below was unchecked, so a branch reading an attribute no member has
+#: (``node.children`` on a :class:`Ko`) type-checked.
+Node: TypeAlias = Union["Ko", "Seq", "All", "Or", "Optional_"]
+
+#: The node types that hold several children. :func:`all_kos` narrows to these rather than
+#: reaching for ``.children`` on whatever it was given.
+_BRANCHING = (Seq, All, Or)
 
 
 class DefinitionError(ValueError):
@@ -272,8 +291,10 @@ def all_kos(node: Node) -> Set[str]:
         return {node.name}
     if isinstance(node, Optional_):
         return all_kos(node.child)
+    if not isinstance(node, _BRANCHING):
+        raise TypeError("not a definition node: %r" % (node,))
     found: Set[str] = set()
-    for child in node.children:  # type: ignore[attr-defined]
+    for child in node.children:
         found |= all_kos(child)
     return found
 

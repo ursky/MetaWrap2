@@ -19,7 +19,10 @@ unions, which can, and differences:
    A and C share nothing), and the union of A and C is two genomes.
 3. Derived candidates outside :data:`MIN_LENGTH`..:data:`MAX_LENGTH` bp are dropped; the input bins
    are kept whatever their length. Identical contig sets are kept once, under the first kind that
-   produced them (input bins first).
+   produced them (input bins first). The length exemption for input bins reaches as far as the
+   pool: the scoring prefilter (:data:`metawrap2.checkm.MIN_PLAUSIBLE_BIN_BP`, 200 kb) records a
+   smaller bin as 0% complete and 100% contaminated rather than measuring it, and no selector
+   takes such a bin. ``--score-everything`` scores them instead.
 4. Every candidate is scored with CheckM, and candidates are taken best first by
    ``completeness - weight * contamination``, skipping any that shares a contig with one already
    taken. Ties are broken by N50 (higher first), then input bins before derived ones, then the
@@ -485,6 +488,10 @@ def select_coverage(
             else:
                 novel += size
         if total <= 0:
+            # No length is known for any of its contigs, so there is nothing to divide by and
+            # nothing to prefer it for. Counted as blocked so the reported "N candidates were
+            # passed over" accounts for every scored candidate.
+            blocked += 1
             continue
         if 1.0 - novel / total > max_covered:
             rescued = (

@@ -143,7 +143,10 @@ def _annotate_with_bins(blobplot: str, binned_blobplot: str, bin_folder: str) ->
         log_path=tmp,
     )
     with open(tmp) as fh:
-        binned = [ln for ln in fh if "Unbinned" not in ln]
+        # The header row carries no "Unbinned", so counting it made the effective threshold one
+        # binned contig instead of two, and bins overlapping the assembly by a single contig
+        # passed the guard and were plotted.
+        binned = [ln for ln in fh if "Unbinned" not in ln and not ln.startswith("seqid\t")]
     if len(binned) < 2:
         warning(
             "No contig in the bins matches the assembly. Check that the contigs in the %s "

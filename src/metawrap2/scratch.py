@@ -14,7 +14,8 @@ from __future__ import annotations
 
 import os
 import shutil
-from typing import Dict, Iterable, List, Optional, Tuple
+import threading
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 #: Rough peak scratch+output need per module, as a multiple of total input size, from observed
 #: runs. metaSPAdes is the largest: error correction writes a corrected copy of the library, and
@@ -54,11 +55,51 @@ def scratch_root(settings: object, output_dir: str) -> str:
     return os.path.join(os.path.abspath(output_dir), ".metawrap2_tmp")
 
 
+#: Scratch directories :func:`scratch_dir` created in this process, for :func:`cleanup`. Only the
+#: ones this run made, so a shared ``[settings] scratch_dir`` holding another run's work is left
+#: alone.
+_created: List[str] = []
+_created_lock = threading.Lock()
+
+
 def scratch_dir(settings: object, output_dir: str, name: str) -> str:
-    """Create and return a named scratch subdirectory, e.g. ``metaspades``."""
+    """Create and return a named scratch subdirectory, e.g. ``metaspades``.
+
+    The path is remembered so :func:`cleanup` can remove it however the run ends.
+    """
     path = os.path.join(scratch_root(settings, output_dir), name)
     os.makedirs(path, exist_ok=True)
+    with _created_lock:
+        if path not in _created:
+            _created.append(path)
     return path
+
+
+def cleanup() -> List[str]:
+    """Remove the scratch directories this process created. Returns the paths removed.
+
+    Called from the module run's ``finally``, so a ToolError, an ``error()``, Ctrl-C, a
+    scheduler's SIGTERM or the disk ceiling does not leave the scratch behind. Each module's own
+    success-path ``rmtree`` covered none of those, and with ``[settings] scratch_dir`` on a
+    cluster's node-local disk a failed assembly left hundreds of GB that nothing reclaimed; the
+    disk ceiling then stopped the next run and blamed it for the usage.
+    """
+    with _created_lock:
+        paths = list(_created)
+        _created.clear()
+    removed = []
+    # Deepest first, so a parent is removed after the children it holds.
+    for path in sorted(paths, key=len, reverse=True):
+        if os.path.isdir(path):
+            shutil.rmtree(path, ignore_errors=True)
+            removed.append(path)
+    return removed
+
+
+def forget_created() -> None:
+    """Drop the record of created scratch directories without removing them (used by tests)."""
+    with _created_lock:
+        _created.clear()
 
 
 def total_size(paths: Iterable[str]) -> int:
@@ -121,7 +162,7 @@ def check_space(module: str, inputs: Iterable[str], targets: Iterable[str]) -> T
     needed = estimate_bytes(module, inputs)
     problems: List[str] = []
     details: List[str] = []
-    checked: Dict[Tuple[int, int], str] = {}
+    checked: Dict[Tuple[str, Any], str] = {}
     for target in targets:
         if not target:
             continue
@@ -132,9 +173,11 @@ def check_space(module: str, inputs: Iterable[str], targets: Iterable[str]) -> T
             probe = os.path.abspath(target)
             while probe and not os.path.exists(probe):
                 probe = os.path.dirname(probe)
-            key = (os.stat(probe).st_dev, 0)
+            key = ("dev", os.stat(probe).st_dev)
         except OSError:
-            key = (len(checked), 0)
+            # Tagged separately from a real st_dev, which can be 0, 1 or 2 and collided with the
+            # fallback key, dropping a second filesystem from the check.
+            key = ("unknown", len(checked))
         if key in checked:  # same filesystem as something already reported
             continue
         checked[key] = target

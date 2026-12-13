@@ -511,6 +511,14 @@ def main(argv: List[str]) -> int:
     resolve_threads(args, settings)
     absolutize_paths(args)
 
+    # Without a backend nothing is screened, and the module wrote header-only tables and
+    # announced success, which reads as a genome with no resistance genes.
+    if args.skip_amrfinder and not args.rgi:
+        error(
+            "--skip-amrfinder leaves no backend to screen with. Add --rgi, or drop "
+            "--skip-amrfinder."
+        )
+
     if args.bins:
         checks = [
             (
@@ -578,7 +586,7 @@ def main(argv: List[str]) -> int:
                     continue
                 all_calls.extend(_amr.parse_amrfinder(report, name, _contig_lengths(path), version))
             ckpt.done("amrfinder")
-        elif not args.skip_amrfinder:
+        else:
             comm("re-reading existing AMRFinderPlus reports (--resume)")
             for name, path in todo:
                 report = os.path.join(reports, name + TSV_SUFFIX)
@@ -670,13 +678,14 @@ def main(argv: List[str]) -> int:
                 for group in _amr.cluster_calls(genome_calls, args.mobility_window):
                     if len(group) < 2:
                         continue
+                    start, end = _amr.cluster_span(group)
                     writer.writerow(
                         {
                             "genome": genome,
                             "contig": group[0].contig,
-                            "cluster_start": group[0].start,
-                            "cluster_end": group[-1].end,
-                            "span_bp": group[-1].end - group[0].start + 1,
+                            "cluster_start": start,
+                            "cluster_end": end,
+                            "span_bp": end - start + 1,
                             "n_genes": len(group),
                             "symbols": ",".join(c.symbol for c in group),
                             "classes": ",".join(sorted({c.drug_class for c in group})),
@@ -719,7 +728,7 @@ def main(argv: List[str]) -> int:
                 "column records it"
             )
 
-        counts = _amr.summarise(all_calls)
+        counts = _amr.summarise(all_calls, args.mobility_window)
         comm(
             "%d AMR, %d stress, %d virulence; %d called from a partial match, "
             "%d within %d bp of a contig end"
@@ -729,7 +738,7 @@ def main(argv: List[str]) -> int:
                 counts["virulence"],
                 counts["partial_method"],
                 counts["within_window_of_contig_end"],
-                _amr.MOBILITY_WINDOW,
+                args.mobility_window,
             )
         )
         comm(

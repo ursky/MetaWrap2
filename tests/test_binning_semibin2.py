@@ -13,11 +13,19 @@ from metawrap2.modules import binning
 
 
 class _Args:
-    def __init__(self, output, threads=4, min_len=1000, device=binning.DEFAULT_LEARNED_DEVICE):
+    def __init__(
+        self,
+        output,
+        threads=4,
+        min_len=1000,
+        device=binning.DEFAULT_LEARNED_DEVICE,
+        binsplit="",
+    ):
         self.output = output
         self.threads = threads
         self.min_len = min_len
         self.device = device
+        self.binsplit = binsplit
 
 
 def _capture(monkeypatch):
@@ -71,6 +79,33 @@ def test_the_command_is_single_easy_bin_and_does_not_gzip_its_bins(tmp_path, mon
     # SemiBin2's tree to be scored twice.
     assert sorted(os.listdir(out / "semibin2_bins")) == [bin_filename(i) for i in (1, 2, 3)]
     assert os.listdir(work / "semibin2_out" / binning.SEMIBIN2_BIN_DIR) == []
+
+
+def test_multi_easy_bin_bins_are_found_in_the_per_sample_layout(tmp_path, monkeypatch):
+    """With --binsplit SemiBin2 writes <out>/samples/<sample>/output_bins, not one directory.
+
+    Only <out>/output_bins was read, so every --binsplit --semibin2 run ended at _adopt_bins'
+    error after paying for the training.
+    """
+    _capture(monkeypatch)
+    work = tmp_path / "work_files"
+    work.mkdir()
+    (work / "sample_0.bam").write_text("")
+    for sample, names in (("s1", ["bin.1.fa", "bin.2.fa"]), ("s2", ["bin.1.fa"])):
+        produced = work / "semibin2_out" / binning.SEMIBIN2_SAMPLES_DIR / sample / "output_bins"
+        produced.mkdir(parents=True)
+        for name in names:
+            (produced / name).write_text(">%s~c1\nACGT\n" % sample)
+
+    assembly = tmp_path / "assembly.fa"
+    assembly.write_text(">long\n" + "ACGT" * 1000 + "\n")
+    out = tmp_path / "out"
+
+    binning._run_semibin2(_Args(str(out), binsplit="~"), "e", str(work), str(assembly))
+
+    # One bin per per-sample bin, renumbered as for any other binner, with nothing lost to a
+    # name shared between samples.
+    assert sorted(os.listdir(out / "semibin2_bins")) == [bin_filename(i) for i in (1, 2, 3)]
 
 
 def test_semibin2_skips_short_assembly_without_running(tmp_path, monkeypatch):

@@ -59,6 +59,24 @@ def test_splitting_restores_the_original_contig_names(tmp_path):
         coverage.split_depth_table(str(table), str(tmp_path / "d"), ["a", "missing"])
 
 
+def test_the_unknown_label_warning_counts_contigs_and_not_labels(tmp_path, capsys):
+    """The warning exists to make a label typo visible as the size of the loss.
+
+    It was formatted with the number of distinct labels, so a catalogue holding 300,000 contigs of
+    two foreign labels reported "2 contig(s)" and understated the loss by five orders of magnitude.
+    """
+    table = tmp_path / "catalogue_depth.txt"
+    table.write_text(
+        CATALOGUE_DEPTH
+        + "".join("x~c%d\t1000\t1.0\t1.0\t1.0\t1.0\t1.0\n" % i for i in range(7))
+        + "y~c1\t1000\t1.0\t1.0\t1.0\t1.0\t1.0\n"
+    )
+    coverage.split_depth_table(str(table), str(tmp_path / "depth"), ["a", "b"])
+    out = capsys.readouterr().out
+    assert "8 contig(s)" in out
+    assert "x, y" in out
+
+
 # ─── through main() ───────────────────────────────────────────────────────────────────────
 
 #: Stub emitting a two-sample table over the contigs in the catalogue. Reading the catalogue lets

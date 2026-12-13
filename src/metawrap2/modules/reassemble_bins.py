@@ -18,6 +18,7 @@ import shutil
 from typing import Dict, Iterable, List, Optional, Sequence
 
 from .. import checkm as _checkm
+from .. import cleanup as _cleanup
 from ..cliformat import bounded_float, bounded_int, make_parser, percent
 from ..config import MODULE_ENVS, load_settings
 from ..constants import BIN_EXTENSION, FASTA_EXTENSIONS, STATS_SUFFIX
@@ -98,9 +99,13 @@ PLOT_REASSEMBLY = (
 )
 # ─── CONSTANTS ───────────────────────────────────────────────────────────────────────────
 DEFAULT_MIN_LEN = 500  # -l; contigs shorter than this are dropped from reassemblies
-DEFAULT_STRICT = 2  # --strict-cut-off; max SNPs for "strict" read recruitment
-DEFAULT_PERMISSIVE = 5  # --permissive-cut-off; max SNPs for "permissive" read recruitment
+DEFAULT_STRICT = 2  # --strict-cut-off; a strict pair carries fewer SNPs than this
+DEFAULT_PERMISSIVE = 5  # --permissive-cut-off; a permissive pair carries fewer SNPs than this
 OPEN_FILE_LIMIT = 10000  # raise NOFILE so many per-bin fastq handles can stay open at once
+#: Floor for one SPAdes process's ``-m`` budget under ``--parallel``, where the run's budget is
+#: split between the concurrent assemblies. A single bin's recruited reads assemble well inside
+#: this, and it keeps a wide split from handing SPAdes a ceiling it cannot work under.
+SPADES_MIN_MEMORY_GB = 4
 #: Depth of coverage each bin's recruited reads are thinned to before SPAdes, as a multiple of the
 #: bin's assembled length. ``--max-coverage 0`` turns thinning off.
 #:
@@ -159,19 +164,24 @@ def _parse_args(argv: List[str]) -> argparse.Namespace:
         default=DEFAULT_MIN_LEN,
         help="minimum contig length to include in reassembly",
     )
+    # The filter keeps a pair whose mates carry fewer than this many mismatches in total, so the
+    # help says "fewer than" rather than "maximum allowed": the two descriptions of the same
+    # number disagreed by one. The floor is 1 because "fewer than 0" is never true, so 0 wrote no
+    # reads at all, SPAdes was never run for that candidate and the style won zero bins with
+    # nothing said but a 0 in the summary.
     p.add_argument(
         "--strict-cut-off",
         dest="strict",
-        type=bounded_int(0),
+        type=bounded_int(1),
         default=DEFAULT_STRICT,
-        help="maximum allowed SNPs for strict read mapping",
+        help="a read pair joins the strict set with fewer than this many SNPs across both mates",
     )
     p.add_argument(
         "--permissive-cut-off",
         dest="permissive",
-        type=bounded_int(0),
+        type=bounded_int(1),
         default=DEFAULT_PERMISSIVE,
-        help="maximum allowed SNPs for permissive read mapping",
+        help="a read pair joins the permissive set with fewer than this many SNPs",
     )
     p.add_argument(
         "--max-coverage",
@@ -197,8 +207,35 @@ def _parse_args(argv: List[str]) -> argparse.Namespace:
     p.add_argument(
         "--mdmcleaner", action="store_true", help="the bin directory has results from MDMcleaner"
     )
+    _cleanup.add_cleanup_arg(
+        p,
+        "work_files/ and the copy of the input bins (the per-bin read sets, which hold the "
+        "recruited reads twice over at two cut-offs, every per-bin SPAdes directory, and the "
+        "concatenated bins with their bwa index)",
+        kept="The chosen bins, their CheckM2 stats and the plots are kept.",
+    )
     p.add_argument("--config", help="path to metawrap2.toml")
     return p.parse_args(argv)
+
+
+def cleanup_targets(out: str) -> List[str]:
+    """What ``--cleanup`` removes from a reassembly run.
+
+    ``work_files`` is where :func:`_shuffle_intermediates` puts every candidate and intermediate
+    once the best version of each bin has been chosen, so the whole tree is working data: the
+    per-bin recruited reads (one set per bin per cut-off, which is the input read set several times
+    over), the per-bin SPAdes directories, the concatenated bins with their bwa index, and the
+    three-way candidate bins with their CheckM2 run.
+
+    ``original_bins`` is this module's own copy of the ``-b`` folder, made fresh by
+    `_prepare_original_bins` on every invocation, so removing it costs a resume nothing and the
+    user's own bin folder is untouched. ``original_bins.stats.tsv`` sits beside it rather than
+    inside it and is kept: the reassembly plot reads it.
+
+    The step's declared output in the study driver's plan is ``reassembled_bins``, which is not
+    under either target.
+    """
+    return [os.path.join(out, "work_files"), os.path.join(out, "original_bins")]
 
 
 def _bin_lengths(bins_dir: str) -> dict:
@@ -368,10 +405,37 @@ def _combine_bins(original_bins: str, assembly: str) -> None:
                 shutil.copyfileobj(fh, out)
 
 
+def parallel_memory_gb(memory_gb: int, workers: int) -> int:
+    """The ``-m`` budget one of *workers* concurrent SPAdes processes may have.
+
+    SPAdes sizes its pools from ``-m`` rather than waiting for memory to free up, so handing the
+    whole budget to each of up to ``--threads`` concurrent processes over-commits the node by the
+    worker count: 32 processes each told they may use 115 GB on a 128 GB host. Threads were
+    already divided this way and memory was not.
+
+    Never below SPADES_MIN_MEMORY_GB, since a budget too small to assemble anything turns an
+    over-commit into a run where every bin fails.
+    """
+    if workers <= 1:
+        return int(memory_gb)
+    return max(SPADES_MIN_MEMORY_GB, int(memory_gb) // workers)
+
+
 def _assemble(
-    fname: str, sp_threads: int, args, out: str, env: Optional[str], settings=None
+    fname: str,
+    sp_threads: int,
+    args,
+    out: str,
+    env: Optional[str],
+    settings=None,
+    memory_gb: Optional[int] = None,
 ) -> None:
-    """Reassemble one recruited-read set (``<bin>.strict_1.fastq`` etc.) with SPAdes."""
+    """Reassemble one recruited-read set (``<bin>.strict_1.fastq`` etc.) with SPAdes.
+
+    *memory_gb* overrides the run's budget, so concurrent assemblies can each be given a share of
+    it rather than all of it.
+    """
+    mem = args.memory if memory_gb is None else memory_gb
     stem = fname[: -len("_1.fastq")]  # e.g. bin.1.strict
     bin_name = stem
     orig_contigs = os.path.join(out, "original_bins", stem.rsplit(".", 1)[0] + BIN_EXTENSION)
@@ -392,7 +456,7 @@ def _assemble(
         cmd = fill_command(
             SPADES_NANOPORE,
             threads=sp_threads,
-            mem=args.memory,
+            mem=mem,
             tmp=tmp_dir,
             contigs=orig_contigs,
             r1=r1,
@@ -404,7 +468,7 @@ def _assemble(
         cmd = fill_command(
             SPADES,
             threads=sp_threads,
-            mem=args.memory,
+            mem=mem,
             tmp=tmp_dir,
             contigs=orig_contigs,
             r1=r1,
@@ -798,10 +862,19 @@ def main(argv: List[str]) -> int:
                     for style in REASSEMBLY_STYLES
                 ]
             if args.parallel:
-                with concurrent.futures.ThreadPoolExecutor(
-                    max_workers=max(1, args.threads)
-                ) as pool:
-                    list(pool.map(lambda f: _assemble(f, 1, args, out, env, settings), to_assemble))
+                workers = max(1, args.threads)
+                per_bin_mem = parallel_memory_gb(args.memory, workers)
+                comm(
+                    "reassembling %d bin(s), %d at a time, 1 thread and %d GB each"
+                    % (len(to_assemble), workers, per_bin_mem)
+                )
+                with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+                    list(
+                        pool.map(
+                            lambda f: _assemble(f, 1, args, out, env, settings, per_bin_mem),
+                            to_assemble,
+                        )
+                    )
                 comm("all assemblies complete")
             else:
                 for f in bar(
@@ -812,11 +885,10 @@ def main(argv: List[str]) -> int:
 
             comm("Finalizing reassemblies")
             ensure_dir(reassembled)
-            # Skip the ".tmp" scratch directories _assemble creates next to each assembly;
-            # they are not reassemblies and only survive when SPAdes failed for that bin.
-            reassembly_dirs = sorted(
-                d for d in listdir(os.path.join(out, "reassemblies")) if not d.endswith(".tmp")
-            )
+            # Every entry is a reassembly: _assemble puts its scratch under the run's scratch root
+            # (`<out>/.metawrap2_tmp/<bin>.<style>` or $METAWRAP2_SCRATCH), not in here. A ".tmp"
+            # filter used to sit here describing a layout the code does not produce.
+            reassembly_dirs = sorted(listdir(os.path.join(out, "reassemblies")))
             for name in bar(
                 reassembly_dirs,
                 desc="collecting reassemblies",
@@ -875,6 +947,14 @@ def main(argv: List[str]) -> int:
             ckpt.done("checkm")
         elif args.run_checkm:
             comm("skipping CheckM on reassembled bins (already done; --resume)")
+
+        # Last, with the chosen bins and their stats in place. A --resume that skipped every stage
+        # reaches this too, so --cleanup can be added to a finished reassembly.
+        if args.cleanup:
+            announcement("REMOVING THE REASSEMBLY'S INTERMEDIATE FILES")
+            _cleanup.Cleaner(
+                out, keep=[args.bins, args.reads_1, args.reads_2, args.nanopore]
+            ).remove(cleanup_targets(out), "the reassembly's working data")
 
         comm("you will find the final bins in %s" % reassembled)
         announcement("BIN REASSEMBLY PIPELINE SUCCESSFULLY FINISHED!!!")

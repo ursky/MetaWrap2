@@ -29,14 +29,26 @@ def load_ranks(nodes_dmp: str) -> Dict[str, str]:
     return ranks
 
 
+#: Columns a hit must have for column 6 to be its staxids.
+TAXID_COLUMN = 5
+
+
 def prune(nodes_dmp: str, raw_tab: str) -> Iterator[str]:
-    """Yield pruned blast lines (tab-joined, no trailing newline)."""
+    """Yield pruned blast lines (tab-joined, no trailing newline).
+
+    A line without a tax id column is skipped rather than raising. The guard used to be
+    ``len(ids.split(";")) < 1``, which str.split can never satisfy, so a blank trailing line or a
+    table truncated by an interrupted BLAST reached ``cut[5]`` and killed the caller with an
+    IndexError instead of a message about a malformed table.
+    """
     ranks = load_ranks(nodes_dmp)
     with open(raw_tab) as fh:
         for line in fh:
             cut = [c.strip() for c in line.strip().split("\t")]
-            ids = cut[5]
-            if len(ids.split(";")) < 1:
+            if len(cut) <= TAXID_COLUMN:
+                continue
+            ids = cut[TAXID_COLUMN]
+            if not ids:
                 continue
             ct = 0
             for tax_id in ids.split(";"):
@@ -46,7 +58,7 @@ def prune(nodes_dmp: str, raw_tab: str) -> Iterator[str]:
                     continue
                 if ct > 0:
                     continue
-                cut[5] = tax_id
+                cut[TAXID_COLUMN] = tax_id
                 ct += 1
                 yield "\t".join(cut)
 

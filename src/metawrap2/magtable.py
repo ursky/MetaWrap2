@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import csv
 import os
+import re
 from typing import Dict, Iterator, List, Mapping, NamedTuple, Optional, Sequence, Tuple
 
 from . import gunc as _gunc
@@ -412,11 +413,44 @@ def read_contig_counts(path: str) -> Dict[str, int]:
     return counts
 
 
+#: A GTDB rank prefix: one letter and two underscores, as in ``d__Bacteria`` or an unassigned
+#: ``s__``. GTDB-Tk's ``classification`` column is written this way at all seven ranks.
+GTDB_RANK_PREFIX = re.compile(r"^[a-z]__")
+
+
+def gtdb_lineage(lineage: str) -> Optional[str]:
+    """*lineage* as bare names if it is in GTDB's prefixed alphabet, else None.
+
+    ``bin_taxonomy.tsv`` arrives in two alphabets, because ``classify_bins`` has two classifiers.
+    GTDB-Tk writes seven prefixed ranks and renders an unplaced rank as the bare prefix
+    (``...;f__Tannerellaceae;g__;s__``); taxator-tk writes bare NCBI names and usually four ranks.
+    Both are readable, so neither produced an empty column, but the cell meant two different
+    things depending on which classifier ran.
+
+    Two changes make one vocabulary of them. The prefixes come off, so a lineage reads the same
+    whichever classifier produced it. And a rank with nothing after its prefix is dropped rather
+    than kept as ``g__``, which looks like a placement and is the opposite: it is GTDB-Tk saying
+    the bin was not placed at that rank, and the module's rule is that an absent measurement is
+    blank and never a value.
+
+    GTDB-Tk's own summary is left untouched under ``classify_bins``' ``gtdbtk_out/`` for anyone
+    who wants the prefixed form.
+    """
+    ranks = [rank.strip() for rank in lineage.split(";")]
+    if not any(GTDB_RANK_PREFIX.match(rank) for rank in ranks):
+        return None
+    named = [GTDB_RANK_PREFIX.sub("", rank) for rank in ranks if GTDB_RANK_PREFIX.match(rank)]
+    return ";".join(rank for rank in named if rank)
+
+
 def read_taxonomy(path: str) -> Dict[str, str]:
     """``classify_bins``' per-bin consensus lineage, keyed on :func:`bin_label`.
 
     An empty lineage is kept as :data:`BLANK`: ``classify_bins`` writes a row with no lineage for a
     bin it could not place, which differs from a bin that was not classified.
+
+    A GTDB-Tk lineage is reduced to the same bare-name alphabet taxator-tk writes; see
+    :func:`gtdb_lineage`.
     """
     out: Dict[str, str] = {}
     for fields in read_tsv(path):
@@ -424,8 +458,11 @@ def read_taxonomy(path: str) -> Dict[str, str]:
         if raw.lower() in HEADER_WORDS:
             continue
         name = bin_label(raw)
-        if name:
-            out[name] = fields[1].strip() if len(fields) > 1 else BLANK
+        if not name:
+            continue
+        lineage = fields[1].strip() if len(fields) > 1 else BLANK
+        normalised = gtdb_lineage(lineage) if lineage else None
+        out[name] = lineage if normalised is None else normalised or BLANK
     return out
 
 
@@ -434,21 +471,26 @@ def read_abundance(path: str) -> Tuple[List[str], Dict[str, Dict[str, str]]]:
 
     Values are kept as text so they match the matrix exactly (the four quantifiers write different
     precisions).
+
+    Each sample keeps the column index it was found at. Reading the body by the position of the
+    sample in the filtered name list instead meant one blank header cell shifted every later
+    sample one column to the left, so the report stated a wrong abundance with nothing to show it.
     """
     rows = read_tsv(path)
     try:
         header = [cell.strip() for cell in next(rows)]
     except StopIteration:
         return [], {}
-    samples = [cell for cell in header[1:] if cell]
+    columns = [(i + 1, cell) for i, cell in enumerate(header[1:]) if cell]
+    samples = [cell for _column, cell in columns]
     values: Dict[str, Dict[str, str]] = {}
     for fields in rows:
         name = bin_label(fields[0].strip())
         if not name or name.lower() in HEADER_WORDS:
             continue
         values[name] = {
-            sample: fields[i + 1].strip() if i + 1 < len(fields) else BLANK
-            for i, sample in enumerate(samples)
+            sample: fields[column].strip() if column < len(fields) else BLANK
+            for column, sample in columns
         }
     return samples, values
 

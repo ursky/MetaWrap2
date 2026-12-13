@@ -183,15 +183,16 @@ class RnaEvidence:
     def describe_rrna(self) -> str:
         """Return the ``mimag_rrna`` cell: ``5S+16S+23S``, ``16S``, ``none``, or ``unknown``.
 
-        ``none`` means a search found nothing; ``unknown`` means no search.
+        ``none`` means a search found nothing; ``unknown`` means no search. A partly searched
+        genome carries ``+unknown`` for the genes nothing looked for, whether or not the search
+        found anything, because :func:`assess` reads a measured absence as a failed criterion and
+        a cell reading only ``unknown`` contradicted the tag written beside it.
         """
         if all(flag is None for flag in self.rrna):
             return UNKNOWN
         found = [gene for gene, flag in zip(RRNA_GENES, self.rrna) if flag]
-        if not found:
-            return "none" if all(flag is not None for flag in self.rrna) else UNKNOWN
-        missing_unmeasured = any(flag is None for flag in self.rrna)
-        return "+".join(found) + ("+%s" % UNKNOWN if missing_unmeasured else "")
+        unmeasured = "+%s" % UNKNOWN if any(flag is None for flag in self.rrna) else ""
+        return ("+".join(found) if found else "none") + unmeasured
 
 
 @dataclass(frozen=True)
@@ -236,6 +237,11 @@ def assess(
     if contamination >= MAX_CONTAMINATION:
         return Assessment(name, completeness, contamination, found, MimagTag.NOT_MIMAG)
 
+    # Strict on both bounds, deliberately, and the one place in this package that is. MIMAG
+    # defines a high-quality draft as more than 90% complete and less than 5% contaminated, so a
+    # genome at exactly 90.0 or 5.0 is medium quality by that standard. `refinement.passes` reads
+    # this software's own `-c` and `-x` inclusively, which is what their documentation says they
+    # mean; the two differ because one is a published standard and the other is a user's request.
     if completeness > HIGH_MIN_COMPLETENESS and contamination < HIGH_MAX_CONTAMINATION:
         # A criterion fails only on a measurement, so False and None are tested separately; using
         # ``not flag`` would demote unannotated genomes to medium.
@@ -298,9 +304,14 @@ def parse_bakta_tsv(path: str) -> RnaEvidence:
             if kind == "rrna":
                 rrna.update(_BAKTA_RRNA.findall(product))
             elif kind == "trna":
+                before = len(trnas)
                 trnas.extend(_BAKTA_TRNA.findall(product))
                 gene = columns.get("gene")
-                if not trnas and gene is not None and len(cut) > gene:
+                # Bakta writes a bare "tRNA" product for some features and names the amino acid
+                # only in Gene. The fallback is per row: tested against the whole file's list it
+                # stopped firing as soon as any earlier row had a parsable product, which
+                # under-counted the amino acids and demoted the genome to medium_quality.
+                if len(trnas) == before and gene is not None and len(cut) > gene:
                     trnas.extend(_BAKTA_TRNA.findall(cut[gene]))
     return RnaEvidence(
         rrna_5s="5S" in rrna,

@@ -453,12 +453,15 @@ def main(argv: List[str]) -> int:
                 translated = os.path.splitext(krak2)[0] + ".kraken2"
                 # Fall back to the configured NCBI taxdump if the Kraken2 database does not
                 # carry names.dmp/nodes.dmp itself.
-                kraken2_translate.translate_kraken2_annotations(
-                    annotation_file=krak2,
-                    kraken2_db=db,
-                    output=translated,
-                    taxdump_dirs=(settings.db("TAXDUMP"),),
-                )
+                try:
+                    kraken2_translate.translate_kraken2_annotations(
+                        annotation_file=krak2,
+                        kraken2_db=db,
+                        output=translated,
+                        taxdump_dirs=(settings.db("TAXDUMP"),),
+                    )
+                except kraken2_translate.TaxonomyMismatch as problem:
+                    error(str(problem))
             ckpt.done("translate")
         else:
             comm("skipping kraken-translate (already done; --resume)")

@@ -227,15 +227,24 @@ def _l1(xs: Sequence[float], ys: Sequence[float]) -> Optional[float]:
     return sum(abs(x / sx - y / sy) for x, y in zip(xs, ys))
 
 
-def score(table: str, expected_by_sample: Dict[str, Dict[str, float]]) -> Dict[str, float]:
+def score(
+    table: str,
+    expected_by_sample: Dict[str, Dict[str, float]],
+    *,
+    say=print,
+) -> Dict[str, float]:
     """Score an abundance table against a truth per sample, averaged over the samples.
 
     *expected_by_sample* maps a sample name, as spelled in the table header, to the expected
     fraction for every bin. Bins are matched by label; every quantifier's table names rows with
     :func:`metawrap2.constants.bin_label`.
 
-    Samples absent from the truth are skipped. A sample where a metric is undefined (one genome, or
-    all estimates identical) is skipped for that metric only.
+    Samples absent from the truth are skipped, and so is a sample with fewer than two truth bins.
+    Which samples were skipped is reported through *say* and counted in
+    ``abundance_samples_scored``: a renamed extraction directory or a quantifier that spells a
+    column ``sample_0.fastq`` leaves the correlations covering one sample while reading as the mean
+    over all of them. A sample where one metric is undefined (one genome, or all estimates
+    identical) is skipped for that metric only.
     """
     samples, rows = read_abundance_table(table)
     unknown = [s for s in samples if s not in expected_by_sample]
@@ -243,6 +252,18 @@ def score(table: str, expected_by_sample: Dict[str, Dict[str, float]]) -> Dict[s
         raise AbundanceError(
             "None of %s's samples (%s) appear in the truth (%s)"
             % (table, ", ".join(samples), ", ".join(sorted(expected_by_sample)))
+        )
+    if unknown:
+        say(
+            "    %s: %d of %d sample column(s) are not in the truth and are not scored (%s).\n"
+            "    The truth has %s."
+            % (
+                os.path.basename(table),
+                len(unknown),
+                len(samples),
+                ", ".join(unknown),
+                ", ".join(sorted(expected_by_sample)),
+            )
         )
     collected: Dict[str, List[float]] = {
         "spearman": [],
@@ -252,6 +273,8 @@ def score(table: str, expected_by_sample: Dict[str, Dict[str, float]]) -> Dict[s
         # abundance and reported here so the omission is visible.
         "missing_bins": [],
     }
+    scored_samples = 0
+    too_few_bins = []
     for index, sample in enumerate(samples):
         expected = expected_by_sample.get(sample)
         if expected is None:
@@ -261,7 +284,9 @@ def score(table: str, expected_by_sample: Dict[str, Dict[str, float]]) -> Dict[s
         # bin sets (CoverM writes a row per bin, salmon only the rows it emitted).
         labels = sorted(expected)
         if len(labels) < 2:
+            too_few_bins.append(sample)
             continue
+        scored_samples += 1
         estimate = [rows[label][index] if label in rows else 0.0 for label in labels]
         truth = [expected[label] for label in labels]
         missing = [label for label in labels if label not in rows]
@@ -274,6 +299,11 @@ def score(table: str, expected_by_sample: Dict[str, Dict[str, float]]) -> Dict[s
         ):
             if value is not None:
                 collected[name].append(value)
+    if too_few_bins:
+        say(
+            "    %s: %d sample(s) have fewer than two bins in the truth and are not scored (%s)."
+            % (os.path.basename(table), len(too_few_bins), ", ".join(too_few_bins))
+        )
     metrics = {
         "abundance_%s" % name: sum(values) / len(values)
         for name, values in collected.items()
@@ -287,4 +317,7 @@ def score(table: str, expected_by_sample: Dict[str, Dict[str, float]]) -> Dict[s
         raise AbundanceError(
             "Nothing to score: no sample in %s has two bins that are in the truth" % table
         )
+    # Recorded so the TSV says how many samples each correlation is a mean over. Without it a
+    # one-sample correlation and a ten-sample mean read as the same row.
+    metrics["abundance_samples_scored"] = float(scored_samples)
     return metrics

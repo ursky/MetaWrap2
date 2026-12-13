@@ -206,6 +206,33 @@ def classify(files: List[str], interleaved: bool = False, single: bool = False) 
     return ReadSet(layout="paired", files=files)
 
 
+def refuse_duplicate_names(sets: Sequence[Tuple[str, ...]]) -> None:
+    """Raise when two read sets reduce to the same sample name, naming both paths.
+
+    Sample names come from file names, and every module that aligns reads names the BAM after the
+    name and treats an existing BAM as a finished artefact, so a repeat silently drops one set's
+    reads and the log reads like an ordinary ``--resume`` skip. ``sample_name`` strips the whole
+    mate marker including the Illumina chunk suffix, so bcl2fastq's default chunking
+    (``s_R1_001.fastq.gz`` and ``s_R1_002.fastq.gz``) collides, as do two cohorts whose libraries
+    share accession basenames (``runA/S1_1.fastq`` and ``runB/S1_1.fastq``).
+
+    Checked here rather than in each module, because every module gets its sample names from this
+    file. ``group_samples.read_sets`` refuses the same thing for a cohort sheet.
+    """
+    seen: dict = {}
+    for entry in sets:
+        name, path = entry[0], entry[1]
+        if name in seen:
+            raise ValueError(
+                "two read sets are both called %r (%s and %s). Sample names come from the file "
+                "names and have to be distinct: each set is aligned once and its alignment is "
+                "named after the sample, so a repeat would quietly drop one set's reads. "
+                "Concatenate the two files, or rename or symlink one of them."
+                % (name, seen[name], path)
+            )
+        seen[name] = path
+
+
 def collect_pairs(reads: List[str]) -> List[Tuple[str, str, str]]:
     """Pair up a positional list of read files into ``(sample, r1, r2)`` triples.
 
@@ -234,6 +261,7 @@ def collect_pairs(reads: List[str]) -> List[Tuple[str, str, str]]:
             "For single-end data use --single-end; for interleaved data use --interleaved."
             % (", ".join(os.path.basename(r) for r in reads) or "<nothing>", describe_conventions())
         )
+    refuse_duplicate_names(pairs)
     return pairs
 
 
@@ -254,6 +282,7 @@ def collect_singles(reads: List[str]) -> List[Tuple[str, str]]:
                 "/".join(FASTQ_SUFFIXES),
             )
         )
+    refuse_duplicate_names(out)
     return out
 
 

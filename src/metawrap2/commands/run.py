@@ -43,7 +43,9 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import contextlib
 import hashlib
+import json
 import os
 import re
 import shlex
@@ -55,15 +57,20 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+from .. import cleanup as _cleanup
 from .. import grouping as _grouping
+from .. import interrupt as _interrupt
 from .. import limits as _limits
+from .. import logging as _log
 from .. import provenance as _provenance
+from .. import readfilter as _readfilter
 from .. import refinement as _refinement
+from .. import runlock as _runlock
 from .. import slurm as _slurm
 from .. import usage as _usage
 from ..cliformat import make_parser
 from ..config import Settings, find_config, load_settings, slurm_options
-from ..constants import BIN_EXTENSION, STATS_SUFFIX
+from ..constants import BIN_EXTENSION, STATS_SUFFIX, refined_bins_dirname
 from ..io import reads as _reads
 from ..logfilter import duration as _duration
 from ..logging import announcement, comm, error, warning
@@ -73,6 +80,7 @@ from ..modules import binning as _binning
 from ..modules import coverage as _coverage
 from ..modules import dereplicate as _dereplicate
 from ..modules import group_samples as _group_samples
+from ..utils import write_text_atomic
 
 if sys.version_info >= (3, 11):
     import tomllib as _toml
@@ -157,8 +165,15 @@ MEMORY_MODULES = frozenset(
     {"assembly", "binning", "bin_refinement", "reassemble_bins", "group_samples"}
 )
 
-#: Per-sample steps; everything else operates on the study as a whole.
-PER_SAMPLE_STEPS = frozenset({"read_qc"})
+#: Modules that take ``--cleanup``: the steps with large intermediates of their own to delete. The
+#: flag is not passed to the others, which have nothing to remove, rather than being accepted and
+#: ignored everywhere (`metawrap2.cleanup` says what each module removes).
+#:
+#: `coverage` takes the flag for one target, the catalogue-wide depth table, which is dead once the
+#: per-label tables the binning steps read have been split out of it. Its BAMs are not a target:
+#: `--split-bams` writes a declared output that every binning step of a cohort reads with
+#: ``--bams``, so the cohort path's real disk peak is an output rather than an intermediate.
+CLEANUP_MODULES = frozenset({"read_qc", "assembly", "binning", "reassemble_bins", "coverage"})
 
 #: Fraction of its thread grant below which a step's use suggests a larger -j. It is the same
 #: threshold as the mid-step warning in metawrap2.usage, so the two never disagree about what counts
@@ -274,6 +289,42 @@ def warn_if_cohort_steps_pinned(study: Study) -> None:
     )
 
 
+#: Characters in a sheet label that make the paths built from it mean something else. The label
+#: goes straight into ``READ_QC/<name>``, ``CLEAN_READS/<name>_1.fastq``, ``ASSEMBLY/<group>`` and
+#: ``CLEAN_READS/GROUP_<group>_1.fastq``, so a separator writes outside the directory the label
+#: belongs in and a leading dash is read as a flag by the module's parser. `SlurmRun.job_name`
+#: already sanitises for the same reason.
+_LABEL_ODD = re.compile(r"[\s'\"$`|;&<>()\\!*?]")
+
+
+def check_label(kind: str, value: str, where: str) -> None:
+    """Refuse a sample or group label that would not stay inside its own directory.
+
+    Only the spellings that change which file is written are refused; an unusual but harmless
+    label is reported and kept, since every step is built as an argv list and never a shell
+    string.
+    """
+    separators = [sep for sep in (os.sep, os.altsep) if sep]
+    if any(sep in value for sep in separators) or value in (".", ".."):
+        raise ValueError(
+            "%s: the %s %r holds a path separator, so the directories built from it would be "
+            "written outside the study. Use a plain label." % (where, kind, value)
+        )
+    if "\0" in value:
+        raise ValueError("%s: the %s %r holds a null byte." % (where, kind, value))
+    if value.startswith("-"):
+        raise ValueError(
+            "%s: the %s %r starts with a dash, which a module's own parser reads as an option. "
+            "Use a plain label." % (where, kind, value)
+        )
+    if _LABEL_ODD.search(value):
+        warning(
+            "the %s %r holds whitespace or a shell metacharacter. MetaWrap2 builds every step as "
+            "an argument list, so it runs, but the paths under the study directory will hold it "
+            "too." % (kind, value)
+        )
+
+
 def _as_option_list(value: object, module: str) -> List[str]:
     """Normalise a sheet's per-module options into an argv list."""
     if value is None:
@@ -330,12 +381,14 @@ def load_sheet(path: str) -> Study:
         name = entry.get("name") or _reads.sample_name(r1)
         if name in seen:
             raise ValueError("%s uses the sample name %r more than once" % (path, name))
+        check_label("sample name", str(name), "sample %d in %s" % (i, path))
         seen.add(name)
         samples.append(Sample(name=name, r1=r1, r2=r2, layout=layout))
         group = entry.get("group")
         if group is not None:
             if not str(group).strip():
                 raise ValueError("sample %d in %s has an empty 'group'" % (i, path))
+            check_label("group", str(group).strip(), "sample %d in %s" % (i, path))
             groups[name] = str(group).strip()
 
     # A sheet that groups some samples and not others would leave the rest in no assembly at all,
@@ -387,6 +440,44 @@ def study_from_directory(directory: str) -> Study:
     files = [os.path.join(directory, f) for f in sorted(os.listdir(directory))]
     pairs = _reads.collect_pairs(files)  # raises with an actionable message if none
     return Study(samples=[Sample(name=name, r1=r1, r2=r2) for name, r1, r2 in pairs])
+
+
+def write_directory_sheet(directory: str, destination: str, *, coassemble: bool) -> None:
+    """Write an editable TOML sheet holding the same read pairs a directory run would use.
+
+    The point is to get at the per-module options, which a directory run has nowhere to put: the
+    sheet records what the discovery found, and editing it is how a run changes a module's flags
+    without re-deriving the pairs by hand. Nothing is assembled and no job is submitted.
+
+    Paths are absolute, so the sheet can be read from any working directory. The file is opened
+    "x", so an existing sheet is never overwritten: a hand-edited study is worth more than the
+    convenience of regenerating one.
+
+    Contributed in pull request 14 by Matthew Nguyen, adapted here: the filter comment names
+    `--no-filter-reads`, because `run` and `cohort` ask for the filter by default from 2.1.11,
+    where that pull request was written against a release that did not.
+    """
+    study = study_from_directory(os.path.abspath(directory))
+
+    def quote(value: str) -> str:
+        # TOML basic strings take JSON escapes, and require DEL to be escaped where JSON does not.
+        return json.dumps(value, ensure_ascii=False).replace("\x7f", "\\u007f")
+
+    lines = [
+        "[settings]",
+        "coassemble = %s" % ("true" if coassemble else "false"),
+        "",
+        "[modules]",
+        "# Options passed to a module, as you would type them. The read filter is on by default",
+        "# for this command; uncomment the line below to assemble every read instead.",
+        '# assembly = ["%s"]' % _readfilter.OFF_FLAG,
+    ]
+    for sample in study.samples:
+        lines += ["", "[[samples]]", "name = %s" % quote(sample.name), "r1 = %s" % quote(sample.r1)]
+        if sample.r2 is not None:
+            lines.append("r2 = %s" % quote(sample.r2))
+    with open(destination, "x", encoding="utf-8") as fh:
+        fh.write("\n".join(lines) + "\n")
 
 
 #: The sheet `--example` prints. The binning tier comes from the binning module's default (the
@@ -557,9 +648,7 @@ class Layout:
         return self._p("BIN_REFINEMENT")
 
     def refined_bins(self, completeness: int, contamination: int) -> str:
-        return os.path.join(
-            self.refinement_dir, "metawrap_%d_%d_bins" % (completeness, contamination)
-        )
+        return os.path.join(self.refinement_dir, refined_bins_dirname(completeness, contamination))
 
     def passing_bins(self, completeness: int, contamination: int) -> str:
         """The gated subset of `refined_bins` that the steps after refinement read.
@@ -579,7 +668,7 @@ class Layout:
     def sample_refined_bins(self, sample: str, completeness: int, contamination: int) -> str:
         return os.path.join(
             self.sample_refinement_dir(sample),
-            "metawrap_%d_%d_bins" % (completeness, contamination),
+            refined_bins_dirname(completeness, contamination),
         )
 
     def sample_passing_bins(self, sample: str, completeness: int, contamination: int) -> str:
@@ -654,6 +743,7 @@ class Layout:
         "manifest.json",
         "run_config.json",
         "provenance.txt",
+        "metawrap2.log",
     )
 
 
@@ -683,12 +773,34 @@ class Step:
         argv = [sys.executable, "-m", "metawrap2.cli"] + list(global_flags) + [self.module]
         argv += self.argv + ["-t", str(threads)]
         # Modules that take -m get their share of the budget; N concurrent steps each given the
-        # full -m could request N times the machine's RAM.
-        if memory_gb is not None and self.module in MEMORY_MODULES and "-m" not in self.argv:
+        # full -m could request N times the machine's RAM. A sheet that asks for a module's memory
+        # itself keeps its value, in every spelling argparse accepts: checking only for "-m" let
+        # the driver's share be appended after `--memory 500` and win on the shared dest.
+        if (
+            memory_gb is not None
+            and self.module in MEMORY_MODULES
+            and not _names_option(self.argv, "-m", "--memory")
+        ):
             argv += ["-m", str(memory_gb)]
         if config:
             argv += ["--config", config]
         return argv
+
+    @property
+    def resume_key(self) -> List[str]:
+        """What this step asks the module to do, for a resume to compare with the recorded run.
+
+        The module and its own options, without the thread and memory shares, the GPU pinning,
+        the config path and the global flags, all of which the driver chooses per run and which
+        change with ``-j`` or the machine. A resume that compared the whole command would re-run
+        every step whenever ``-j`` changed; one that compared nothing reused a bin set refined at
+        other ``-c/-x`` thresholds. See :meth:`metawrap2.manifest.Manifest.can_skip`.
+
+        ``--cleanup`` is left out for the same reason: it changes which intermediates survive the
+        step, not what the step produces, so adding it to a ``--resume`` of a finished study must
+        not re-run every assembly.
+        """
+        return [self.module] + [arg for arg in self.argv if arg != _cleanup.FLAG]
 
 
 def step_log_path(layout: Layout, step: Step) -> str:
@@ -705,15 +817,50 @@ def step_log_path(layout: Layout, step: Step) -> str:
 LEARNED_BINNERS = frozenset({"semibin2", "vamb", "comebin"})
 
 
-def _option_value(argv: Sequence[str], flag: str) -> Optional[str]:
-    """The value of the last ``flag X`` or ``flag=X`` in *argv*, or None."""
+def _option_value(argv: Sequence[str], *flags: str) -> Optional[str]:
+    """The value argparse would take for any of *flags* in *argv*, or None.
+
+    Every spelling argparse accepts is read, and the last occurrence wins, as argparse does. The
+    driver predicts output paths from a module's own option list (``[modules]`` in the sheet), and
+    a spelling it failed to read gave it a path the module never wrote: ``--completeness 50``
+    named ``metawrap_70_10_bins`` while bin_refinement wrote ``metawrap_50_5_bins``.
+    """
     value = None
     for index, arg in enumerate(argv):
-        if arg == flag and index + 1 < len(argv):
-            value = argv[index + 1]
-        elif arg.startswith(flag + "="):
-            value = arg.split("=", 1)[1]
+        for flag in flags:
+            if arg == flag and index + 1 < len(argv):
+                value = argv[index + 1]
+            elif arg.startswith(flag + "="):
+                value = arg.split("=", 1)[1]
+            elif (
+                _is_short(flag)
+                and not arg.startswith("--")
+                and arg.startswith(flag)
+                and arg != flag
+            ):
+                # An attached short option, as in `-c50`.
+                value = arg[len(flag) :]
     return value
+
+
+def _is_short(flag: str) -> bool:
+    return len(flag) == 2 and flag.startswith("-") and flag[1] != "-"
+
+
+def _names_option(argv: Sequence[str], *flags: str) -> bool:
+    """Whether *argv* carries any of *flags* at all, with or without a value."""
+    for arg in argv:
+        for flag in flags:
+            if arg == flag or arg.startswith(flag + "="):
+                return True
+            if (
+                _is_short(flag)
+                and not arg.startswith("--")
+                and arg.startswith(flag)
+                and arg != flag
+            ):
+                return True
+    return False
 
 
 def step_device(step: Step) -> Optional[str]:
@@ -788,21 +935,20 @@ class CardAllocator:
 
 
 def pin_to_card(argv: List[str], env: Dict[str, str], device: Optional[str], card: str) -> None:
-    """Point a step at *card*, in place.
+    """Point a step at *card*, in place, through ``CUDA_VISIBLE_DEVICES``.
 
-    ``--device cuda`` becomes ``--device cuda:N``, so the binning module pins the card itself and
-    its GPU preflight checks that card. ``--device auto`` keeps its CPU fallback, so the card is
-    set through ``CUDA_VISIBLE_DEVICES`` instead, as it is for card ids that are not numbers.
+    The step's ``--device`` is left as it is (``cuda`` or ``auto``, so ``auto`` keeps its CPU
+    fallback) and the card is chosen by the environment. The child then sees one card, which its
+    framework numbers 0, and `limits.gpu_preflight` reads the same variable to find the card to
+    probe.
+
+    ``--device cuda`` used to be rewritten to ``--device cuda:N`` with the environment left
+    alone. ``gpu_cards`` takes its ids from an inherited ``CUDA_VISIBLE_DEVICES``, which are
+    physical ids, while an index in ``--device cuda:N`` is a position in the list the child can
+    see. With ``CUDA_VISIBLE_DEVICES=2,3`` and two concurrent steps, the steps were launched with
+    ``--device cuda:2`` and ``--device cuda:3`` while only indices 0 and 1 existed inside each
+    child, so both failed their GPU preflight (or, with a longer list, trained on the wrong card).
     """
-    if device == "cuda" and card.isdigit():
-        flag = [i for i, a in enumerate(argv) if a == "--device" or a.startswith("--device=")]
-        if flag and argv[flag[-1]] == "--device":
-            argv[flag[-1] + 1] = "cuda:%s" % card
-        elif flag:
-            argv[flag[-1]] = "--device=cuda:%s" % card
-        else:
-            argv += ["--device", "cuda:%s" % card]
-        return
     env["CUDA_VISIBLE_DEVICES"] = card
 
 
@@ -881,6 +1027,20 @@ def group_reads_for(
     return list(pair) if all(len(reads) > 1 for reads in per_sample) else [pair[0]]
 
 
+def coassembly_is_paired(layout: Layout, study: Study) -> bool:
+    """Whether the co-assembly's ALL_READS files are a pair.
+
+    Decided over every sample, so one single-end sample makes the whole co-assembly single-end.
+    ``concatenate_for_coassembly`` then writes ALL_READS_1 alone, and both `assembly` and
+    `reassemble_bins` are given ``-1`` alone. Sizing this from the first sample gave
+    `reassemble_bins` an ``ALL_READS_2`` holding only the paired samples' R2, with a different
+    record count and order from ALL_READS_1.
+    """
+    ran_read_qc = "read_qc" in study.steps
+    per_sample = [clean_reads_for(layout, study, s, ran_read_qc) for s in study.samples]
+    return all(len(reads) > 1 for reads in per_sample)
+
+
 def plan_steps(study: Study, layout: Layout) -> List[Step]:
     """Turn a study into the ordered list of module invocations to make.
 
@@ -913,10 +1073,7 @@ def plan_steps(study: Study, layout: Layout) -> List[Step]:
 
     if "assembly" in study.steps:
         if study.coassemble:
-            # Whether the co-assembly is paired depends on the samples' layout; single-end
-            # samples produce only an ALL_READS_1.
-            per_sample = [clean_reads_for(layout, study, s, ran_read_qc) for s in study.samples]
-            paired_coassembly = all(len(r) > 1 for r in per_sample)
+            paired_coassembly = coassembly_is_paired(layout, study)
             argv = ["-1", os.path.join(layout.clean_reads, "ALL_READS_1.fastq")]
             if paired_coassembly:
                 argv += ["-2", os.path.join(layout.clean_reads, "ALL_READS_2.fastq")]
@@ -937,6 +1094,10 @@ def plan_steps(study: Study, layout: Layout) -> List[Step]:
                 if len(reads) > 1:
                     argv += ["-2", reads[1]]
                 argv += ["-o", layout.group_assembly_dir(group)]
+                # On by default for a grouped study: the filtered pair goes to the assembler and
+                # nothing else, which is the only case the filter was measured on. Put before the
+                # sheet's own options below, so `[modules] assembly = ["--no-filter-reads"]` wins.
+                argv += _readfilter.assembly_step_flags(len(reads) > 1)
                 steps.append(
                     Step(
                         name="assembly:%s" % group,
@@ -948,7 +1109,7 @@ def plan_steps(study: Study, layout: Layout) -> List[Step]:
                     )
                 )
 
-    binning_opts = study.extra("binning") or list(DEFAULT_BINNERS)
+    binning_opts = binning_options(study)
     comp, cont = _quality_thresholds(study)
     if study.coassemble:
         steps += _coassembly_steps(study, layout, all_reads, binning_opts, comp, cont)
@@ -1049,7 +1210,6 @@ def _coassembly_steps(
     )
 
     if "reassemble_bins" in study.steps:
-        reads = clean_reads_for(layout, study, study.samples[0], "read_qc" in study.steps)
         argv = [
             "-b",
             best_bins,
@@ -1058,7 +1218,7 @@ def _coassembly_steps(
             "-1",
             os.path.join(layout.clean_reads, "ALL_READS_1.fastq"),
         ]
-        if len(reads) > 1:
+        if coassembly_is_paired(layout, study):
             argv += ["-2", os.path.join(layout.clean_reads, "ALL_READS_2.fastq")]
         steps.append(
             Step(
@@ -1192,6 +1352,10 @@ def _cohort_steps(
         outputs = [layout.coverage_depth(g) for g in groups]
         if needs_bams and "binning" in study.steps:
             argv += ["--split-bams"]
+            # Declared as outputs, so a resume notices them deleted to reclaim disk. Without
+            # this, coverage was skipped on its intact depth tables and every binning step was
+            # handed a --bams directory that was gone.
+            outputs += [layout.coverage_bams(g) for g in groups]
             comm(
                 "%s %s the alignments, not a coverage table, so the coverage stage also splits the "
                 "catalogue BAMs into one set per assembly"
@@ -1337,6 +1501,24 @@ def _cohort_steps(
     return steps
 
 
+def with_cleanup(steps: Sequence[Step]) -> List[Step]:
+    """Add ``--cleanup`` to the planned steps whose module takes it, in place.
+
+    Kept out of `plan_steps`, which is what ``--dry-run`` prints and what the tests read, so the
+    plan is the same shape either way. A module not in :data:`CLEANUP_MODULES` is left alone
+    instead of being handed a flag it does not have.
+
+    The driver deletes nothing itself: each step removes its own intermediates, inside its own
+    output directory. The concatenated ``CLEAN_READS/ALL_READS_*`` and ``GROUP_*`` files are the
+    driver's and stay, because they are declared inputs of the assembly and reassembly steps and a
+    resume re-runs a step whose declared input is missing.
+    """
+    for step in steps:
+        if step.module in CLEANUP_MODULES and _cleanup.FLAG not in step.argv:
+            step.argv = step.argv + [_cleanup.FLAG]
+    return list(steps)
+
+
 def selected_binners(binning_options: Sequence[str]) -> List[str]:
     """Return the binners a set of `binning` options selects, in the order refinement gets them.
 
@@ -1347,13 +1529,30 @@ def selected_binners(binning_options: Sequence[str]) -> List[str]:
     selected = [b for b in _binning.BINNERS if "--" + b in binning_options]
     if selected:
         return selected
-    if "--preset" in binning_options:
-        index = binning_options.index("--preset") + 1
-        if index < len(binning_options):
-            preset = _binning.PRESETS.get(_binning.resolve_preset(binning_options[index]) or "")
-            if preset:
-                return [b for b in _binning.BINNERS if b in preset]
+    named_preset = _option_value(binning_options, "--preset")
+    if named_preset is not None:
+        preset = _binning.PRESETS.get(_binning.resolve_preset(named_preset) or "")
+        if preset:
+            return [b for b in _binning.BINNERS if b in preset]
     return [b.lstrip("-") for b in DEFAULT_BINNERS]
+
+
+def binning_options(study: Study) -> List[str]:
+    """The `binning` options every binning step gets.
+
+    The sheet's options are added to the default binners rather than replacing them, unless they
+    name binners or a preset themselves. ``binning = "-l 2500"`` otherwise left the module with no
+    binner at all ("You must select at least one binning method"), while the plan and the declared
+    outputs still said metaBAT2 + SemiBin2.
+    """
+    opts = study.extra("binning")
+    if not opts:
+        return list(DEFAULT_BINNERS)
+    if any("--" + binner in opts for binner in _binning.BINNERS):
+        return opts
+    if _names_option(opts, "--preset"):
+        return opts
+    return opts + list(DEFAULT_BINNERS)
 
 
 def _quality_thresholds(study: Study) -> Tuple[int, int]:
@@ -1363,16 +1562,16 @@ def _quality_thresholds(study: Study) -> Tuple[int, int]:
     """
     comp, cont = 70, 10  # bin_refinement's own defaults
     opts = study.extra("bin_refinement")
-    for flag, index in (("-c", 0), ("-x", 1)):
-        if flag in opts:
-            try:
-                value = int(float(opts[opts.index(flag) + 1]))
-            except (IndexError, ValueError):
-                continue
-            if index == 0:
-                comp = value
-            else:
-                cont = value
+    for flags, default in ((("-c", "--completeness"), comp), (("-x", "--contamination"), cont)):
+        raw = _option_value(opts, *flags)
+        try:
+            value = default if raw is None else int(float(raw))
+        except ValueError:
+            value = default
+        if flags[0] == "-c":
+            comp = value
+        else:
+            cont = value
     return comp, cont
 
 
@@ -1396,18 +1595,35 @@ class StepState:
         """Return why *step* may be skipped, or None if it must run."""
         if not self.resume:
             return None
-        ok, reason = self.manifest.can_skip(step.name, whole_file=self.strict)
+        ok, reason = self.manifest.can_skip(step.name, whole_file=self.strict, key=step.resume_key)
         return reason if ok else None
 
     def rerun_reason(self, step: Step) -> str:
         """Return why a step is re-run despite --resume, for a message."""
-        _ok, reason = self.manifest.can_skip(step.name, whole_file=self.strict)
+        _ok, reason = self.manifest.can_skip(step.name, whole_file=self.strict, key=step.resume_key)
         return reason
 
+    def redo_from_scratch(self, step: Step) -> bool:
+        """Whether a re-run of *step* must discard the stages its last attempt finished.
+
+        True when the last attempt completed and the driver is re-running it anyway, which means
+        its inputs, its outputs or its options changed. The step's own stage markers then describe
+        work done on something else, so the child is given ``--force`` instead of ``--resume``.
+
+        False when the step never ran or its last attempt failed or was interrupted: there the
+        markers are the point of ``--resume``, and the child continues at the stage it stopped on.
+        """
+        record = self.manifest.step(step.name)
+        return record is not None and record.status == COMPLETED
+
     def start(
-        self, step: Step, command: Sequence[str], grant: Optional[Dict[str, Any]] = None
+        self,
+        step: Step,
+        command: Sequence[str],
+        grant: Optional[Dict[str, Any]] = None,
+        key: Optional[Sequence[str]] = None,
     ) -> float:
-        return self.manifest.start(step.name, command, step.inputs, grant=grant)
+        return self.manifest.start(step.name, command, step.inputs, grant=grant, key=key)
 
     def finish(
         self,
@@ -1448,6 +1664,17 @@ def record_strategy(state: StepState, study: Study) -> Dict[str, Any]:
     return record
 
 
+def _step_order(name: str) -> Tuple[int, str]:
+    """Sort key putting a step name in pipeline order, then by sample or group label.
+
+    A step id is ``<module>`` or ``<module>:<label>``; an unknown module sorts last so a future
+    step is still listed.
+    """
+    module = name.split(":", 1)[0]
+    index = ALL_STEPS.index(module) if module in ALL_STEPS else len(ALL_STEPS)
+    return index, name
+
+
 def write_study_provenance(state: StepState, layout: Layout, study: Study) -> str:
     """Write the study's ``provenance.txt``: the catalogue strategy, each step, and the total cost.
 
@@ -1477,7 +1704,9 @@ def write_study_provenance(state: StepState, layout: Layout, study: Study) -> st
     lines.append("")
     lines.append("Steps (from %s):" % os.path.join(_STATE_DIR, MANIFEST_NAME))
     width = max([len(name) for name in state.manifest.data["steps"]] + [4])
-    for record in state.manifest.summary():
+    # `Manifest.summary` gives insertion order, and the manifest is saved with sorted keys, so a
+    # fresh run listed the steps in pipeline order and every resume listed them alphabetically.
+    for record in sorted(state.manifest.summary(), key=lambda r: _step_order(str(r["name"]))):
         cost = (
             _provenance.describe_cost(record.get("usage") or {})
             if record.get("status") == COMPLETED
@@ -1511,8 +1740,9 @@ def write_study_provenance(state: StepState, layout: Layout, study: Study) -> st
     lines.append("output directory; its log is in LOGS/.")
     lines.append("")
     path = os.path.join(layout.root, _provenance.PROVENANCE_NAME)
-    with open(path, "w") as fh:
-        fh.write("\n".join(lines))
+    # Written atomically: this runs from run_study's `finally`, during the unwind of an interrupt,
+    # which is when a second signal arrives.
+    write_text_atomic(path, "\n".join(lines))
     return path
 
 
@@ -1564,8 +1794,9 @@ def collect_clean_reads(layout: Layout, study: Study, dry_run: bool) -> None:
 def concatenate_for_coassembly(layout: Layout, study: Study, dry_run: bool) -> None:
     """Build the ALL_READS files a co-assembly needs, skipping the work if they are current."""
     groups: List[Tuple[str, List[str]]] = []
-    first = clean_reads_for(layout, study, study.samples[0], "read_qc" in study.steps)
-    for index in range(len(first)):
+    # One file when any sample is single-end, so ALL_READS_1 and ALL_READS_2 never hold different
+    # sets of samples. See `coassembly_is_paired`.
+    for index in range(2 if coassembly_is_paired(layout, study) else 1):
         sources = []
         for sample in study.samples:
             reads = clean_reads_for(layout, study, sample, "read_qc" in study.steps)
@@ -1634,6 +1865,64 @@ def _is_current(dest: str, sources: List[str]) -> bool:
     return all(os.path.isfile(s) and os.path.getmtime(s) <= dest_mtime for s in sources)
 
 
+class Cancellation:
+    """Stop a stage: no queued step starts, and the children already running are terminated.
+
+    A KeyboardInterrupt (and, through :mod:`metawrap2.interrupt`, a scheduler's SIGTERM) is
+    delivered to the main thread only, while the steps run on a thread pool whose queue is
+    drained when the pool is left. The main thread calls :meth:`cancel`, which blocks the steps
+    that have not started and SIGTERMs the children of those that have. Each child is a
+    ``metawrap2 <module>`` process with its own signal handlers, so it unwinds, kills its tool
+    tree and records its own outcome.
+
+    Ctrl-C used to run the whole rest of the stage to completion (hours, for a `read_qc` stage of
+    ten samples at ``-j 2``) and record the steps it stopped as ``failed``.
+    """
+
+    def __init__(self) -> None:
+        self._event = threading.Event()
+        self._children: List[subprocess.Popen] = []
+        self._lock = threading.Lock()
+
+    @property
+    def cancelled(self) -> bool:
+        return self._event.is_set()
+
+    def register(self, child: subprocess.Popen) -> None:
+        """Track *child*, or terminate it now if the stage was cancelled while it was starting."""
+        with self._lock:
+            if not self._event.is_set():
+                self._children.append(child)
+                return
+        _terminate_child(child)
+
+    def forget(self, child: subprocess.Popen) -> None:
+        with self._lock:
+            if child in self._children:
+                self._children.remove(child)
+
+    def cancel(self) -> None:
+        with self._lock:
+            self._event.set()
+            children = list(self._children)
+            self._children.clear()
+        for child in children:
+            _terminate_child(child)
+
+
+def _terminate_child(child: subprocess.Popen) -> None:
+    """SIGTERM one step's process.
+
+    Only the step process, not its process group: the children share the driver's group, so
+    killing the group would kill the driver with them. The step's own handlers then stop its
+    tools, which `metawrap2.command` starts in sessions of their own.
+    """
+    try:
+        child.terminate()
+    except OSError:
+        pass  # already gone
+
+
 def run_step(
     step: Step,
     layout: Layout,
@@ -1644,6 +1933,7 @@ def run_step(
     state: Optional[StepState] = None,
     memory_gb: Optional[int] = None,
     cards: Optional[CardAllocator] = None,
+    cancellation: Optional[Cancellation] = None,
 ) -> Tuple[Step, str, str]:
     """Run one step as its own ``metawrap2 <module>`` process.
 
@@ -1653,7 +1943,12 @@ def run_step(
     Returns ``(step, status, log path)`` where status is one of the manifest's
     ``completed`` / ``failed`` / ``interrupted``. An interrupted step's outputs are in an unknown
     state, so ``--resume`` always re-runs it; a failed step's log may show the reason.
+
+    With *cancellation*, a step whose stage was already stopped does not start and is reported
+    interrupted, as the Slurm executor does.
     """
+    if cancellation is not None and cancellation.cancelled:
+        return step, INTERRUPTED, step_log_path(layout, step)
     if not dry_run:
         os.makedirs(layout.log_dir, exist_ok=True)
     argv = step.command(threads, config, global_flags, memory_gb=memory_gb)
@@ -1663,7 +1958,7 @@ def run_step(
         if card is not None:
             pin_to_card(argv, step_env, step_device(step), card)
         return _run_step_process(
-            step, layout, argv, step_env, threads, dry_run, state, memory_gb, card
+            step, layout, argv, step_env, threads, dry_run, state, memory_gb, card, cancellation
         )
     finally:
         # A dry run keeps its card, so the printed plan shows the round-robin a real run gets.
@@ -1681,6 +1976,7 @@ def _run_step_process(
     state: Optional[StepState],
     memory_gb: Optional[int],
     card: Optional[str],
+    cancellation: Optional[Cancellation] = None,
 ) -> Tuple[Step, str, str]:
     """:func:`run_step` once the command and environment are final."""
     log_path = step_log_path(layout, step)
@@ -1699,9 +1995,21 @@ def _run_step_process(
         grant["memory_gb"] = memory_gb
     if card is not None:
         grant["gpu"] = card_name(card)
-    started = state.start(step, argv, grant=grant) if state is not None else time.time()
+    started = (
+        state.start(step, argv, grant=grant, key=step.resume_key)
+        if state is not None
+        else time.time()
+    )
     status = FAILED
     usage: Dict[str, Any] = {}
+    # The step's child, so the stage's cancellation stops tracking it once it has exited.
+    children: List[subprocess.Popen] = []
+
+    def started_child(child: subprocess.Popen) -> None:
+        children.append(child)
+        if cancellation is not None:
+            cancellation.register(child)
+
     try:
         with open(log_path, "w") as log:
             log.write("$ %s\n\n" % " ".join(shlex.quote(a) for a in argv))
@@ -1719,14 +2027,24 @@ def _run_step_process(
                 env=step_env,
                 threads=threads,
                 step=step.name,
+                on_child=started_child,
             )
             log.write("\n[metawrap2] %s\n" % _usage.summarise(usage))
-        status = COMPLETED if rc == 0 else FAILED
+        # A child the driver terminated exits non-zero; the stage was stopped, so it is recorded
+        # as interrupted and --resume redoes it, rather than as a failure the user has to read a
+        # log for.
+        if cancellation is not None and cancellation.cancelled:
+            status = INTERRUPTED
+        else:
+            status = COMPLETED if rc == 0 else FAILED
     except KeyboardInterrupt:
         # Ctrl-C leaves outputs half-written; record it so --resume redoes the step.
         status = INTERRUPTED
         raise
     finally:
+        if cancellation is not None:
+            for child in children:
+                cancellation.forget(child)
         if state is not None:
             state.finish(step, started, status, log=log_path, usage=usage)
     return step, status, log_path
@@ -1812,9 +2130,33 @@ def slurm_job_on_record(state: StepState, step: Step) -> Optional[Dict[str, Any]
     return record.data
 
 
+#: Flags the driver re-derives for every run, so two runs of the same step differ in them without
+#: asking the step to do anything different. ``--max-threads``/``--max-memory-gb`` follow the job's
+#: allocation (see :func:`allocation_flags`), which changes when ``[slurm] threads`` is edited.
+_PER_RUN_FLAGS = ("--max-threads", "--max-memory-gb")
+
+
 def _resume_form(command: Sequence[str]) -> List[str]:
-    """*command* without --resume and --force, which a resumed run adds or drops."""
-    return [arg for arg in command if arg not in ("--resume", "--force")]
+    """*command* without the flags a resumed run adds, drops or re-derives.
+
+    Compared when reconnecting to a job an earlier driver left running, to tell a resume of the
+    same work from a step whose parameters changed under it.
+    """
+    form: List[str] = []
+    skip_value = False
+    for arg in command:
+        if skip_value:
+            skip_value = False
+            continue
+        if arg in ("--resume", "--force"):
+            continue
+        if arg in _PER_RUN_FLAGS:
+            skip_value = True
+            continue
+        if any(arg.startswith(flag + "=") for flag in _PER_RUN_FLAGS):
+            continue
+        form.append(arg)
+    return form
 
 
 def _started_epoch(record: Dict[str, Any]) -> float:
@@ -1856,6 +2198,25 @@ def reconnect_slurm_job(
     return job_id, _started_epoch(record)
 
 
+def allocation_flags(global_flags: Sequence[str], threads: int, memory_gb: int) -> List[str]:
+    """*global_flags* with the budget pinned to a Slurm job's own allocation.
+
+    The job is given ``--cpus-per-task`` CPUs and ``-t`` threads, but inside the job
+    ``metawrap2.limits`` re-derives the budget from the compute node, and ``machine_cores()``
+    reads the CPUs Slurm's affinity plugin left visible. With the default 0.5 thread fraction a
+    job allocated 16 CPUs capped its own step to 8 and advised the user to raise
+    ``max_thread_fraction``. Absolute ceilings take precedence over the fractions, so the
+    allocation is passed as one.
+
+    A ``--max-threads`` or ``--max-memory-gb`` the user typed is left alone: they asked for it.
+    """
+    flags = list(global_flags)
+    for flag, value in (("--max-threads", threads), ("--max-memory-gb", memory_gb)):
+        if flag not in flags and not any(f.startswith(flag + "=") for f in flags):
+            flags += [flag, str(value)]
+    return flags
+
+
 def run_slurm_step(
     step: Step,
     layout: Layout,
@@ -1874,7 +2235,9 @@ def run_slurm_step(
     outcome cannot be determined; the step then stays running in the manifest.
     """
     threads, memory_gb, job = slurm.resources(step)
-    argv = step.command(threads, config, global_flags, memory_gb=memory_gb)
+    argv = step.command(
+        threads, config, allocation_flags(global_flags, threads, memory_gb), memory_gb=memory_gb
+    )
     log_path = os.path.abspath(step_log_path(layout, step))
     script = os.path.abspath(slurm_script_path(layout, step))
     name = slurm.job_name(step)
@@ -1907,7 +2270,11 @@ def run_slurm_step(
     fresh = found is None
     while True:
         if job_id is None:
-            started = state.start(step, argv, grant=grant) if state is not None else time.time()
+            started = (
+                state.start(step, argv, grant=grant, key=step.resume_key)
+                if state is not None
+                else time.time()
+            )
             with open(log_path, "w") as log:
                 log.write("$ %s\n" % " ".join(shlex.quote(a) for a in argv))
                 log.write("# submitted with: %s\n\n" % " ".join(shlex.quote(a) for a in sbatch))
@@ -2067,10 +2434,11 @@ def execute(
             completed += len(pending)
             _after_group(group[0], layout, study, dry_run)
             continue
-        per_step_threads = max(1, threads // workers)
         # Divide the memory budget like the threads, so N concurrent steps (e.g. SPAdes) do not
-        # each request the whole budget.
-        per_step_memory = max(1, memory_gb // workers) if memory_gb else None
+        # each request the whole budget. Both through limits.share, which is also what
+        # Budget.per_worker uses, so the driver and the budget cannot divide differently.
+        per_step_threads = _limits.share(threads, workers)
+        per_step_memory = _limits.share(memory_gb, workers) if memory_gb else None
         # Without this, every concurrent learned binner on bare `--device cuda` trains on card 0.
         cards = gpu_share(pending, workers, gpus)
         allocator = CardAllocator(cards) if cards else None
@@ -2090,54 +2458,68 @@ def execute(
             comm("live logs: %s" % os.path.join(layout.log_dir, "<step>.log"))
 
         failures = []
+        interrupted = False
+        cancellation = Cancellation()
+        futures: List[concurrent.futures.Future] = []
         try:
             with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
-                futures = [
-                    pool.submit(
-                        run_step,
-                        s,
-                        layout,
-                        per_step_threads,
-                        config,
-                        global_flags,
-                        dry_run,
-                        state,
-                        per_step_memory,
-                        allocator,
-                    )
-                    for s in pending
-                ]
-                for future in concurrent.futures.as_completed(futures):
-                    s, status, log_path = future.result()
-                    if status == COMPLETED:
-                        completed += 1
-                        record = state.manifest.step(s.name)
-                        cost = (record.data.get("usage") or {}) if record else {}
-                        comm(
-                            "finished %s (%s)" % (s.name, _usage.summarise(cost))
-                            if cost
-                            else "finished %s" % s.name
+                try:
+                    futures = [
+                        pool.submit(
+                            run_step,
+                            s,
+                            layout,
+                            per_step_threads,
+                            config,
+                            step_flags(global_flags, state.redo_from_scratch(s)),
+                            dry_run,
+                            state,
+                            per_step_memory,
+                            allocator,
+                            cancellation,
                         )
-                        # Advise once per run; later steps of a stage would repeat it.
-                        busy = cores_busy(cost) if not advised and len(pending) > 1 else None
-                        if busy is not None:
-                            advice = parallelism_advice(
-                                s.module, busy, per_step_threads, len(pending), workers
+                        for s in pending
+                    ]
+                    for future in concurrent.futures.as_completed(futures):
+                        s, status, log_path = future.result()
+                        if status == COMPLETED:
+                            completed += 1
+                            record = state.manifest.step(s.name)
+                            cost = (record.data.get("usage") or {}) if record else {}
+                            comm(
+                                "finished %s (%s)" % (s.name, _usage.summarise(cost))
+                                if cost
+                                else "finished %s" % s.name
                             )
-                            if advice:
-                                comm(advice)
-                                advised = True
-                    else:
-                        failures.append((s, log_path))
+                            # Advise once per run; later steps of a stage would repeat it.
+                            busy = cores_busy(cost) if not advised and len(pending) > 1 else None
+                            if busy is not None:
+                                advice = parallelism_advice(
+                                    s.module, busy, per_step_threads, len(pending), workers
+                                )
+                                if advice:
+                                    comm(advice)
+                                    advised = True
+                        elif status == INTERRUPTED:
+                            interrupted = True
+                        else:
+                            failures.append((s, log_path))
+                except KeyboardInterrupt:
+                    # Stop the steps that have not started and terminate the children of those
+                    # that have, before leaving the pool drains the rest of the queue.
+                    cancellation.cancel()
+                    for future in futures:
+                        future.cancel()
+                    raise
         except KeyboardInterrupt:
-            # run_step's finally has recorded the running steps as interrupted, so --resume
-            # redoes only those.
+            interrupted = True
+        if interrupted:
             warning(
-                "Interrupted. The running steps are recorded as interrupted. Re-run the same "
-                "command with --resume to continue: those steps are redone and finished steps "
-                "are skipped."
+                "Interrupted. The running steps were stopped and are recorded as interrupted, "
+                "and the queued steps of this stage did not start. Re-run the same command with "
+                "--resume to continue: those steps are redone and finished steps are skipped."
             )
-            return 130
+            return _interrupt.exit_code()
 
         if failures:
             for s, log_path in failures:
@@ -2147,6 +2529,9 @@ def execute(
                 "Fix the cause and re-run the same command with --resume to continue from "
                 "this point." % (len(failures), len(pending))
             )
+            # error() raises SystemExit; returned so a stage with failed steps can never be read
+            # as a success if that changes.
+            return 1
 
         _after_group(group[0], layout, study, dry_run)
 
@@ -2192,7 +2577,14 @@ def _execute_slurm_group(
             try:
                 futures = {
                     pool.submit(
-                        run_slurm_step, s, layout, config, global_flags, dry_run, state, slurm
+                        run_slurm_step,
+                        s,
+                        layout,
+                        config,
+                        step_flags(global_flags, state.redo_from_scratch(s)),
+                        dry_run,
+                        state,
+                        slurm,
                     ): s
                     for s in pending
                 }
@@ -2227,7 +2619,7 @@ def _execute_slurm_group(
             "interrupted. Re-run the same command with --resume to continue: those steps are "
             "redone and finished steps are skipped."
         )
-        return 130
+        return _interrupt.exit_code()
     if unresolved:
         for s, problem in unresolved:
             warning("%s: %s" % (s.name, problem))
@@ -2245,6 +2637,9 @@ def _execute_slurm_group(
             "Fix the cause and re-run the same command with --resume to continue from "
             "this point." % (len(failures), len(pending))
         )
+        # error() raises SystemExit; returned so a stage with failed jobs can never be read as a
+        # success if that changes.
+        return 1
     return 0
 
 
@@ -2339,6 +2734,13 @@ def gate_refined_bins(layout: Layout, study: Study, dry_run: bool) -> None:
             _shutil.copytree(src, dest)
             continue
         total = len([f for f in os.listdir(src) if f.endswith(BIN_EXTENSION)])
+        # This gate is strict on both bounds: `copy_passing` tests `refinement.passes`, which is
+        # `completeness > comp and contamination < cont`. bin_refinement's own post-consolidation
+        # cut (`good_bins` and its tiered and refiner variants) is inclusive on both, so a bin
+        # scored at exactly comp or exactly cont is present in `metawrap_<c>_<x>_bins` and absent
+        # from the `passing_<c>_<x>_bins` the next steps read. The difference is recorded in
+        # `refinement.passes` and `good_bins`; moving either side would move published bin
+        # counts, so it is left for a decision rather than changed here.
         kept = _refinement.copy_passing(src, stats, dest, comp, cont)
         comm(
             "%d of %d bin(s) in %s are above %d%% completeness and below %d%% contamination; the "
@@ -2399,6 +2801,7 @@ def compute_groups(
     global_flags: Sequence[str],
     dry_run: bool,
     grouper: Optional[str] = None,
+    state: Optional[StepState] = None,
 ) -> None:
     """Decide which samples share an assembly, before :func:`plan_steps` is called.
 
@@ -2407,11 +2810,26 @@ def compute_groups(
     ``metawrap2 group_samples`` process - the same process a user runs by hand, with the same
     logging, provenance and checkpoints - and its ``groups.tsv`` is read back into *study*.
 
-    Does nothing when the study co-assembles everything (there is one group by definition), when
-    `group_samples` is not in the steps (``--no-grouping``), or when the sheet already gave every
-    sample a ``group``.
+    Does nothing when the study co-assembles everything (there is one group by definition) or when
+    the sheet already gave every sample a ``group``. An existing ``groups.tsv`` is adopted when
+    `group_samples` is not in the steps, so the two-command form this module recommends
+    (``--steps read_qc`` first, then the rest with ``--resume``) and ``--skip group_samples`` keep
+    the groups of the run that chose them. Without that, `assembly_groups` fell back to one group
+    per sample and every later step was pointed at ``ASSEMBLY/<sample>/`` paths that do not exist.
+
+    With *state* the grouping is recorded in the study manifest like any other step, so
+    `metawrap2 status` lists it, the study's provenance counts its cost, and an interrupt during
+    it is recorded.
     """
-    if study.coassemble or "group_samples" not in study.steps:
+    if study.coassemble:
+        return
+    if "group_samples" not in study.steps:
+        if not study.groups and os.path.isfile(layout.groups_table):
+            comm(
+                "group_samples is not in this run's steps, and %s is there from an earlier run; "
+                "using those groups" % layout.groups_table
+            )
+            adopt_groups(study, layout)
         return
     if study.groups:
         comm(
@@ -2447,10 +2865,17 @@ def compute_groups(
             "measured arms sketched QC'd reads: to do the same, run `--steps read_qc` first and "
             "then the full command with --resume, which sketches CLEAN_READS."
         )
-    argv = ["-o", layout.grouping_dir]
+    argv = ["-o", layout.grouping_dir, "-m", str(memory_gb)]
     if grouper:
         argv += ["--grouper", grouper]
     argv += flags + study.extra("group_samples") + reads
+    # -m is written into the step's argv, where `Step.command` leaves it alone and
+    # `Step.resume_key` can see it, rather than being appended as this step's memory share. For
+    # every other module -m is a resource grant and is kept out of the resume key, so a resume
+    # with a different -j reuses what it can; here it is the k-mer ceiling that sizes the groups,
+    # so a resume under a different ceiling that kept the old partition would plan assemblies for
+    # the first ceiling. The study's whole budget is passed, since grouping runs alone before the
+    # plan exists, and it is the same number on the same machine.
     step = Step(
         name="group_samples",
         module="group_samples",
@@ -2458,14 +2883,21 @@ def compute_groups(
         inputs=list(reads),
         outputs=[layout.groups_table],
     )
+    if state is not None:
+        reason = state.skip_reason(step)
+        if reason:
+            comm("skipping group_samples - %s" % reason)
+            adopt_groups(study, layout)
+            return
     announcement("CHOOSING WHICH SAMPLES ARE CO-ASSEMBLED TOGETHER")
     _step, status, log_path = run_step(
         step,
         layout,
         threads,
         config,
-        global_flags,
+        global_flags if state is None else step_flags(global_flags, state.redo_from_scratch(step)),
         dry_run,
+        state=state,
         memory_gb=memory_gb,
     )
     if dry_run:
@@ -2494,6 +2926,13 @@ def adopt_groups(study: Study, layout: Layout) -> None:
             "%s has no group for %s. Every sample must be assembled exactly once; re-run "
             "group_samples, or pass --no-grouping." % (layout.groups_table, ", ".join(missing[:5]))
         )
+    # The labels name ASSEMBLY/<group> and CLEAN_READS/GROUP_<group>_1.fastq, so they are checked
+    # the same way the sheet's own labels are.
+    try:
+        for label in sorted(set(labels.values())):
+            check_label("group", str(label), layout.groups_table)
+    except ValueError as exc:
+        error(str(exc))
     study.groups = {sample.name: labels[sample.name] for sample in study.samples}
     sizes: Dict[str, int] = {}
     for label in study.groups.values():
@@ -2505,6 +2944,44 @@ def adopt_groups(study: Study, layout: Layout) -> None:
             "/".join(str(sizes[label]) for label in sorted(sizes)),
             layout.groups_table,
         )
+    )
+
+
+#: Steps that produce the bin set the ones after them read, in the order each supersedes the last.
+#: Leaving one out of a run does not remove its output from the study, so the plan silently points
+#: the remaining steps at an earlier set.
+BIN_PRODUCING_STEPS = ("bin_refinement", "reassemble_bins", "dereplicate")
+
+
+def warn_if_bins_come_from_an_earlier_set(state: StepState, study: Study) -> None:
+    """Say so when this run's steps read a different bin set than the study already holds.
+
+    ``study.steps`` is both "what to run" and "what exists upstream", so
+    ``--steps quant_bins`` on a finished study plans ``quant_bins -b INITIAL_BINNING/metabat2_bins``
+    (the raw binner output) and ``--skip dereplicate`` on a cohort points quant_bins and the
+    annotation steps at the first group's bins alone. The table is produced for a different
+    genome set than the one the study's reports describe, with nothing said.
+
+    `warn_if_cohort_steps_pinned` covers only steps pinned in the sheet, and runs before ``--skip``
+    is applied, so neither case reached it.
+    """
+    dropped = [
+        step
+        for step in BIN_PRODUCING_STEPS
+        if step not in study.steps
+        and any(
+            name == step or name.startswith(step + ":")
+            for name, data in state.manifest.data.get("steps", {}).items()
+            if data.get("status") == COMPLETED
+        )
+    ]
+    if not dropped:
+        return
+    warning(
+        "this run leaves out %s, which an earlier run of this study completed. The steps after "
+        "it read the bin set that is left, so their results describe a different set of genomes "
+        "than the study's reports. Add %s to --steps to use the same set."
+        % (", ".join(dropped), " and ".join(dropped))
     )
 
 
@@ -2532,6 +3009,50 @@ def preflight_databases(steps: Sequence[Step], settings, dry_run: bool) -> None:
     )
 
 
+@contextlib.contextmanager
+def study_log(layout: Layout, dry_run: bool):
+    """Record everything the driver says in ``<study>/metawrap2.log``.
+
+    Each step has its own log in ``LOGS/``, but nothing under the study directory recorded what
+    the driver itself decided: the plan, the group choices, "re-running X because ...", the
+    failure banner and the output audit existed on the terminal only. For a long unattended run
+    that is the trail that says why the study stopped.
+    """
+    if dry_run:
+        yield None
+        return
+    path = os.path.join(layout.root, _log.RUN_LOG_NAME)
+    _log.configure_run_log(path)
+    try:
+        yield path
+    finally:
+        _log.configure_run_log(None)
+
+
+@contextlib.contextmanager
+def study_lock(layout: Layout, force: bool, dry_run: bool):
+    """Hold the study directory against a second driver, as each module holds its own ``-o``.
+
+    The manifest, ``CLEAN_READS/ALL_READS_*`` and ``run_config.json`` belong to the driver, and
+    `Manifest`'s lock is per process. Two ``metawrap2 run -o study`` invocations both planned,
+    both wrote the manifest (the loser's updates lost to the atomic replace) and both rebuilt the
+    concatenated reads, colliding only once they reached the same module directory.
+
+    Not taken under ``--dry-run``, which writes nothing under *-o*.
+    """
+    lock = _runlock.RunLock(layout.root, force=force, enabled=not dry_run)
+    try:
+        note = lock.acquire()
+    except _runlock.LockHeld as exc:
+        error(str(exc))
+    if note:
+        warning(note)
+    try:
+        yield lock
+    finally:
+        lock.release()
+
+
 # --- entry point --------------------------------------------------------------------------
 
 
@@ -2553,6 +3074,11 @@ def main(argv: List[str], prog: str = "metawrap2 run", cohort: bool = False) -> 
         "sheet", nargs="?", help="sample sheet (.toml/.yaml), or a directory of read files"
     )
     ap.add_argument("-o", "--output", help="study output directory")
+    ap.add_argument(
+        "--write-sheet",
+        metavar="FILE.toml",
+        help="discover read pairs in the input directory, write a TOML sample sheet, and exit",
+    )
     ap.add_argument(
         "-t",
         "--threads",
@@ -2617,6 +3143,14 @@ def main(argv: List[str], prog: str = "metawrap2 run", cohort: bool = False) -> 
         help="pass --force to each module, overwriting existing output",
     )
     ap.add_argument(
+        "--cleanup",
+        action="store_true",
+        help="pass --cleanup to each step that has large intermediates of its own (%s), so a "
+        "study can run without filling the disk. Off by default; each step says what it removed "
+        "and how much that freed. A step a --resume skips is not cleaned, since it does not run"
+        % ", ".join(sorted(CLEANUP_MODULES)),
+    )
+    ap.add_argument(
         "-m",
         "--memory",
         type=int,
@@ -2650,6 +3184,25 @@ def main(argv: List[str], prog: str = "metawrap2 run", cohort: bool = False) -> 
 
     if args.example:
         print(example_sheet(cohort=cohort))
+        return 0
+    if args.write_sheet is not None:
+        # Before the -o check below, because writing a sheet runs nothing and needs no output
+        # directory, and before any workflow setup, so a bad sheet path costs nothing.
+        if not args.sheet or not os.path.isdir(args.sheet):
+            ap.error("--write-sheet requires a directory of read files as input")
+        if not args.write_sheet.lower().endswith(".toml"):
+            ap.error("--write-sheet requires an output filename ending in .toml")
+        try:
+            write_directory_sheet(
+                args.sheet,
+                args.write_sheet,
+                coassemble=not (cohort or args.no_coassembly),
+            )
+        except FileExistsError:
+            ap.error("sample sheet already exists: %s" % args.write_sheet)
+        except (OSError, ValueError) as exc:
+            ap.error(str(exc))
+        print("Wrote sample sheet to %s" % args.write_sheet)
         return 0
     if not args.sheet or not args.output:
         ap.error(
@@ -2704,6 +3257,29 @@ def main(argv: List[str], prog: str = "metawrap2 run", cohort: bool = False) -> 
     resume = bool(args.resume or _command.runner.resume)
     force = bool(args.force or _command.runner.force)
 
+    # A scheduler's SIGTERM (wall clock, memory limit) or a dropped SSH session's SIGHUP unwinds
+    # like Ctrl-C, so the steps in flight are stopped and recorded instead of being orphaned with
+    # the manifest left saying they are running. Every module does this in `start_run`; the driver
+    # is the process a user submits to a scheduler, so it needs it most.
+    _interrupt.install_handlers()
+
+    # Checked on both executors. `-t 0` used to fall through to the budget here and be refused
+    # under --executor slurm.
+    for value, flag in ((args.threads, "-t"), (args.memory, "-m"), (args.jobs, "-j")):
+        if value is not None and value < 1:
+            error("%s must be at least 1 (got %s)." % (flag, value))
+    overridden = sorted(
+        module
+        for module, opts in study.module_options.items()
+        if _names_option(opts, "-t", "--threads")
+    )
+    if overridden:
+        warning(
+            "the sheet sets threads for %s, and the driver divides its own -t between the steps "
+            "that run at once, so the sheet's value is replaced. Use `run -t` to change the "
+            "total." % ", ".join(overridden)
+        )
+
     settings = load_settings(args.config)
     if args.executor == "slurm":
         return _main_slurm(args, study, settings, dry_run, resume, force)
@@ -2738,54 +3314,80 @@ def main(argv: List[str], prog: str = "metawrap2 run", cohort: bool = False) -> 
     if not dry_run:
         os.makedirs(layout.root, exist_ok=True)
     global_flags = study_global_flags(force, resume, dry_run)
-    # Before the plan, because the plan is static and the groups decide the assembly steps' argv.
-    compute_groups(
-        study,
-        layout,
-        threads,
-        memory_gb,
-        args.config,
-        global_flags,
-        dry_run,
-        grouper=args.grouper,
-    )
-    steps = plan_steps(study, layout)
-    announce_study(
-        study,
-        layout,
-        steps,
-        "%d threads total, %d job(s) at a time" % (threads, args.jobs),
-    )
-    comm("Resource budget: %s" % budget.describe())
-    overrides = _limits.overrides()
-    if overrides:
-        comm(
-            "Budget overridden on the command line: %s"
-            % ", ".join("--%s %s" % (k.replace("_", "-"), v) for k, v in sorted(overrides.items()))
-        )
-
-    state = StepState(layout, resume=resume, strict_fingerprints=args.strict_fingerprints)
-    return run_study(
-        study,
-        layout,
-        steps,
-        state,
-        settings,
-        dry_run,
-        lambda: execute(
-            steps,
-            layout,
+    with study_lock(layout, force=force, dry_run=dry_run), study_log(layout, dry_run):
+        state = StepState(layout, resume=resume, strict_fingerprints=args.strict_fingerprints)
+        warn_if_bins_come_from_an_earlier_set(state, study)
+        # Before the plan, because the plan is static and the groups decide the assembly steps'
+        # argv.
+        compute_groups(
             study,
+            layout,
             threads,
-            args.jobs,
+            memory_gb,
             args.config,
             global_flags,
-            state,
             dry_run,
-            memory_gb=memory_gb,
-            gpus=budget.gpus,
-        ),
-    )
+            grouper=args.grouper,
+            state=state,
+        )
+        steps = plan_steps(study, layout)
+        if args.cleanup:
+            steps = with_cleanup(steps)
+        announce_study(
+            study,
+            layout,
+            steps,
+            "%d threads total, %d job(s) at a time" % (threads, args.jobs),
+        )
+        comm("Resource budget: %s" % budget.describe())
+        overrides = _limits.overrides()
+        if overrides:
+            comm(
+                "Budget overridden on the command line: %s"
+                % ", ".join(
+                    "--%s %s" % (k.replace("_", "-"), v) for k, v in sorted(overrides.items())
+                )
+            )
+
+        return run_study(
+            study,
+            layout,
+            steps,
+            state,
+            settings,
+            dry_run,
+            lambda: execute(
+                steps,
+                layout,
+                study,
+                threads,
+                args.jobs,
+                args.config,
+                global_flags,
+                state,
+                dry_run,
+                memory_gb=memory_gb,
+                gpus=budget.gpus,
+            ),
+        )
+
+
+def step_flags(global_flags: Sequence[str], from_scratch: bool) -> List[str]:
+    """The study's global flags as one step's process should get them.
+
+    ``--resume`` is the one global flag whose right value differs per step. The driver's own skip
+    decision fingerprints a step's inputs; a step's ``.metawrap2/steps/*.done`` markers do not, so
+    a child given ``--resume`` skipped every stage whose marker existed and exited 0 without
+    recomputing anything. The study was then recorded as up to date against inputs it never ran
+    on. A step the driver redoes from scratch is given ``--force`` instead, which is what
+    overwriting its previous output means.
+    """
+    if not from_scratch:
+        return list(global_flags)
+    flags = [flag for flag in global_flags if flag != "--resume"]
+    if "--force" not in flags:
+        flags.append("--force")
+    return flags
 
 
 def study_global_flags(force: bool, resume: bool, dry_run: bool) -> List[str]:
@@ -2807,7 +3409,9 @@ def announce_study(study: Study, layout: Layout, steps: Sequence[Step], resource
     """Print the study banner: samples, steps, mode, resources, output and strategy."""
     announcement("METAWRAP2 STUDY: %d SAMPLE(S), %d STEP(S)" % (len(study.samples), len(steps)))
     comm("samples: %s" % ", ".join(s.name for s in study.samples))
-    comm("steps: %s" % " -> ".join(study.steps))
+    # In execution order, which is ALL_STEPS order: `plan_steps` reads `study.steps` as a set, so
+    # `--steps quant_bins read_qc` printed the user's order and then ran read_qc first.
+    comm("steps: %s" % " -> ".join(s for s in ALL_STEPS if s in study.steps))
     comm("%s assembly; %s" % ("co-" if study.coassemble else "per-sample", resources))
     if study.groups:
         comm(
@@ -2885,9 +3489,6 @@ def _main_slurm(
                 "--executor slurm needs the Slurm client commands on PATH; not found: %s"
                 % ", ".join(missing)
             )
-    for value, flag in ((args.threads, "-t"), (args.memory, "-m"), (args.jobs, "-j")):
-        if value is not None and value < 1:
-            error("%s must be at least 1" % flag)
     overrides: Dict[str, Any] = {
         option: getattr(args, "slurm_" + option) for option, _what in SLURM_CLI_OPTIONS
     }
@@ -2903,42 +3504,48 @@ def _main_slurm(
     config = find_config(args.config)
     config = os.path.abspath(config) if config else None
     global_flags = study_global_flags(force, resume, dry_run)
-    # Grouping is not submitted as a job: it is the one stage the driver runs itself, and
-    # sketching a cohort on a login node is not acceptable. An existing table is honoured, so the
-    # two-command form works.
-    if not study.coassemble and "group_samples" in study.steps and not study.groups:
-        if os.path.isfile(layout.groups_table):
-            adopt_groups(study, layout)
-        else:
-            warning(
-                "--executor slurm does not submit the grouping step. Either run `metawrap2 "
-                "group_samples -o %s <reads>` as its own job first, or give each `[[samples]]` "
-                "entry a `group = ` key. Assembling one sample at a time for now."
-                % layout.grouping_dir
-            )
-    steps = plan_steps(study, layout)
-    announce_study(study, layout, steps, "Slurm executor, up to %d job(s) at a time" % args.jobs)
-    state = StepState(layout, resume=resume, strict_fingerprints=args.strict_fingerprints)
-    return run_study(
-        study,
-        layout,
-        steps,
-        state,
-        settings,
-        dry_run,
-        lambda: execute(
-            steps,
-            layout,
+    with study_lock(layout, force=force, dry_run=dry_run), study_log(layout, dry_run):
+        # Grouping is not submitted as a job: it is the one stage the driver runs itself, and
+        # sketching a cohort on a login node is not acceptable. An existing table is honoured
+        # whether or not group_samples is in this run's steps, so the two-command form works.
+        if not study.coassemble and not study.groups:
+            if os.path.isfile(layout.groups_table):
+                adopt_groups(study, layout)
+            elif "group_samples" in study.steps:
+                warning(
+                    "--executor slurm does not submit the grouping step. Either run `metawrap2 "
+                    "group_samples -o %s <reads>` as its own job first, or give each "
+                    "`[[samples]]` entry a `group = ` key. Assembling one sample at a time for "
+                    "now." % layout.grouping_dir
+                )
+        steps = plan_steps(study, layout)
+        if args.cleanup:
+            steps = with_cleanup(steps)
+        announce_study(
+            study, layout, steps, "Slurm executor, up to %d job(s) at a time" % args.jobs
+        )
+        state = StepState(layout, resume=resume, strict_fingerprints=args.strict_fingerprints)
+        warn_if_bins_come_from_an_earlier_set(state, study)
+        return run_study(
             study,
-            0,
-            args.jobs,
-            config,
-            global_flags,
+            layout,
+            steps,
             state,
+            settings,
             dry_run,
-            slurm=slurm,
-        ),
-    )
+            lambda: execute(
+                steps,
+                layout,
+                study,
+                0,
+                args.jobs,
+                config,
+                global_flags,
+                state,
+                dry_run,
+                slurm=slurm,
+            ),
+        )
 
 
 if __name__ == "__main__":

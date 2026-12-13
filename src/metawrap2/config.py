@@ -3,8 +3,8 @@
 Configuration lives in a small TOML file (``metawrap2.toml``): database paths, a few
 settings, and (optionally) overrides for any surfaced module constant. Resolution order
 for the config file: an explicit ``--config`` path, then ``$METAWRAP2_CONFIG``, then
-``~/.metawrap2/config.toml``, then the packaged default. Values a user does not set fall
-back to the in-code module defaults.
+``~/.metawrap2/config.toml``. There is no packaged default and no ``./metawrap2.toml`` in the
+working directory is read; with none of the three present, the in-code module defaults apply.
 
 Also provides the preflight check, which reports missing tools, databases and conda envs before
 a long run starts.
@@ -122,9 +122,14 @@ OPTIONAL_ENVS: Dict[str, str] = {
 DEFAULT_OPTIONAL_ENVS: Dict[str, Tuple[str, ...]] = {
     "checkm2": ("bin_refinement", "reassemble_bins"),
     # Built with the default set so `assembly --filter-reads` works the moment it is passed. The
-    # flag stays off by default; what is installed by default is the tool behind it, because the
-    # alternative is a flag that fails at the filter step on a first-time machine.
-    "mw2norm": ("assembly",),
+    # flag stays off by default on `assembly`; what is installed by default is the tool behind it,
+    # because the alternative is a flag that fails at the filter step on a first-time machine.
+    # `filter_reads` is the module that runs the same filter on its own, and cannot run without it.
+    # `coverage` and `binning` are here for a different tool in the same env: the norm env is the
+    # one that carries a Rust toolchain, so it is where `mw2depth` is compiled, and the depth stage
+    # runs about eleven times faster with it than without. Leaving it opt-in would have made the
+    # speedup off by default on a first install, with the slow path taken silently.
+    "mw2norm": ("assembly", "filter_reads", "coverage", "binning"),
 }
 
 # Tools that live in an OPTIONAL_ENVS env, keyed like OPTIONAL_ENVS. `doctor` probes each tool
@@ -602,6 +607,41 @@ RETIRED_DB_KEYS = {
 }
 
 
+#: ``[settings]`` keys that hold a number, with the smallest value each accepts. ``[limits]`` and
+#: ``[slurm]`` values are validated by their own tables; these were checked for their name only,
+#: so ``threads = "eight"`` raised a bare ValueError out of `load_settings` instead of the
+#: ConfigError the CLI prints, and ``threads = -4`` surfaced as an error naming a ``--threads``
+#: flag the user never passed.
+_NUMERIC_SETTINGS: Dict[str, Tuple[type, float]] = {
+    "threads": (int, 1),
+    "heartbeat_seconds": (float, 0),
+    "low_utilisation_after_seconds": (float, 0),
+    "low_utilisation_fraction": (float, 0),
+}
+
+
+def _settings_value_problems(settings: Dict[str, Any], where: str) -> List[str]:
+    """Problems with the numeric ``[settings]`` values, as :func:`check_config` reports them."""
+    problems: List[str] = []
+    for key, (kind, minimum) in _NUMERIC_SETTINGS.items():
+        if settings.get(key) is None:
+            continue
+        raw = settings[key]
+        if isinstance(raw, bool):
+            problems.append("settings.%s%s must be a number, got %r" % (key, where, raw))
+            continue
+        try:
+            value = kind(raw)
+        except (TypeError, ValueError):
+            problems.append("settings.%s%s must be a number, got %r" % (key, where, raw))
+            continue
+        if value < minimum:
+            problems.append(
+                "settings.%s%s must be at least %s, got %s" % (key, where, minimum, raw)
+            )
+    return problems
+
+
 def check_config(data: Dict[str, Any], path: str = "") -> Tuple[List[str], List[str]]:
     """Check a parsed config. Returns ``(problems, notes)``.
 
@@ -631,6 +671,7 @@ def check_config(data: Dict[str, Any], path: str = "") -> Tuple[List[str], List[
                     "unknown key 'settings.%s'%s%s. Known keys: %s"
                     % (key, where, _did_you_mean(key, SETTINGS_KEYS), ", ".join(SETTINGS_KEYS))
                 )
+        problems += _settings_value_problems(settings, where)
     limits = data.get("limits")
     if isinstance(limits, dict):
         for key in limits:
@@ -695,20 +736,36 @@ def load_settings(explicit: Optional[str] = None, strict: bool = True) -> Settin
         # Only reachable with strict=False, after the problem was reported. Use the conservative
         # default budget.
         limits = LimitsConfig()
-    configured_threads = data.get("settings", {}).get("threads")
     settings_table = data.get("settings", {})
 
-    def optional_float(key: str) -> Optional[float]:
-        """A numeric setting, or None when it is absent.
+    def optional_number(key: str, kind: type) -> Optional[Any]:
+        """A numeric setting, or None when it is absent or unusable.
 
-        0 turns these settings off, so an absent key stays None and the in-code default applies.
+        0 turns some of these off, so an absent key stays None and the in-code default applies.
+        A value that is not a number was reported by `check_config` above; with ``strict=False``
+        it is dropped here rather than raising out of the loader, where the message would be a
+        traceback instead of the ConfigError the CLI prints.
         """
         value = settings_table.get(key)
-        return None if value is None else float(value)
+        if value is None or isinstance(value, bool):
+            return None
+        try:
+            return kind(value)
+        except (TypeError, ValueError):
+            return None
+
+    def optional_float(key: str) -> Optional[float]:
+        return optional_number(key, float)
+
+    configured_threads = optional_number("threads", int)
+    if configured_threads is not None and configured_threads < 1:
+        # Reported by check_config; ignored here so `settings.threads or budget.threads` does not
+        # silently substitute the budget for 0 and does not carry a negative value into a module.
+        configured_threads = None
 
     return Settings(
         databases=dict(data.get("databases", {})),
-        threads=int(configured_threads) if configured_threads is not None else None,
+        threads=configured_threads,
         use_conda_envs=bool(data.get("settings", {}).get("use_conda_envs", True)),
         scratch_dir=str(data.get("settings", {}).get("scratch_dir", "") or ""),
         env_manager=str(settings_table.get("env_manager", "") or ""),

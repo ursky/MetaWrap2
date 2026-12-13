@@ -304,7 +304,13 @@ def test_the_contamination_weight_changes_the_winner():
     assert CONTAMINATION_WEIGHT == 5.0
 
 
-def test_the_thresholds_are_strict_as_in_the_default_consolidator():
+def test_a_candidate_scored_exactly_on_a_threshold_is_selected():
+    """Inclusive on both bounds since 2.1.11, which is what `-c` and `-x` are documented to mean.
+
+    These were strict here and inclusive in the post-consolidation cut, so a candidate at exactly
+    `-c` or `-x` was selected by one reader and refused by the other. All three candidates below
+    sit on or inside the request and all three are now taken.
+    """
     bins = as_bins({"a/bin1": {"c1", "c2"}, "b/bin1": {"c5", "c6"}, "c/bin1": {"c8", "c9"}})
     pool = pool_of(bins, ())
     scores = scored(
@@ -312,7 +318,17 @@ def test_the_thresholds_are_strict_as_in_the_default_consolidator():
         lambda _k, p: {"a/bin1": (70.0, 1.0), "b/bin1": (90.0, 10.0), "c/bin1": (70.1, 9.9)}[p[0]],
     )
     result = consolidation.select(pool, scores, 70, 10)
-    assert [s.candidate.parents for s in result.chosen] == [("c/bin1",)]
+    taken = {s.candidate.parents[0] for s in result.chosen}
+    assert taken == {"a/bin1", "b/bin1", "c/bin1"}
+
+
+def test_a_candidate_below_a_threshold_is_still_refused():
+    """The bound moved by one scored value and not by a margin."""
+    bins = as_bins({"a/bin1": {"c1", "c2"}, "b/bin1": {"c5", "c6"}})
+    pool = pool_of(bins, ())
+    scores = scored(pool, lambda _k, p: {"a/bin1": (69.9, 1.0), "b/bin1": (90.0, 10.1)}[p[0]])
+    result = consolidation.select(pool, scores, 70, 10)
+    assert [s.candidate.parents for s in result.chosen] == []
 
 
 def test_ties_go_to_higher_n50_then_input_bins_then_signature():
@@ -554,7 +570,10 @@ def test_the_default_joins_two_halves_of_a_genome_that_mw1_refinement_cannot(tmp
     mw1 = _run(tmp_path / "mw1", ["--mw1-refinement", "--skip-refinement"])
     assert max(len(c) for c in _final_bins(mw1).values()) < len(GENOMES["g1"])
     assert _layout(out) == _layout(mw1)
-    assert not os.path.isfile(os.path.join(mw1, "work_files", bin_refinement.CONSOLIDATOR_FILE))
+    # The method is recorded even when --skip-refinement leaves no refine step to recognise it
+    # by, so a resume without --mw1-refinement cannot continue this run as the default.
+    with open(os.path.join(mw1, "work_files", bin_refinement.CONSOLIDATOR_FILE)) as fh:
+        assert fh.read().strip() == bin_refinement.MW1_CONSOLIDATOR
 
 
 def test_a_resumed_run_rescores_nothing_and_gives_the_same_bins(tmp_path, scored_dirs):
@@ -792,8 +811,8 @@ def test_dastool_still_needs_an_assembly_and_the_default_does_not(tmp_path, scor
 def test_a_mw1_run_cannot_be_resumed_with_the_default_and_the_reverse(
     tmp_path, scored_dirs, capsys
 ):
-    # A MetaWrap1 run, including any run from before 2.1.6, is known by its finished
-    # Binning_refiner step and writes no consolidator file.
+    # A MetaWrap1 run from before the method was recorded is known by its finished
+    # Binning_refiner step.
     from argparse import Namespace
 
     from metawrap2.checkpoint import Checkpoint
@@ -808,13 +827,49 @@ def test_a_mw1_run_cannot_be_resumed_with_the_default_and_the_reverse(
     captured = capsys.readouterr()
     assert "started with MetaWrap1's refinement" in unbanner(captured.out + captured.err)
     bin_refinement._check_resumed_consolidator(old, Namespace(consolidator="metawrap1"), resumed)
-    assert not os.path.exists(os.path.join(old, "work_files", bin_refinement.CONSOLIDATOR_FILE))
+    # Resuming it as what it is records the method, so the next resume needs no checkpoint to
+    # recognise it by.
+    with open(os.path.join(old, "work_files", bin_refinement.CONSOLIDATOR_FILE)) as fh:
+        assert fh.read().strip() == bin_refinement.MW1_CONSOLIDATOR
 
     _run(tmp_path / "new")
     with pytest.raises(SystemExit):
         _run(tmp_path / "new", ["--mw1-refinement"], resume=True)
     captured = capsys.readouterr()
     assert "started with --consolidator refiner" in unbanner(captured.out + captured.err)
+
+
+def test_one_bin_set_says_that_the_final_cut_is_not_the_methods_own(tmp_path, scored_dirs, capsys):
+    """Both candidate-pool branches need two sets, so one set is cut at -c after all.
+
+    The counts are then not comparable with a multi-set sample's, which is worth a line in the
+    log: drop_empty_bin_sets relabels a two-binner run whose second binner found nothing as a
+    single set, so a cohort reaches this without anyone asking for it.
+    """
+    root = tmp_path / "one_set"
+    dirs = _inputs(root)
+    out = root / "refined"
+    argv = ["-o", str(out), "-t", "1", "-m", "8", "-c", "50", "-x", "10", "--skip-gunc"]
+    assert bin_refinement.main(argv + ["-b", dirs[0]]) == 0
+    said = unbanner(" ".join(capsys.readouterr()))
+    assert "only one bin set" in said and "does not gate on -c" in said, said
+
+
+def test_a_mw1_run_that_skipped_refinement_is_still_recognised_on_resume(
+    tmp_path, scored_dirs, capsys
+):
+    """--skip-refinement sets no refine checkpoint.
+
+    That used to leave nothing to recognise the method by, so a resume without --mw1-refinement
+    continued the run as the default refiner and cut the inherited bins on contamination alone.
+    """
+    root = tmp_path / "mw1_no_refine"
+    _run(root, ["--mw1-refinement", "--skip-refinement"])
+    capsys.readouterr()
+    with pytest.raises(SystemExit):
+        _run(root, resume=True)
+    said = unbanner(" ".join(capsys.readouterr()))
+    assert "started with MetaWrap1's refinement" in said, said
 
 
 @pytest.mark.parametrize(
@@ -1066,6 +1121,18 @@ def test_annotating_tiers_twice_does_not_append_the_column_twice(tmp_path):
         bin_refinement.REQUESTED_TIER,
         bin_refinement.NEAR_THRESHOLD_TIER,
     ]
+
+
+def test_the_reported_tier_split_is_counted_from_the_table_it_annotated(tmp_path):
+    """The near_threshold half of the reported split used to be counted over the bin files, so it
+    disagreed with the row count whenever the directory and the table did."""
+    stats = tmp_path / "bins.stats.tsv"
+    stats.write_text("bin\tcompleteness\tcontamination\nbin_001\t95.0\t1.0\nbin_002\t88.0\t1.0\n")
+    tiers = {"bin_002": bin_refinement.NEAR_THRESHOLD_TIER, "bin_404": "near_threshold"}
+    n = bin_refinement.annotate_tier(str(stats), tiers)
+    near = bin_refinement.count_tier(str(stats), bin_refinement.NEAR_THRESHOLD_TIER)
+    assert (n, near) == (2, 1), "bin_404 is in no row, so it is in neither half"
+    assert bin_refinement.count_tier(str(stats), bin_refinement.REQUESTED_TIER) == n - near
 
 
 def test_the_refiner_delivers_bins_below_the_requested_completeness(tmp_path, scored_dirs):

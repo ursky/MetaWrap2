@@ -145,7 +145,16 @@ def test_a_near_serial_stage_says_what_j_would_have_used_the_budget(tmp_path, mo
     state = driver.StepState(layout, resume=False)
 
     def fake_run_step(
-        step, _layout, threads, _config, _flags, _dry, step_state=None, memory=None, cards=None
+        step,
+        _layout,
+        threads,
+        _config,
+        _flags,
+        _dry,
+        step_state=None,
+        memory=None,
+        cards=None,
+        cancellation=None,
     ):
         """A step that kept 1.7 cores busy, as measured for read_qc."""
         started = step_state.start(step, ["metawrap2", "read_qc"], grant={"threads": threads})

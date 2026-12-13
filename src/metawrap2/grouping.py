@@ -121,8 +121,11 @@ class Partition:
     peak_hashes: float
     #: Which search produced it, for the provenance record.
     search: str = ""
+    #: Accepted moves and swaps. Both searches count what they accepted, not what they tried.
     moves: int = 0
     swaps: int = 0
+    #: Changes proposed, which only the annealer has: it rejects most of them.
+    proposals: int = 0
     trace: List[float] = field(default_factory=list)
 
 
@@ -389,7 +392,16 @@ def distance_matrix(
     150 MB to 540 MB per mate - and a one-sided containment reads a shallow sample inside a deep
     one as high similarity regardless of what the deep one holds. A pair with no row is treated as
     sharing nothing (distance 1.0), which is what ``pairwise`` means when it omits a pair.
+
+    A *field_name* :func:`read_pairwise` does not keep raises, naming the fields it does, rather
+    than giving a bare ``KeyError`` on the first pair that has a row.
     """
+    held = next((set(record) for record in pairs.values()), None)
+    if held is not None and field_name not in held:
+        raise ValueError(
+            "%r is not a similarity this pairwise table was read for; it holds %s"
+            % (field_name, ", ".join(sorted(held)))
+        )
     n = len(samples)
     distance = np.ones((n, n), dtype=float)
     np.fill_diagonal(distance, 0.0)
@@ -447,18 +459,73 @@ def canonical(groups: Sequence[Sequence[int]]) -> List[List[int]]:
     return ordered
 
 
-def group_labels(groups: Sequence[Sequence[int]], samples: Sequence[str]) -> List[Tuple[str, str]]:
-    """``(sample, label)`` for every grouped sample, in input order.
+def _kept_labels(
+    ordered: Sequence[Sequence[int]], samples: Sequence[str], given: Optional[Dict[str, str]]
+) -> Optional[List[str]]:
+    """*given*'s label per group, or ``None`` when *given* no longer describes this partition.
 
-    Labels are ``G00``, ``G01``, ... unless every group holds one sample, in which case each
-    group is named after its sample. That keeps a cohort with grouping off, or one the grouper
-    left entirely unpooled, using the per-sample directory names it has today.
+    Three ways it stops describing it: a grouped sample the table has no label for, a group whose
+    members carry more than one label, and two groups carrying the same label. The first two are
+    what a search that moved samples away from its seed looks like. The third would put two
+    co-assemblies in one directory.
+    """
+    if not given:
+        return None
+    labels: List[str] = []
+    for members in ordered:
+        distinct = {given.get(samples[i], "").strip() for i in members}
+        if len(distinct) != 1:
+            return None
+        label = distinct.pop()
+        if not label:
+            return None
+        labels.append(label)
+    if len(set(labels)) != len(labels):
+        return None
+    return labels
+
+
+def group_names(
+    groups: Sequence[Sequence[int]],
+    samples: Sequence[str],
+    given: Optional[Dict[str, str]] = None,
+) -> List[str]:
+    """One label per group of ``canonical(groups)``, in that order.
+
+    *given* is the ``{sample: group}`` table the partition came from, when the caller has one. Its
+    labels are used when they still describe this partition, so a curated ``groups.tsv`` read with
+    ``--grouper none`` is written back under the names the user chose and the step is idempotent.
+    The sheet-driven path in ``commands.run`` keeps a sheet's labels the same way.
+
+    Without *given*, labels are ``G00``, ``G01``, ... unless every group holds one sample, in which
+    case each group is named after its sample. That keeps a cohort with grouping off, or one the
+    grouper left entirely unpooled, using the per-sample directory names it has today.
     """
     ordered = canonical(groups)
+    kept = _kept_labels(ordered, samples, given)
+    if kept is not None:
+        return kept
     per_sample = all(len(members) == 1 for members in ordered)
+    return [
+        samples[members[0]] if per_sample else "G%02d" % number
+        for number, members in enumerate(ordered)
+    ]
+
+
+def group_labels(
+    groups: Sequence[Sequence[int]],
+    samples: Sequence[str],
+    given: Optional[Dict[str, str]] = None,
+) -> List[Tuple[str, str]]:
+    """``(sample, label)`` for every grouped sample, in input order.
+
+    The labels are :func:`group_names`'. They are returned per sample index, so a cohort with two
+    samples of the same name still gets one row per read set rather than one per name.
+    """
+    ordered = canonical(groups)
+    names = group_names(ordered, samples, given)
     label_of: Dict[int, str] = {}
-    for number, members in enumerate(ordered):
-        label = samples[members[0]] if per_sample else "G%02d" % number
+    for label, members in zip(names, ordered):
         for index in members:
             label_of[index] = label
     return [(samples[i], label_of[i]) for i in range(len(samples)) if i in label_of]
@@ -653,6 +720,7 @@ def anneal(
     current = _union_of(sums, th.t_pool)
     best_union = current
     best_groups = [list(g) for g in groups]
+    moves = swaps = 0
 
     def union_with(replacements: Dict[int, np.ndarray]) -> float:
         return _union_of([replacements.get(i, sums[i]) for i in range(k)], th.t_pool)
@@ -695,10 +763,12 @@ def anneal(
             groups[left].remove(out_sample)
             if back_sample is None:
                 groups[right].append(out_sample)
+                moves += 1
             else:
                 groups[right].remove(back_sample)
                 groups[left].append(back_sample)
                 groups[right].append(out_sample)
+                swaps += 1
             sums[left], sums[right] = shrunk, grown
             current = candidate
             if current > best_union:
@@ -707,7 +777,9 @@ def anneal(
 
     result = evaluate(counts, best_groups, th)
     result.search = "anneal"
-    result.moves = iterations
+    result.moves = moves
+    result.swaps = swaps
+    result.proposals = iterations
     return result
 
 
@@ -776,9 +848,11 @@ def divide(
         loads = [group_hashes(counts, g) for g in groups]
         # Heaviest first, but skip any group of one sample: a single sample over the ceiling cannot
         # be split, and stopping at it would leave a splittable group over the ceiling as well.
+        # A stable sort, so two groups holding the same number of hashes (technical replicates do
+        # this) are split in group order rather than in whichever order NumPy's quicksort leaves.
         over = [
             index
-            for index in np.argsort(loads)[::-1]
+            for index in np.argsort([-load for load in loads], kind="stable")
             if loads[index] > budget_hashes and len(groups[index]) > 1
         ]
         if not over:
@@ -839,6 +913,7 @@ def stats_rows(
     th: Thresholds,
     *,
     budget_hashes: Optional[float] = None,
+    given: Optional[Dict[str, str]] = None,
 ) -> List[Dict[str, object]]:
     """One row per group: size, Gbp, distinct k-mers, and its contribution to the union.
 
@@ -856,9 +931,13 @@ def stats_rows(
     (:func:`metawrap2.utils.flag_text`); it is blank when the run had no ceiling, as for any
     measurement that was not made. Only the largest group can breach it, but the column says which
     group that is without the reader converting hashes to k-mers.
+
+    ``group`` is taken from :func:`group_names` by group position. A name-keyed lookup reported two
+    groups under one label when a cohort held two samples of the same name, and the table then
+    disagreed with ``groups.tsv``, which is written per index.
     """
     ordered = canonical(groups)
-    labels = dict(group_labels(ordered, matrix.samples))
+    labels = group_names(ordered, matrix.samples, given)
     sums = [group_sum(matrix.counts, g) for g in ordered]
     whole = _union_of(sums, th.t_pool)
     totals = matrix.kmers_per_sample
@@ -871,7 +950,7 @@ def stats_rows(
         held = group_hashes(matrix.counts, members)
         rows.append(
             {
-                "group": labels[names[0]],
+                "group": labels[number],
                 "samples": len(members),
                 "gbp": round(gbp, 3),
                 "distinct_kmers": int(held * matrix.scaled),
@@ -896,13 +975,27 @@ def write_stats(path: str, rows: Sequence[Dict[str, object]]) -> None:
             writer.writerow([row[column] for column in STATS_COLUMNS])
 
 
-def write_groups(path: str, groups: Sequence[Sequence[int]], samples: Sequence[str]) -> None:
-    """Write the ``sample<TAB>group`` table every consumer of a grouping reads."""
+def write_groups(
+    path: str,
+    groups: Sequence[Sequence[int]],
+    samples: Sequence[str],
+    given: Optional[Dict[str, str]] = None,
+) -> None:
+    """Write the ``sample<TAB>group`` table every consumer of a grouping reads.
+
+    *given* is passed to :func:`group_names`, so a partition the user supplied keeps its own group
+    names.
+    """
     with open(path, "w", newline="") as fh:
         writer = csv.writer(fh, delimiter="\t", lineterminator="\n")
         writer.writerow(["sample", "group"])
-        for sample, label in group_labels(groups, samples):
+        for sample, label in group_labels(groups, samples, given):
             writer.writerow([sample, label])
+
+
+#: Group labels become directory names and are interpolated into every later step's argv, so these
+#: are refused on the way in rather than at the first mkdir.
+_BAD_IN_LABEL = ("/", "\\")
 
 
 def read_groups(path: str) -> Dict[str, str]:
@@ -910,6 +1003,10 @@ def read_groups(path: str) -> Dict[str, str]:
 
     A header row is required, as in ``diff_abundance -g``, so a file whose first line is data
     cannot silently lose a sample.
+
+    A sample named twice is an error. The table folds to one entry per name, so a repeated name
+    would drop a read set from the grouping without saying which. A group label that cannot be a
+    directory name is an error for the same reason.
     """
     with open(path, newline="") as fh:
         reader = csv.DictReader(fh, delimiter="\t")
@@ -921,8 +1018,20 @@ def read_groups(path: str) -> Dict[str, str]:
         out: Dict[str, str] = {}
         for row in reader:
             sample, group = row.get("sample"), row.get("group")
-            if sample and group:
-                out[sample] = group
+            if not sample or not group:
+                continue
+            if sample in out:
+                raise ValueError(
+                    "%s lists the sample %r more than once (as %r and %r). Every sample belongs "
+                    "to exactly one group, because every sample is assembled exactly once."
+                    % (path, sample, out[sample], group)
+                )
+            if group in (".", "..") or any(bad in group for bad in _BAD_IN_LABEL):
+                raise ValueError(
+                    "%s gives the sample %r the group name %r, which cannot be a directory name. "
+                    "Group names become assembly directory names." % (path, sample, group)
+                )
+            out[sample] = group
     return out
 
 

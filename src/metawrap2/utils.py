@@ -16,8 +16,9 @@ from .constants import CONTAMINATION_WEIGHT, DEREPLICATION_TIEBREAK
 def quality_score(completeness: float, contamination: float, tiebreak: float = 0.0) -> float:
     """Bin quality score: completeness - 5*contamination (+ tiny tiebreaker).
 
-    The tiebreaker (typically genome size) only separates otherwise-equal bins and does
-    not meaningfully shift ranking.
+    The tiebreaker is N50: `refinement._read_stats` reads column 5 of the CheckM ``.stats``
+    file, which is ``N50`` in :data:`metawrap2.checkm.STATS_HEADER`. It only separates
+    otherwise-equal bins and does not meaningfully shift ranking.
     """
     return completeness - CONTAMINATION_WEIGHT * contamination + DEREPLICATION_TIEBREAK * tiebreak
 
@@ -140,6 +141,27 @@ def write_rows_atomic(path: str, rows: Iterable[Sequence[str]]) -> None:
         raise
 
 
+def write_text_atomic(path: str, text: str) -> None:
+    """Write *text* to *path* through a temporary file in the same directory.
+
+    For the files a reader treats as "this run exists": ``run_config.json``, ``provenance.txt``.
+    A process killed partway through a plain write leaves the file there and invalid, and a
+    reader that only tests ``os.path.isfile`` then refuses the output directory for every later
+    run. :func:`write_rows_atomic` does the same for tables.
+    """
+    directory = os.path.dirname(os.path.abspath(path))
+    os.makedirs(directory, exist_ok=True)
+    handle, tmp = tempfile.mkstemp(dir=directory, prefix=".tmp-")
+    try:
+        with os.fdopen(handle, "w") as fh:
+            fh.write(text)
+        os.replace(tmp, path)
+    except BaseException:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+        raise
+
+
 #: Linux gives a unix-domain socket address 108 bytes of ``sun_path`` including the terminator, so
 #: 107 usable characters. Several tools MetaWrap2 runs set their temp directory process-wide
 #: (CheckM1 assigns ``tempfile.tempdir``; SemiBin2 exports ``TMPDIR``), and Python's
@@ -176,6 +198,20 @@ def short_tmpdir(real: str) -> str:
     link = os.path.join(tempfile.gettempdir(), "mw2-tmp-" + digest)
     if os.path.islink(link) and os.path.realpath(link) != os.path.realpath(real):
         os.remove(link)  # a stale link from a deleted run that hashed the same
-    if not os.path.exists(link):
+    try:
         os.symlink(real, link)
+    except FileExistsError:
+        # Either the link is already right, or something else holds the name. Two concurrent
+        # `-j N` steps of one resumed run hash the same path and both reached the create, and
+        # the loser failed its step.
+        pass
+    except OSError:
+        return real  # no symlink support; the long path is better than no directory
+    if not os.path.islink(link):
+        # A real directory under that name, left by another tool or another user in a shared
+        # /tmp. Returning it would send the tool's temp data somewhere that is not the caller's
+        # directory, so the long path is used instead.
+        return real
+    if os.path.realpath(link) != os.path.realpath(real):
+        return real
     return link

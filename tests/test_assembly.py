@@ -41,13 +41,14 @@ def test_the_unmapped_filter_reads_the_flag_and_not_an_aligners_tag(tmp_path):
     out = io.StringIO()
     sam_to_fastq.sam_to_fastq(str(sam), out, unmapped_only=True)
     names = [ln[1:] for ln in out.getvalue().splitlines()[::4]]
-    assert names == ["unmapped_mate", "qual_says_nm"]
+    # unmapped_mate is flagged 0x80, so its name carries the mate suffix.
+    assert names == ["unmapped_mate/2", "qual_says_nm"]
 
     # Unfiltered output also drops secondary and supplementary records.
     out = io.StringIO()
     sam_to_fastq.sam_to_fastq(str(sam), out)
     names = [ln[1:] for ln in out.getvalue().splitlines()[::4]]
-    assert names == ["no_nm_tag", "unmapped_mate", "qual_says_nm"]
+    assert names == ["no_nm_tag", "unmapped_mate/2", "qual_says_nm"]
 
     # ``-`` reads from stdin, so the aligner can stream in.
     proc = subprocess.run(
@@ -69,6 +70,42 @@ def test_the_unmapped_filter_reads_the_flag_and_not_an_aligners_tag(tmp_path):
         assert cmd.startswith("set -o pipefail; "), name
         assert "--unmapped -" in cmd and cmd.endswith("> unused.fastq"), name
         assert cmd.count(">") == 1, name
+
+
+def test_a_reverse_strand_record_comes_back_as_the_read_was_sequenced(tmp_path):
+    """SAM stores the reverse complement for FLAG 0x10, and an assembler wants the read."""
+    sam = tmp_path / "stranded.sam"
+    sam.write_text(
+        "@SQ\tSN:c1\tLN:100\n"
+        "forward\t65\tc1\t1\t60\t4M\t*\t0\t0\tAACG\tIJKL\tNM:i:0\n"
+        "reverse\t145\tc1\t1\t60\t4M\t*\t0\t0\tAACG\tIJKL\tNM:i:0\n"
+    )
+    out = io.StringIO()
+    sam_to_fastq.sam_to_fastq(str(sam), out)
+    assert out.getvalue() == ("@forward/1\nAACG\n+\nIJKL\n" "@reverse/2\nCGTT\n+\nLKJI\n")
+    assert sam_to_fastq.reverse_complement("AACGNn") == "nNCGTT"
+
+
+def test_the_mate_bit_becomes_a_name_suffix_so_a_pair_is_two_reads(tmp_path):
+    """Both mates carry one QNAME in SAM, which used to give two reads the same name."""
+    sam = tmp_path / "paired.sam"
+    sam.write_text(
+        "@SQ\tSN:c1\tLN:100\n"
+        "pair\t77\t*\t0\t0\t*\t*\t0\t0\tAAAA\tIIII\n"
+        "pair\t141\t*\t0\t0\t*\t*\t0\t0\tCCCC\tJJJJ\n"
+    )
+    out = io.StringIO()
+    sam_to_fastq.sam_to_fastq(str(sam), out, unmapped_only=True)
+    names = [ln[1:] for ln in out.getvalue().splitlines()[::4]]
+    assert names == ["pair/1", "pair/2"]
+
+
+def test_an_unpaired_record_keeps_its_name(tmp_path):
+    sam = tmp_path / "single.sam"
+    sam.write_text("@SQ\tSN:c1\tLN:100\n" "solo\t4\t*\t0\t0\t*\t*\t0\t0\tAAAA\tIIII\n")
+    out = io.StringIO()
+    sam_to_fastq.sam_to_fastq(str(sam), out, unmapped_only=True)
+    assert out.getvalue() == "@solo\nAAAA\n+\nIIII\n"
 
 
 def test_rm_short_contigs_filters_by_actual_sequence_length(tmp_path):

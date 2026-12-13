@@ -37,10 +37,18 @@ COLUMNS = (
 
 #: Bin quality tiers: ``(name, min completeness, max contamination)``.
 #:
-#: * ``bins_medium_quality`` (>=50 / <10) is MIMAG medium quality (Bowers et al. 2017).
-#: * ``bins_near_complete`` (>=90 / <5) is MIMAG high quality without its rRNA and tRNA requirement
+#: Both bounds are inclusive: a bin at exactly 50.0% complete or exactly 10.0% contaminated is in
+#: the tier (see :func:`quality_counts`). That matches ``bin_refinement``'s ``-c``/``-x`` and the
+#: ``>=70/<=10`` heading `metawrap2 score` prints, and since 2.1.11 it matches
+#: :func:`metawrap2.refinement.passes` as well, so one convention covers every reader of this
+#: software's own thresholds. It is one bin wider at each boundary than MIMAG, which excludes the
+#: contamination bound; :func:`metawrap2.mimag.assess` is strict there because it reports the
+#: published standard and not a user's request.
+#:
+#: * ``bins_medium_quality`` (>=50 / <=10) is MIMAG medium quality (Bowers et al. 2017).
+#: * ``bins_near_complete`` (>=90 / <=5) is MIMAG high quality without its rRNA and tRNA requirement
 #:   (23S, 16S and 5S plus at least 18 tRNAs), so it is not called high quality here.
-#: * ``bins_high_quality`` (>=70 / <10) is not a MIMAG tier. It is this project's reporting
+#: * ``bins_high_quality`` (>=70 / <=10) is not a MIMAG tier. It is this project's reporting
 #:   threshold, matching bin_refinement's defaults and common MAG-recovery practice, and is the
 #:   headline number in docs/benchmarks.md. The name is kept because it is the metric key in all
 #:   recorded results rows.
@@ -55,19 +63,26 @@ UNITS = {
     "wall_seconds": "s",
     "cpu_hours": "cpu_h",
     "peak_rss_bytes": "B",
-    "gpu_seconds": "s",
     "assembly_n50": "bp",
     "assembly_total_bp": "bp",
-    "gold_recall_bp": "bp",
     "amber_f1_bp": "fraction",
     "amber_ari_bp": "index",
     "amber_completeness_bp": "fraction",
     "amber_purity_bp": "fraction",
+    "amber_accuracy_bp": "fraction",
+    "amber_assigned_bp_fraction": "fraction",
     "gunc_pass_fraction": "fraction",
     "reads_kept": "reads",
     "bases_kept": "bp",
     "q30_bases_kept": "bp",
+    # Correlations and the L1 similarity are already normalised per sample, so they are averaged
+    # and never summed. Declaring the unit is what gives them that pooling.
+    "abundance_spearman": "index",
+    "abundance_pearson": "index",
+    "abundance_l1": "index",
+    "abundance_l1_similarity": "fraction",
     "abundance_missing_bins": "bins",
+    "abundance_samples_scored": "samples",
     # `group_samples`: the objective, the memory proxy it is capped by, and the shape of the answer.
     "union_assemblable_kmers": "kmers",
     "max_group_kmers": "kmers",
@@ -78,6 +93,16 @@ UNITS = {
 #: Units whose metrics are averaged across samples instead of summed (fractions and indexes are
 #: already normalised). A new metric gets this pooling by declaring one of these units in UNITS.
 _AVERAGED_UNITS = frozenset(("fraction", "index"))
+
+#: Every metric the benchmark can record, which is what a comparison may declare. Checked by
+#: :func:`metawrap2.benchmark.registry.load_configurations`: a comparison that names a metric no
+#: scorer emits is never ranked on it and prints nothing about it, so the question it was added to
+#: answer goes unanswered silently.
+KNOWN_METRICS = frozenset(
+    set(UNITS)
+    | {name for name, _completeness, _contamination in QUALITY_TIERS}
+    | {"bins_total", "assembly_contigs"}
+)
 
 #: Byte lookup marking Phred+33 quality characters of 30 or better (ASCII 63, ``?``, and up). Used
 #: with :meth:`bytes.translate` so the Q30 count runs in C instead of a per-base Python loop.
@@ -271,6 +296,12 @@ def amber_metrics(path: str) -> Dict[str, float]:
     Handles both the wide layout (one column per metric) and the long layout (``metric``/``value``
     columns). When several rows give the same metric, the last one wins; in AMBER's output that is
     the pooled row.
+
+    Only for a table holding one query binning of one sample. Several queries put one row per
+    label in the same table and the labels are lost here, which is why the scorer reads
+    :func:`amber_metrics_by_tool` instead. One query over several samples does not arise:
+    :func:`metawrap2.benchmark.assess.gold_sample_id` refuses a multi-sample gold standard before
+    AMBER runs.
     """
     out: Dict[str, float] = {}
     for record in _read_table(path):
@@ -451,11 +482,15 @@ class Scored:
     samples: int = 1
 
     def describe(self) -> str:
-        return "%-28s %-16s %12.4g %12s%s" % (
+        # The sample count is in the row because a summed metric over three samples and one over
+        # ten are not the same measurement, and the results TSV is shared by every run of a
+        # dataset, so the two do turn up side by side.
+        return "%-28s %-16s %12.4g %12s %7d%s" % (
             self.variant,
             self.metric,
             self.value,
             "unmeasured" if not self.cost else "%.4g" % self.cost,
+            self.samples,
             "  <- current default" if self.is_default else "",
         )
 
@@ -497,6 +532,10 @@ def value_against_cost(
         if row.metric == metric:
             values[key] = values.get(key, 0.0) + row.value
             counts[key] = counts.get(key, 0) + 1
+            # `--metric cpu_hours --cost-metric cpu_hours` asks for one metric beside itself. Count
+            # the row as the cost too, so the cost column is the cost and not "unmeasured".
+            if metric == cost_metric:
+                costs[key] = costs.get(key, 0.0) + row.value
         else:
             costs[key] = costs.get(key, 0.0) + row.value
 
@@ -529,8 +568,8 @@ def format_scores(scored: Sequence[Scored]) -> str:
         "",
         "  %s on %s: %s, with %s beside it"
         % (head.comparison, head.dataset, head.metric, head.cost_metric),
-        "  %-28s %-16s %12s %12s" % ("variant", "metric", "value", head.cost_metric),
-        "  " + "-" * 74,
+        "  %-28s %-16s %12s %12s %7s" % ("variant", "metric", "value", head.cost_metric, "samples"),
+        "  " + "-" * 82,
     ]
     lines.extend("  " + r.describe() for r in scored)
     lines.append("")
@@ -540,15 +579,34 @@ def format_scores(scored: Sequence[Scored]) -> str:
         "  chose a default that recovered fewer genomes than the tool it replaced."
         % (head.metric, head.cost_metric)
     )
-    # State that the value is an unweighted mean over samples, so a reader can recompute it.
-    if UNITS.get(head.metric, "") in _AVERAGED_UNITS and max(r.samples for r in scored) > 1:
+    # State how the value was pooled over samples, so a reader can recompute it.
+    per_variant = ", ".join("%s over %d" % (r.variant, r.samples) for r in scored)
+    if UNITS.get(head.metric, "") in _AVERAGED_UNITS:
+        if max(r.samples for r in scored) > 1:
+            lines.append(
+                "  %s is a %s, so it is the unweighted mean over each variant's samples: %s.\n"
+                "  The cost column is a total." % (head.metric, UNITS[head.metric], per_variant)
+            )
+    elif max(r.samples for r in scored) > 1:
+        lines.append("  The value is a total over the rows in the samples column, as the cost is.")
+    # The results TSV is appended to and shared by every run of a dataset, so one variant can end
+    # up measured on more samples than another (a re-run with --max-samples, or a single --variant
+    # on a larger subset). A summed metric then ranks on the sample count.
+    if len({r.samples for r in scored}) > 1:
         lines.append(
-            "  %s is a %s, so it is the unweighted mean over each variant's samples: %s.\n"
-            "  The cost column is a total."
+            "  NOT COMPARABLE: these variants cover different numbers of samples (%s).\n"
+            "  %s\n"
+            "  Re-run the short variants over the same samples, or score with --metric on a\n"
+            "  metric that is averaged, before reading this order as a result."
             % (
-                head.metric,
-                UNITS[head.metric],
-                ", ".join("%s over %d" % (r.variant, r.samples) for r in scored),
+                per_variant,
+                (
+                    "Each value is a mean, so it is still per sample, but it rests on fewer "
+                    "samples for some variants."
+                    if UNITS.get(head.metric, "") in _AVERAGED_UNITS
+                    else "The values are sums, so the variant with more samples is ahead by "
+                    "construction."
+                ),
             )
         )
     lines.append("")

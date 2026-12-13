@@ -48,11 +48,30 @@ def test_a_finished_run_leaves_no_marker(tmp_path, fake_checkm):
     assert os.path.isdir(os.path.join(out, "metawrap_50_10_bins"))
 
 
-def test_an_error_leaves_the_step_and_the_reason_and_exits_non_zero(tmp_path, fake_checkm, capsys):
-    # No bin is more than 100% complete, so the run stops in its finalize step. -c is a gate only
-    # under --consolidator strict-refiner, so that is the method this stop is reached through; the
-    # refiner applies no completeness gate and would deliver the bins.
-    argv, out = _argv(tmp_path, ["-c", "100", "--consolidator", "strict-refiner"])
+def test_an_error_leaves_the_step_and_the_reason_and_exits_non_zero(
+    tmp_path, fake_checkm, monkeypatch, capsys
+):
+    # Every bin is scored below the request, so the run stops in its finalize step. The scores are
+    # lowered here rather than the request being raised past 100: since 2.1.11 the thresholds are
+    # inclusive, so `-c 100` is met by a bin at exactly 100.0 and the shared fixture has one. -c
+    # and -x are a gate only under --consolidator strict-refiner, so that is the method this stop
+    # is reached through; the refiner applies no completeness gate and would deliver the bins.
+    def short_of_the_request(bins_dir, **kwargs):
+        path = helpers._fake_run_checkm(bins_dir, **kwargs)
+        with open(path) as fh:
+            rows = [r for r in fh.read().split("\n") if r]
+        with open(path, "w") as fh:
+            for i, row in enumerate(rows):
+                cells = row.split("\t")
+                if i and len(cells) > 2:
+                    cells[1] = "60.0"
+                fh.write("\t".join(cells) + "\n")
+        return path
+
+    monkeypatch.setattr(helpers.bin_refinement._checkm, "run_checkm", short_of_the_request)
+    monkeypatch.setattr(checkm, "run_checkm", short_of_the_request)
+
+    argv, out = _argv(tmp_path, ["-c", "90", "--consolidator", "strict-refiner"])
     with pytest.raises(SystemExit) as stopped:
         cli.main(argv)
     assert stopped.value.code == 1

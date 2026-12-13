@@ -210,16 +210,18 @@ def annotate_stats(stats_path: str, verdicts: Dict[str, Verdict]) -> int:
     if not rows:
         return 0
 
-    css_column, pass_column = STATS_COLUMNS
-    header = rows[0]
-    if css_column in header:
-        # Already annotated (a --resume re-ran this step): overwrite the columns instead of
-        # appending them a second time.
-        at = {name: i for i, name in enumerate(header)}
-        css_at, pass_at = at[css_column], at[pass_column]
-    else:
-        css_at, pass_at = len(header), len(header) + 1
-        header = header + list(STATS_COLUMNS)
+    # A column already in the header is overwritten rather than appended a second time, which is
+    # what a --resume of this step needs. Each column is placed on its own, since a table that
+    # carries one of the two made the lookup of the other raise KeyError.
+    header = list(rows[0])
+    placed = []
+    for column in STATS_COLUMNS:
+        if column in header:
+            placed.append(header.index(column))
+        else:
+            placed.append(len(header))
+            header.append(column)
+    css_at, pass_at = placed
 
     width = len(header)
     out: List[List[str]] = [header]

@@ -94,14 +94,15 @@ def test_the_other_unpacked_databases_count_their_archive(name):
 
 
 def test_a_database_without_a_held_archive_needs_its_on_disk_size_only():
-    need, note = install_db._space_needed(["kegg"], small=False)
-    assert need == pytest.approx(install_db._gigabytes(install_db.DATABASES["kegg"].on_disk))
+    """dbCAN is fetched by its own downloader, so no archive of ours sits beside the data."""
+    need, note = install_db._space_needed(["dbcan"], small=False)
+    assert need == pytest.approx(install_db._gigabytes(install_db.DATABASES["dbcan"].on_disk))
     assert note == ""
 
 
 def test_several_databases_name_the_archives_they_hold():
-    need, note = install_db._space_needed(["gtdbtk", "gunc", "kegg"], small=False)
-    assert need == pytest.approx(110 + 110 + 6.7 + 13 + 4 / 1024)
+    need, note = install_db._space_needed(["gtdbtk", "gunc", "dbcan"], small=False)
+    assert need == pytest.approx(110 + 110 + 6.7 + 13 + 7.4)
     assert note.endswith("of archives kept until they are unpacked: gtdbtk, gunc")
 
 

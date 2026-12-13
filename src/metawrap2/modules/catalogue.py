@@ -26,8 +26,9 @@ from __future__ import annotations
 
 import argparse
 import csv
+import json
 import os
-from typing import Dict, Iterable, List, Optional, Set, Tuple
+from typing import Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
 
 from ..cliformat import make_parser
 from ..config import MODULE_ENVS, load_settings
@@ -185,30 +186,115 @@ def _parse_args(argv: List[str]) -> argparse.Namespace:
     return p.parse_args(argv)
 
 
-def _collect(args) -> Tuple[List[str], List[str]]:
-    """(nucleotide files, protein files), from annotate directories or explicit paths."""
+def directory_labels(directories: Sequence[str]) -> Dict[str, str]:
+    """annotate directory -> a label unique across *directories*.
+
+    The gene file's own name cannot be the label for ``-d``: `annotate -a final_assembly.fasta`
+    writes ``genes/final_assembly.ffn`` in every sample's directory, so the multi-sample workflow
+    this module exists for collided on the first two inputs. The label comes from the directory
+    instead, taking as many trailing path components as it needs to tell the inputs apart, since
+    `sample1/ANNOTATE` and `sample2/ANNOTATE` share their last one.
+    """
+    # Resolved first, so `-d .` and `-d ../sample1/ANNOTATE` get the names a reader expects.
+    parts = {
+        directory: [p for p in os.path.abspath(directory).split(os.sep) if p]
+        for directory in directories
+    }
+    depth = 1
+    labels: Dict[str, str] = {}
+    while True:
+        labels = {
+            directory: "_".join(pieces[-depth:]) or os.path.basename(directory)
+            for directory, pieces in parts.items()
+        }
+        if len(set(labels.values())) == len(labels):
+            return labels
+        if depth >= max((len(pieces) for pieces in parts.values()), default=1):
+            break
+        depth += 1
+    # Paths that differ only in something normpath dropped. Numbered, so the run goes on.
+    return {
+        directory: "%s_%d" % (labels[directory], index)
+        for index, directory in enumerate(directories, start=1)
+    }
+
+
+def _collect(args) -> Tuple[List[Tuple[str, str]], List[Tuple[str, str]]]:
+    """((label, nucleotide file), (label, protein file)), from annotate dirs or explicit paths."""
     if args.genes:
-        return list(args.genes), list(args.proteins or [])
-    genes: List[str] = []
-    proteins: List[str] = []
+        return (
+            [(source_label(path), path) for path in args.genes],
+            [(source_label(path), path) for path in (args.proteins or [])],
+        )
+    genes: List[Tuple[str, str]] = []
+    proteins: List[Tuple[str, str]] = []
+    labels = directory_labels(args.annotate_dir)
     for directory in args.annotate_dir:
         genes_dir = os.path.join(directory, "genes")
         if not os.path.isdir(genes_dir):
             warning("%s has no genes/ directory; skipping it" % directory)
             continue
-        for name in sorted(os.listdir(genes_dir)):
-            if not name.endswith(".ffn"):
-                continue
-            genes.append(os.path.join(genes_dir, name))
-            protein = os.path.join(genes_dir, name[: -len(".ffn")] + ".faa")
+        names = sorted(name for name in os.listdir(genes_dir) if name.endswith(".ffn"))
+        for name in names:
+            stem = name[: -len(".ffn")]
+            # One gene file per directory (an assembly) takes the directory's label; per-bin
+            # output needs the bin name too, and every sample has a bin.1.ffn.
+            label = labels[directory] if len(names) == 1 else "%s.%s" % (labels[directory], stem)
+            genes.append((label, os.path.join(genes_dir, name)))
+            protein = os.path.join(genes_dir, stem + ".faa")
             if os.path.isfile(protein):
-                proteins.append(protein)
+                proteins.append((label, protein))
     return genes, proteins
 
 
 def source_label(path: str) -> str:
     """The label a file's genes are prefixed with: its basename without the extension."""
     return os.path.splitext(os.path.basename(path))[0]
+
+
+#: Where the clustering's own parameters are recorded, beside the cluster table they produced.
+CLUSTER_PARAMETERS = "cluster_parameters.json"
+
+
+def cluster_parameters(args, labels: Sequence[str]) -> Dict[str, object]:
+    """What the clustering was asked to do: the thresholds, the separator and the inputs.
+
+    The checkpoint marker only records that the stage finished, so a ``--resume`` that changed
+    ``--identity``, ``--coverage`` or the input set reused a clustering made under the old ones.
+    """
+    return {
+        "identity": args.identity,
+        "coverage": args.coverage,
+        "separator": args.separator,
+        "sources": sorted(labels),
+    }
+
+
+def write_cluster_parameters(work: str, parameters: Mapping[str, object]) -> None:
+    with open(os.path.join(work, CLUSTER_PARAMETERS), "w") as out:
+        json.dump(parameters, out, indent=2, sort_keys=True)
+
+
+def cluster_parameters_differ(work: str, parameters: Mapping[str, object]) -> str:
+    """How a recorded clustering differs from what is being asked for now, or "".
+
+    An empty string for a clustering made before this file was written, since there is nothing to
+    compare and the old behaviour is all that can be offered.
+    """
+    path = os.path.join(work, CLUSTER_PARAMETERS)
+    try:
+        with open(path) as handle:
+            recorded = json.load(handle)
+    except (OSError, ValueError):
+        return ""
+    if not isinstance(recorded, dict):
+        return ""
+    changed = [
+        "%s %r, not %r" % (key, recorded.get(key), value)
+        for key, value in sorted(parameters.items())
+        if recorded.get(key) != value
+    ]
+    return "; ".join(changed)
 
 
 def write_prefixed(source: str, label: str, out_path: str, separator: str = SEPARATOR) -> int:
@@ -439,7 +525,7 @@ def main(argv: List[str]) -> int:
         error("--identity and --coverage are fractions between 0 and 1")
 
     env = env_for("annotate", settings)
-    rec = start_run("catalogue", args, env, settings, inputs=list(genes))
+    rec = start_run("catalogue", args, env, settings, inputs=[path for _label, path in genes])
 
     ckpt = make_checkpoint(args.output)
     try:
@@ -465,8 +551,7 @@ def main(argv: List[str]) -> int:
         labels: Dict[str, str] = {}
         if not dry_run():
             total_in = 0
-            for path in genes:
-                label = source_label(path)
+            for label, path in genes:
                 if label in labels:
                     error(
                         "two inputs are both called %r (%s and %s); their genes would be "
@@ -481,8 +566,17 @@ def main(argv: List[str]) -> int:
                 prefixed_genes.append(out_path)
             comm("%d gene(s) in, prefixed with %d source label(s)" % (total_in, len(labels)))
             prefixed_proteins: List[str] = []
-            for path in proteins:
-                label = source_label(path)
+            protein_labels: Dict[str, str] = {}
+            for label, path in proteins:
+                # Checked for the proteins too: two -p files with the same stem wrote the same
+                # prefixed .faa, so the second silently replaced the first and the catalogue's
+                # proteins came from one source under both labels.
+                if label in protein_labels:
+                    error(
+                        "two protein inputs are both called %r (%s and %s); one would overwrite "
+                        "the other" % (label, protein_labels[label], path)
+                    )
+                protein_labels[label] = path
                 out_path = os.path.join(prefixed_dir, label + ".faa")
                 try:
                     write_prefixed(path, label, out_path, args.separator)
@@ -490,8 +584,10 @@ def main(argv: List[str]) -> int:
                     error(str(problem))
                 prefixed_proteins.append(out_path)
         else:
-            prefixed_genes, prefixed_proteins = list(genes), list(proteins)
+            prefixed_genes = [path for _label, path in genes]
+            prefixed_proteins = [path for _label, path in proteins]
 
+        parameters = cluster_parameters(args, [label for label, _path in genes])
         if ckpt.todo("cluster"):
             for command, tool in (
                 (
@@ -517,8 +613,17 @@ def main(argv: List[str]) -> int:
             ):
                 if run(command, env=env, tool=tool, check=False) != 0:
                     error("%s failed; the catalogue cannot be built without it" % tool)
+            if not dry_run():
+                write_cluster_parameters(work, parameters)
             ckpt.done("cluster")
         else:
+            difference = cluster_parameters_differ(work, parameters)
+            if difference:
+                error(
+                    "the clustering in %s was built with %s, so --resume would reuse a catalogue "
+                    "of a different question. Re-run without --resume, or into a new output "
+                    "directory." % (args.output, difference)
+                )
             comm("skipping clustering (already done; --resume)")
 
         if dry_run():

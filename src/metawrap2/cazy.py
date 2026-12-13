@@ -143,15 +143,23 @@ def parse_overview(path: str, genome: str) -> List[CazymeCall]:
     calls: List[CazymeCall] = []
     with open(path) as handle:
         reader = csv.DictReader(handle, delimiter="\t")
-        # Both columns are required, the gene to key the call and the tool count to decide whether
-        # it is confident. Without the second every call reads as 0 tools, so a whole genome's
-        # CAZymes would be reported as unconfident.
-        for required in ("gene", "tools"):
-            if reader.fieldnames and OVERVIEW_COLUMNS[required] not in reader.fieldnames:
-                raise KeyError(
-                    "%s does not look like a dbCAN overview: no %r column"
-                    % (path, OVERVIEW_COLUMNS[required])
-                )
+        # Every column is required. A renamed method column (dbCAN_hmm, dbCAN_sub, DIAMOND) still
+        # parsed, with empty families and an empty class on every row, which reads as "this genome
+        # has no CAZymes" while #ofTools keeps a plausible-looking count beside it.
+        if reader.fieldnames is None:
+            raise KeyError(
+                "%s is empty, so it is not a dbCAN overview. A genome with no CAZymes still gets "
+                "a header row" % path
+            )
+        missing = [
+            column for column in OVERVIEW_COLUMNS.values() if column not in reader.fieldnames
+        ]
+        if missing:
+            raise KeyError(
+                "%s does not look like a dbCAN overview: no %s column(s). Found %r. A dbCAN "
+                "version that renames its columns needs OVERVIEW_COLUMNS updated."
+                % (path, ", ".join(repr(name) for name in missing), list(reader.fieldnames))
+            )
         for row in reader:
             diamond = _families(row.get(OVERVIEW_COLUMNS["diamond"]))
             hmm = _families(row.get(OVERVIEW_COLUMNS["hmm"]))
@@ -286,11 +294,19 @@ class ClassSummary:
     description: str
     genes: int
     confident_genes: int
+    #: Distinct base families, subfamily suffixes collapsed, so the count is comparable between
+    #: genomes whose method agreement differs.
     families: int
 
 
 def summarise_classes(calls: Sequence[CazymeCall], genome: str) -> List[ClassSummary]:
-    """Per-class counts for one genome, in CAZy's conventional class order."""
+    """Per-class counts for one genome, in CAZy's conventional class order.
+
+    Families are counted at base-family level (:func:`_base`), the level the methods are compared
+    at. Counting the names as written mixed granularities within one class: a gene with ``GH13``
+    agreed by two methods and a gene with only dbCAN-sub's ``GH13_e82`` counted as two families,
+    and the total then moved with how many methods ``--cazy-methods`` ran.
+    """
     descriptions = dict(CAZY_CLASSES)
     genes: Dict[str, int] = {}
     confident: Dict[str, int] = {}
@@ -301,7 +317,7 @@ def summarise_classes(calls: Sequence[CazymeCall], genome: str) -> List[ClassSum
             if call.is_confident:
                 confident[klass] = confident.get(klass, 0) + 1
             families.setdefault(klass, set()).update(
-                family
+                _base(family)
                 for family in (call.families_agreed or call.families)
                 if family_class(family) == klass
             )

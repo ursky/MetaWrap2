@@ -183,3 +183,36 @@ def test_an_empty_tracs_table_is_no_rows_rather_than_a_zero_distance(tmp_path):
     assert row.snp_distance is None
     assert row.sites_considered is None
     assert row.verdict is strains.StrainVerdict.ABSENT
+
+
+def test_divergent_sites_is_read_as_the_count_instrain_writes():
+    """inStrain's ``divergent_site_count`` is a count, and the field says so.
+
+    The field was called ``divergent_site_density`` and documented as "divergent sites per kb",
+    which no output column carries and which the arithmetic never produced.
+    """
+    assert strains.PROFILE_COLUMNS["divergent_sites"] == "divergent_site_count"
+    rows = strains.parse_profile(PROFILE, "S1")
+    assert rows
+    for row in rows:
+        assert row.divergent_sites is None or isinstance(row.divergent_sites, int)
+
+
+def test_the_population_snv_distance_is_per_genome_equivalent_not_per_megabase():
+    """The denominator is a share of the genome, so the figure is per genome equivalent.
+
+    The docstring called it per megabase, which overstates it by the genome size in Mb. The output
+    column name, population_snvs_per_genome_fraction, always matched the arithmetic.
+    """
+    comparison = strains.GenomeComparison(
+        genome="bin.1",
+        sample_a="S1",
+        sample_b="S2",
+        pop_ani=99.999,
+        con_ani=99.99,
+        percent_compared=50.0,
+        population_snvs=10,
+        consensus_snvs=20,
+    )
+    assert comparison.population_snv_distance == 20.0
+    assert "population_snvs_per_genome_fraction" in strains.COMPARE_TABLE_COLUMNS

@@ -56,6 +56,18 @@ def test_the_fraction_is_of_base_pairs_not_contigs(assembly, tmp_path):
     assert result.unbinned_bp == 1_000
 
 
+def test_bins_whose_headers_were_normalised_still_match_the_assembly(tmp_path):
+    """bin_refinement replaces '=' with '_' in bin headers and measures against the assembly as
+    given, which used to report 0% binned for an assembly whose headers hold '='."""
+    assembly = _fasta(tmp_path / "with_equals.fa", [("NODE_1_cov=3", "A" * 1_000)])
+    bins = tmp_path / "bins"
+    bins.mkdir()
+    _fasta(bins / "bin.1.fa", [("NODE_1_cov_3", "A" * 1_000)])
+    result = recovery.measure(assembly, str(bins))
+    assert result.binned_bp == 1_000 and result.binned_contigs == 1
+    assert result.unbinned_bp == 0
+
+
 # ── not measured versus zero ─────────────────────────────────────────────────────────────────
 
 

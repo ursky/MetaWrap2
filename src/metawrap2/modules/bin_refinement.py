@@ -905,11 +905,30 @@ def _copy_bins(src: str, dest: str) -> int:
     for end, label in (("over", "above the 20Mb ceiling"), ("under", "below the 50kb floor")):
         sizes = dropped[end]
         if sizes:
-            comm(
-                "  %d bin(s) %s, holding %.1f%% of the set's sequence (largest %.1fMb)"
-                % (len(sizes), label, 100.0 * sum(sizes) / total, max(sizes) / 1e6)
+            # A set of empty bin files leaves total at 0. The caller stops the run on the 0 bins
+            # this returns, so the share of the set's sequence is left out of the line.
+            share = (
+                ""
+                if not total
+                else ", holding %.1f%% of the set's sequence" % (100.0 * sum(sizes) / total)
             )
+            comm("  %d bin(s) %s%s (largest %.1fMb)" % (len(sizes), label, share, max(sizes) / 1e6))
     return n
+
+
+def holds_an_input(path: str, inputs: Sequence[str]) -> bool:
+    """Whether *path* is one of the *inputs* or a directory holding one.
+
+    ``--force`` clears every ``bins*`` directory under ``-o`` before the inputs are read, so an
+    input given from inside the output (``-b OUT/work_files/binsO -o OUT --force``) was deleted
+    and the run then stopped with "No valid bin sets were given".
+    """
+    real = os.path.realpath(path)
+    for src in inputs:
+        src = os.path.realpath(strip_trailing_slash(src))
+        if src == real or src.startswith(real + os.sep):
+            return True
+    return False
 
 
 def _count_bins(path: str) -> int:
@@ -1289,6 +1308,11 @@ def _refine(out: str, env: Optional[str], inputs: Sequence[str], dest: str) -> N
 
     Two or three folders are passed as -1/-2/-3, as in earlier versions. More than three use the
     repeatable -i flag.
+
+    ``-ms`` is left at Binning_refiner's own default of 524288 bp, so an intersection bin under
+    0.5 Mb is discarded here even though this module's own floors are 50 kb (`_copy_bins`) and
+    200 kb (the candidate pool). Every published MetaWrap1-method number was measured with that
+    default, so it is passed through rather than aligned.
     """
     refined = "Refined_" + dest[len("bins") :]  # binsAB -> Refined_AB
     if len(inputs) == 2:
@@ -1392,6 +1416,23 @@ def annotate_tier(stats_path: str, tiers: Dict[str, str]) -> int:
     return annotated
 
 
+def count_tier(stats_path: str, tier: str) -> int:
+    """How many rows of a ``.stats.tsv`` carry *tier* in the tier column.
+
+    Read from the table `annotate_tier` wrote, so both halves of the reported split come from one
+    source. Counting the FASTA files instead disagreed with the row count whenever the directory
+    and the table disagreed, which an interrupted post-consolidation cut leaves behind.
+    """
+    if not os.path.isfile(stats_path):
+        return 0
+    with open(stats_path) as fh:
+        rows = [line.rstrip("\n").split("\t") for line in fh if line.strip()]
+    if not rows or TIER_COLUMN not in rows[0]:
+        return 0
+    at = rows[0].index(TIER_COLUMN)
+    return sum(1 for row in rows[1:] if len(row) > at and row[at] == tier)
+
+
 def good_bins_tiered(
     stats_path: str, comp: float, cont: float, margins, tiers: Dict[str, str]
 ) -> List[str]:
@@ -1413,10 +1454,10 @@ def good_bins_tiered(
         return good
     with open(stats_path) as fh:
         for line in fh:
-            if "completeness" in line or "compl" in line:
-                continue
             cut = line.rstrip("\n").split("\t")
-            if len(cut) < 3:
+            # The header is recognised by its completeness cell (see refinement.is_stats_header).
+            # A substring test over the whole line dropped any bin named with "compl" in it.
+            if len(cut) < 3 or _refinement.is_stats_header(cut):
                 continue
             lo, hi = comp, cont
             if tiers.get(cut[0]) == "near_threshold":
@@ -1465,10 +1506,10 @@ def good_bins_refiner(stats_path: str, cont: float, ceiling: float) -> List[str]
         return good
     with open(stats_path) as fh:
         for line in fh:
-            if "completeness" in line or "compl" in line:
-                continue
             cut = line.rstrip("\n").split("\t")
-            if len(cut) < 3:
+            # The header is recognised by its completeness cell (see refinement.is_stats_header).
+            # A substring test over the whole line dropped any bin named with "compl" in it.
+            if len(cut) < 3 or _refinement.is_stats_header(cut):
                 continue
             if 0 <= float(cut[2]) <= limit:
                 good.append(cut[0])
@@ -1486,10 +1527,10 @@ def good_bins(stats_path: str, comp: float, cont: float) -> List[str]:
         return good
     with open(stats_path) as fh:
         for line in fh:
-            if "completeness" in line or "compl" in line:
-                continue
             cut = line.rstrip("\n").split("\t")
-            if len(cut) < 3:
+            # The header is recognised by its completeness cell (see refinement.is_stats_header).
+            # A substring test over the whole line dropped any bin named with "compl" in it.
+            if len(cut) < 3 or _refinement.is_stats_header(cut):
                 continue
             if comp <= float(cut[1]) <= 100 and 0 <= float(cut[2]) <= cont:
                 good.append(cut[0])
@@ -1588,11 +1629,12 @@ def _check_resumed_scorer(out: str, args, resume: bool) -> None:
             fh.write(wanted + "\n")
 
 
-#: Written under work_files by a candidate-pool run (the refiner or the strict refiner), naming
-#: which of them it was, so ``--resume`` can tell those two apart and tell either from MetaWrap1's
-#: method, whose runs (including all runs from before 2.1.6) never write it. A new run writes the
-#: current name; a name an older run recorded is mapped through CONSOLIDATOR_ALIASES on read, so a
-#: run recorded as "coverage" or "metawrap2" resumes as the method it actually used.
+#: Written under work_files by every run, naming the consolidation method it used, so
+#: ``--resume`` can tell the methods apart. A name an older run recorded is mapped through
+#: CONSOLIDATOR_ALIASES on read, so a run recorded as "coverage" or "metawrap2" resumes as the
+#: method it actually used. Runs from before 2.1.11, and all runs from before 2.1.6, recorded
+#: nothing if they used MetaWrap1's method; those are recognised by their finished
+#: Binning_refiner step instead.
 CONSOLIDATOR_FILE = "consolidator.txt"
 
 
@@ -1600,8 +1642,13 @@ def _check_resumed_consolidator(out: str, args, ckpt) -> None:
     """Stop a ``--resume`` that would continue a run with another consolidation method.
 
     MetaWrap1's method builds a different candidate set, and the two candidate-pool methods
-    select differently from the same pool, so continuing one as another mixes them. A MetaWrap1
-    run is recognised by its finished Binning_refiner step.
+    select differently from the same pool, so continuing one as another mixes them.
+
+    Every run records its method, including MetaWrap1's and DAS_Tool's. Only candidate-pool runs
+    used to, which left the finished Binning_refiner step as the only evidence of a MetaWrap1
+    run: one started with --skip-refinement sets no such step, so resuming it without
+    --mw1-refinement switched the method with no message and cut the delivered bins on
+    contamination alone.
     """
     path = os.path.join(out, "work_files", CONSOLIDATOR_FILE)
     if ckpt.resume:
@@ -1627,10 +1674,6 @@ def _check_resumed_consolidator(out: str, args, ckpt) -> None:
                 % (out, recorded, recorded)
             )
     if dry_run():
-        return
-    if args.consolidator not in CANDIDATE_CONSOLIDATORS:
-        if not ckpt.resume and os.path.isfile(path):
-            os.remove(path)  # left by a candidate-pool run this one replaces (--force)
         return
     if not ckpt.resume or not os.path.isfile(path):
         os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -1678,8 +1721,10 @@ def _run_checkm_set(
         ttable=args.checkm2_ttable,
     )
     n = len(good_bins(stats, args.completeness, args.contamination))
+    # Both bounds are inclusive here, which is what good_bins applies. See refinement.passes for
+    # the strict comparison the selectors use.
     comm(
-        "%d 'good' bins found in %s (>%s%% completion and <%s%% contamination)"
+        "%d 'good' bins found in %s (>=%s%% completion and <=%s%% contamination)"
         % (n, os.path.basename(bin_set_dir), args.completeness, args.contamination)
     )
     return stats
@@ -1874,6 +1919,9 @@ def main(argv: List[str]) -> int:
                 for name in listdir(parent):
                     path = os.path.join(parent, name)
                     if not name.startswith("bins"):
+                        continue
+                    if holds_an_input(path, [src for _label, src in folders]):
+                        warning("keeping %s: it is one of the bin sets being refined." % path)
                         continue
                     if os.path.isdir(path):
                         shutil.rmtree(path, ignore_errors=True)
@@ -2200,7 +2248,7 @@ def main(argv: List[str]) -> int:
                         )
                     error(
                         "Consolidation produced no bins: no bin from any bin set met "
-                        "the quality thresholds of >%s%% completeness and <%s%% "
+                        "the quality thresholds of >=%s%% completeness and <=%s%% "
                         "contamination.\n"
                         "The per-bin-set scores are in %s/bins*.stats. Check the best "
                         "completeness there, and re-run with a lower -c (or a higher "
@@ -2306,6 +2354,17 @@ def main(argv: List[str]) -> int:
                 # they are applied here; previously this folder received every input bin.
                 single_set_stats = best_dir + STATS_SUFFIX
                 if n_binnings == 1 and args.run_checkm and os.path.isfile(single_set_stats):
+                    if refiner:
+                        # The candidate-pool branches need two sets, so one set falls through to
+                        # this gate even under a method that does not use -c as a gate on two or
+                        # more sets. Said out loud because it makes the per-sample bin counts of a
+                        # cohort incomparable where one sample's binners produced only one set.
+                        warning(
+                            "only one bin set, so there is nothing to consolidate and the final "
+                            "set is cut at -c %g/-x %g. With two or more sets --consolidator %s "
+                            "does not gate on -c, so counts from this sample and from a "
+                            "multi-set sample are not comparable." % (comp, cont, args.consolidator)
+                        )
                     kept = _refinement.select_passing(best_dir, single_set_stats, final, comp, cont)
                     comm(
                         "%d of the %d bins pass %d%% completeness and %d%% contamination"
@@ -2425,12 +2484,7 @@ def main(argv: List[str]) -> int:
             if any(_final_margins):
                 _final_tiers = _tier_map(out)
                 n = annotate_tier(final_bins + STATS_SUFFIX, _final_tiers)
-                near = sum(
-                    1
-                    for path in fasta_files(final_bins)
-                    if _final_tiers.get(os.path.splitext(os.path.basename(path))[0])
-                    == NEAR_THRESHOLD_TIER
-                )
+                near = count_tier(final_bins + STATS_SUFFIX, NEAR_THRESHOLD_TIER)
                 comm(
                     "tiered %d bins in %s: %d near_threshold, %d requested"
                     % (n, os.path.basename(final_bins) + STATS_SUFFIX, near, n - near)

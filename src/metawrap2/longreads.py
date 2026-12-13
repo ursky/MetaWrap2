@@ -285,14 +285,6 @@ LONG_READ_CAVEAT = (
     "truncates a protein, and completeness estimates do not detect it"
 )
 
-#: Printed when both read kinds are given.
-HYBRID_CAVEAT = (
-    "with both read kinds, the long reads build the assembly and the short reads are used only "
-    "where an option asks for them. MetaWrap2 does not polish a metagenome assembly with short "
-    "reads by default: given reads from a close relative, a polisher can rewrite one strain's "
-    "consensus into another's"
-)
-
 
 def coassembly_inputs(paths: Sequence[str]) -> List[str]:
     """Existing long-read files to pass to Flye as one co-assembly.

@@ -154,3 +154,22 @@ def test_a_gene_argnorm_could_not_place_comes_back_blank_not_as_a_placeholder(tm
     assert rows["newly_described_arg"].drugs == ()
     # The comment line before the header is skipped.
     assert "cepA" in rows
+
+
+def test_every_amrfinder_column_the_parser_reads_has_to_be_present(tmp_path):
+    """A renamed non-contig column is an error too, not an empty value on every row.
+
+    Only ``Contig id`` was checked, and it is the one name that did not change between
+    AMRFinderPlus 3.x and 4.x. Reading a 3.x report gave every call an empty symbol and type, so
+    the run reported "0 AMR, 0 stress, 0 virulence" beside a table of hundreds of rows.
+    """
+    path = tmp_path / "report.tsv"
+    header = [
+        column.replace("Element symbol", "Gene symbol").replace("Type", "Element type")
+        for column in amr.AMRFINDER_COLUMNS.values()
+    ]
+    path.write_text("\t".join(header) + "\n")
+    with pytest.raises(KeyError) as caught:
+        amr.parse_amrfinder(str(path), "bin_007", {}, "2026-08-07.1")
+    assert "Element symbol" in str(caught.value)
+    assert "3.x" in str(caught.value), "the message says which versions renamed columns"

@@ -13,6 +13,7 @@ from __future__ import annotations
 import gzip
 import hashlib
 import os
+import shutil
 import tarfile
 from typing import Callable, List, Optional, Tuple
 
@@ -234,6 +235,59 @@ def test_the_partial_and_control_file_are_gone_before_a_retry(tmp_path, monkeypa
     assert (
         sorted(os.listdir(tmp_path)) == []
     ), "a failed fetch leaves no partial and no control file"
+
+
+def test_a_transport_failure_keeps_the_partial_file_for_the_next_attempt(tmp_path, monkeypatch):
+    """A transfer that stopped early is resumed, not started over.
+
+    `-C -` and `--continue=true` are passed so a dropped download continues from where it
+    stopped, and the partial file was deleted after every failure, transport included. A 90 GB
+    download that dropped at 85 GB was then retried four times from byte zero.
+    """
+    _curl_only(monkeypatch)
+    partway = gzip.compress(PAYLOAD)[:64]
+    _calls, found, run = _downloader(partway, rc=18)  # curl 18: transfer ended early
+    dest = tmp_path / "reads.fastq.gz"
+
+    problem = fetch.download(
+        "https://example.invalid/reads.fastq.gz",
+        str(dest),
+        attempts=2,
+        run=run,
+        say=lambda line: None,
+    )
+
+    assert problem.startswith("transport check failed")
+    assert found[1] == [dest.name + fetch.PARTIAL_SUFFIX], (
+        "the second attempt has to find the bytes the first one got, or -C - has nothing to "
+        "resume from"
+    )
+    assert (
+        tmp_path / (dest.name + fetch.PARTIAL_SUFFIX)
+    ).is_file(), "the partial is left for the next run of install-db to resume"
+    assert not dest.exists(), "nothing unverified is ever renamed into place"
+
+
+def test_a_rejected_file_is_still_deleted_after_a_transport_failure(tmp_path, monkeypatch):
+    """Keeping a partial must not keep one the verification rejected.
+
+    Appending to a corrupt stream cannot repair it, so a resume would carry the damage forward.
+    """
+    _curl_only(monkeypatch)
+    good = gzip.compress(PAYLOAD)
+    _calls, _found, run = _downloader(_corrupt(good))
+    dest = tmp_path / "reads.fastq.gz"
+
+    fetch.download(
+        "https://example.invalid/reads.fastq.gz",
+        str(dest),
+        size=len(good),
+        attempts=2,
+        run=run,
+        say=lambda line: None,
+    )
+
+    assert sorted(os.listdir(tmp_path)) == []
 
 
 def test_a_retry_after_a_bad_attempt_can_succeed(tmp_path, monkeypatch):
@@ -470,6 +524,83 @@ def test_a_dataset_fetch_verifies_against_the_registry_md5_before_extracting(tmp
     assert "verified (md5 %s)" % hashlib.md5(data).hexdigest() in report, report
     assert (dest / "extracted" / "2017.12.04_18.56.22_sample_1").is_dir()
     assert not (dest / "archives" / "sample_1.tar.gz").exists(), "the archive is deleted once read"
+
+
+def test_an_extracted_sample_is_not_fetched_again_once_its_archive_is_deleted(
+    tmp_path, monkeypatch
+):
+    """A fetch that deleted its archive after extracting reports nothing to do on the next run.
+
+    ``fetch`` removes each archive unless ``--keep-archives``, so judging the file by the archive
+    alone put every finished sample back on the needed list: one failed file in a ten-archive
+    dataset meant downloading all ten again.
+    """
+    _curl_only(monkeypatch)
+    data = _tarball(tmp_path)
+    dataset = _dataset(tmp_path, data, hashlib.md5(data).hexdigest())
+    dest = tmp_path / "data"
+
+    _calls, _found, good = _downloader(data)
+    monkeypatch.setattr(fetch.subprocess, "call", good)
+    assert fetch.fetch(dataset, str(dest), dry_run=False, say=lambda _m: None) == 0
+
+    plan = fetch.plan(dataset, str(dest))
+    assert plan.complete, plan.describe()
+    assert plan.bytes_needed == 0
+    assert "nothing to do" in plan.describe()
+
+    # The extraction is what counts as present, so an emptied extracted/ is needed again.
+    shutil.rmtree(dest / "extracted")
+    again = fetch.plan(dataset, str(dest))
+    assert [reason for _remote, reason in again.needed] == ["missing"]
+
+
+def test_an_unextracted_archive_that_is_present_is_extracted_without_downloading(
+    tmp_path, monkeypatch
+):
+    """A verified archive with nothing unpacked is still needed, and is not downloaded twice."""
+    _curl_only(monkeypatch)
+    data = _tarball(tmp_path)
+    dataset = _dataset(tmp_path, data, hashlib.md5(data).hexdigest())
+    dest = tmp_path / "data"
+    archive = dest / "archives" / "sample_1.tar.gz"
+    archive.parent.mkdir(parents=True)
+    archive.write_bytes(data)
+
+    plan = fetch.plan(dataset, str(dest))
+    assert [reason for _remote, reason in plan.needed] == ["downloaded but not extracted"]
+
+    def refuse(_argv):
+        raise AssertionError("downloaded an archive that was already on disk")
+
+    monkeypatch.setattr(fetch.subprocess, "call", refuse)
+    said: List[str] = []
+    assert fetch.fetch(dataset, str(dest), dry_run=False, say=said.append) == 0
+    assert (dest / "extracted" / "2017.12.04_18.56.22_sample_1").is_dir()
+
+
+@pytest.mark.skipif(
+    not hasattr(tarfile, "FilterError"), reason="the tarfile data filter is Python 3.12 and later"
+)
+def test_a_member_the_data_filter_rejects_is_skipped_rather_than_aborting_the_fetch(
+    tmp_path, monkeypatch
+):
+    """One member the filter refuses leaves the rest of the archive extracted and names itself."""
+    data = _tarball(tmp_path)
+    archive = tmp_path / "copy.tar.gz"
+    archive.write_bytes(data)
+    real = tarfile.TarFile.extract
+
+    def reject_first(self, member, path="", **kwargs):
+        if member.isfile():
+            raise tarfile.AbsoluteLinkError(member)
+        return real(self, member, path, **kwargs)
+
+    monkeypatch.setattr(tarfile.TarFile, "extract", reject_first)
+    said: List[str] = []
+    members, written = fetch.extract(str(archive), str(tmp_path / "out"), say=said.append)
+    assert (members, written) == (0, 0)
+    assert any("skipped" in line and "anonymous_reads" in line for line in said), said
 
 
 def test_aria2c_is_found_without_being_a_dependency(monkeypatch, tmp_path):

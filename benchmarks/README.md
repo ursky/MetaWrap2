@@ -44,6 +44,12 @@ Scoring prints `N metric(s)` per variant. If an assessor failed, a comparison ha
 it declared; check the count before reading a ranking. After fixing the cause, `--reassess` fills
 in the missing metrics.
 
+The ranking table's last column is how many rows went into the value. A count or a duration is a
+total over those rows and a fraction or an index is their unweighted mean, so variants covering
+different numbers of samples are not comparable; the table says so when they differ. This happens
+because the TSV is appended to and shared by every run of a dataset, so a re-run with
+`--max-samples` or a single `--variant` on a larger subset lands beside the earlier rows.
+
 `benchmark score` scores bin quality with CheckM2 (`metawrap2 install-env checkm2`). `--checkm1`
 (deprecated) scores with CheckM1 on its full genome tree, whose pplacer stage needs about 40 GB per
 thread. AMBER metrics are scored against the gold standard and are not
@@ -69,9 +75,10 @@ but the BAM files are not written to disk.
 Add a `[name]` block to `configurations.toml` with at least two variants, exactly one of them marked
 `default = true`.
 
-`metrics` lists what to rank on. Each must be a metric the scorer can find. It looks for
-CheckM1/CheckM2 reports, GUNC `maxCSS_level` tables, AMBER `results.tsv`, assembly FASTAs and
-`read_qc`'s `final_pure_reads_*` by file name under each variant's output directory.
+`metrics` lists what to rank on. Each must be a metric the scorer can find, and the loader refuses
+a comparison that names one no scorer produces. It looks for CheckM1/CheckM2 reports, GUNC
+`maxCSS_level` tables, AMBER `results.tsv`, assembly FASTAs and `read_qc`'s `final_pure_reads_*`
+by file name under each variant's output directory.
 
 `common_args = [...]` holds flags every variant gets, for the parts of the command not under test.
 `[trimmer]` uses it to turn off host removal and both FastQC reports, which do not depend on the

@@ -22,6 +22,11 @@ Read trimming and host (e.g. human) read removal.
   `metawrap2 benchmark run cami2_gi trimmer`.
 - `--fastp-quality-trim` - adds `--cut_front --cut_tail --cut_mean_quality 20` so that fastp trims.
   Off by default because the benchmark set has no low-quality reads to measure it on.
+- `--cleanup` - delete the host reads bmtagger pulled out (`host_reads_1/2.fastq`, which on a
+  contaminated library is most of the input) and any trimmed or de-interleaved copy left in the
+  output directory, once the clean reads are written. The clean reads, both FastQC reports and the
+  trimmer's report are kept. Off by default; see
+  [Intermediate files](usage.md#intermediate-files).
 
 Retention is reported from the trimmer's own report, e.g. `12,621,104 pairs in ->
 5,243,141 out (41.5%): 58.5% removed by quality filtering`, and the run warns when under 70% of reads
@@ -32,6 +37,32 @@ bases are below Q15. On one library of 2010-era 75 bp reads this removed 58.5% o
 trim-galore (which trims the low-quality tail and keeps the shorter read) kept 95%, and `nonpareil`
 on the fastp output estimated five times as much additional sequencing. For old or low-quality
 libraries use `--trimmer trim-galore` or `--fastp-quality-trim`.
+
+### filter_reads
+
+Thins paired reads whose k-mers the samples given already cover, with `mw2norm`, so an assembly of
+the result holds fewer distinct k-mers and fits in less memory. `assembly --filter-reads` runs the
+same filter on the pair it is about to assemble; this module runs it on its own, for reads that are
+assembled by hand or filtered once and used several times.
+
+```
+metawrap2 filter_reads -o FILTERED -1 A_1.fastq -2 A_2.fastq -1 B_1.fastq -2 B_2.fastq
+```
+
+Repeat `-1`/`-2` for every sample that shares an assembly. One run writes one pair,
+`filtered_1.fastq.gz` and `filtered_2.fastq.gz`, with `filter_stats.json` beside them. It is one
+pair because a read is dropped when the samples given already cover its k-mers, which cannot be
+decided a sample at a time; the per-sample counts are in the stats file. To thin each sample on its
+own, run the module once per sample.
+
+The output is assembler input. Do not align it for `coverage`, `binning` or `quant_bins`: thinning
+flattens the differential-coverage signal the binners separate genomes by, so those steps read the
+raw per-sample reads.
+
+`--filter-target`, `--filter-k`, `--filter-per-sample-cap` and `--filter-memory` are the same four
+options as on `assembly`, with the same defaults; the measurements and the install command are
+under [`assembly --filter-reads`](#assembly). Long reads are refused: the filter counts k-mers over
+a pair and writes a pair back.
 
 ### assembly
 
@@ -74,16 +105,26 @@ clears its own MEGAHIT directory to start the assembly over.
   adds wall clock even where it saves CPU. It is off by default because one 18-sample group outside
   that set lost 16.7 of 118 clean MAGs.
 
-  `--filter-target` (20) is the coverage it thins towards, `--filter-k` (20) the k-mer length,
-  `--filter-per-sample-cap` (2) the cap on one sample's share of the group's kept pairs, and
+  `--filter-target` (20) is the coverage it thins towards, `--filter-k` (20, at most 32) the k-mer
+  length, `--filter-per-sample-cap` (2) the cap on one sample's share of the group's kept pairs, and
   `--filter-memory` the sketch size in GB (this run's budget by default). The filter applies the
-  linear redundancy rule, which a sweep over all six cohorts found no setting improved on.
+  linear redundancy rule, which a sweep over all six cohorts found no setting improved on. The same
+  four options, and the filter itself, are also a module of their own:
+  [`filter_reads`](#filter_reads).
 
-  In a `run` or `cohort` study, enable it from the sample sheet rather than the command line:
+  In a `run` or `cohort` study the flag and its options go in the sample sheet:
 
   ```toml
   [modules]
   assembly = ["--filter-reads", "--filter-target", "30"]
+  ```
+
+- `--no-filter-reads` - assemble every read. The default on `assembly` itself, and the way to turn
+  the filter off for the assembly step of a `run` or `cohort` study:
+
+  ```toml
+  [modules]
+  assembly = ["--no-filter-reads"]
   ```
 
 - `--aligner` - the aligner for hybrid mode, from the registry `binning` and `blobology` use.
@@ -99,6 +140,14 @@ clears its own MEGAHIT directory to start the assembly over.
   `megahit_toolkit contig2fastg` (235 MB, two seconds on one core) at the largest k MEGAHIT wrote,
   which can differ from the configured one. It is a separate resumable step, so
   `--resume --keep-graph` adds a graph to a finished assembly. Without the flag nothing is deleted.
+- `--cleanup` - delete the assemblers' working files once `final_assembly.fasta` and its QUAST
+  report are written: metaSPAdes' per-k directories, its `corrected/` copy of the reads,
+  `before_rr.fasta` and `long_scaffolds.fasta`, MEGAHIT's `intermediate_contigs/`, metaFlye's
+  numbered stage directories, the hybrid path's `unused_by_metaspades.fastq`, and the pair
+  `--filter-reads` wrote. Each assembler's own assembly, the graphs and every log are kept, so
+  `--resume --keep-graph` still works. Removing the filtered pair clears the `filter_reads`
+  checkpoint, so a later `--resume` filters again. Off by default; see
+  [Intermediate files](usage.md#intermediate-files).
 
 Hybrid mode cannot be smoke-tested on the `tiny` fixture: metaSPAdes' error correction exits with
 *Failed to determine offset!* on its synthetic quality strings. The remapping stage runs on the
@@ -241,6 +290,10 @@ before selection can reach it whenever the estimator misjudges its only good bin
 the estimator puts the best input bin of a truly near-complete genome at a median 12.2%
 completeness, which a 90/5 gate cannot see at all. The post-consolidation cleanup follows the
 method, so `-c` is not reapplied at the last step either.
+
+One case departs from that and the run says so when it happens: given a single bin set there is
+nothing to consolidate, and the final set is cut at `-c`. So a one-set run is gated where a run of
+two or more is not, and the two are not comparable at the same `-c`.
 
 **A run that chooses nothing stops.** If the candidate pool is not empty and the chosen set is, the
 run is refused rather than written as an empty bin set, because a count of zero cannot be told apart
@@ -424,6 +477,14 @@ Other options:
   depth table, so a run with SemiBin2, VAMB, COMEBin or CONCOCT needs the BAMs and this is its peak
   disk. Deleting them clears the `align_reads` checkpoint, so a later `--resume` that adds a binner
   realigns.
+- `--cleanup` - delete the rest of `work_files/` as well, once every bin set is written: the
+  assembly copy and its aligner index, CONCOCT's 10 kb fragments and their coverage table,
+  MaxBin2's per-sample abundance files, and SemiBin2's, VAMB's and COMEBin's own output trees
+  (COMEBin's holds the augmented assemblies and alignments its training needs). The depth table is
+  kept, so a later `--resume` can add metaBAT2 or MaxBin2 without realigning. With `--keep-bams`
+  the alignments stay and the rest still goes, and the run says so. BAMs supplied with `--bams` are
+  symlinks and are never deleted. Off by default; see
+  [Intermediate files](usage.md#intermediate-files).
 
 Depth table: `metawrap2.depth` implements `jgi_summarize_bam_contig_depths`'s algorithm (identity
 filter, 75 bp trimmed off each contig end, intra-contig variance) over `samtools depth`, and agrees
@@ -553,6 +614,20 @@ Three limitations, each of which the module or the driver reports when it applie
   single-end and/or interleaved samples, and group_samples sketches them all in one call, so it
   cannot run. Assembling one sample at a time. Give each `[[samples]]` entry a `group = ` key to
   group them yourself.*
+
+**A resume chooses the groups again when the settings that decide them change.** The partition
+depends on the grouper, the group count, the k-mer ceiling, the pooling threshold, the seed and any
+table given with `--groups-from`, so the step records those and compares them on `--resume`. Change
+one and the groups are chosen again, and the run says so; leave them alone and the partition stands.
+The sketches and the pairwise table are reused either way, which is the expensive half.
+
+The ceiling counts even when it is not typed. With no `-m` it comes from the machine's own memory,
+so a cohort resumed on a different machine re-chooses its groups, because the ceiling really did
+change. On one machine it is stable, the budget being derived from total memory rather than free
+memory.
+
+A resume handed a different cohort of the same size is refused by name rather than written out under
+the first cohort's sample names.
 
 Environment: `metawrap2-sketch` (sourmash plus the branchwater plugin, whose `manysketch` and
 `pairwise` are multithreaded where core sourmash is not).
@@ -754,6 +829,12 @@ reassembly. Before 2.1.3 the original was never scored, so a reassembly was alwa
   depth, relative to the bin's assembled length, before SPAdes. SPAdes time grows with read count,
   and 50x is above the depth at which prokaryotic short-read assembly stops improving. Bins below the
   target are left as is. Reads are dropped in pairs with a fixed seed.
+- `--cleanup` - delete `work_files/` and `original_bins/` once the chosen bins and their stats are
+  written. That is the largest part of the run: one recruited read set per bin per cut-off, one
+  SPAdes directory per bin, the concatenated bins with their bwa index, and the three candidates
+  per bin with their CheckM2 output. `reassembled_bins/`, both `.stats.tsv` tables and the plots
+  are kept, and the folder given with `-b` is untouched. Off by default; see
+  [Intermediate files](usage.md#intermediate-files).
 
 ### dereplicate
 
@@ -782,14 +863,17 @@ can choose a chimera; run `bin_refinement` or `binning --run-checkm` first. Inst
 ### quant_bins
 
 Bin abundance across samples. All quantifiers write `bin_abundance_table.tsv` and a heatmap, but the
-values differ in meaning, so do not compare tables from two quantifiers.
+values differ in meaning, so do not compare tables from two quantifiers. Every column of that table
+is a sample. `--quantifier depth` writes the per-bin length, contig count and per-contig median to
+`bin_depth_details.tsv` beside it, because a consumer that reads the abundance table by column
+position cannot tell a per-bin property from a sample.
 
 | `--quantifier` | value | a zero means |
 |---|---|---|
 | `sylph` (default) | k-mer sequence abundance, % | not detected above `--min-ani` |
 | `salmon` | length-weighted median contig coverage, no ceiling | |
 | `coverm` | relative abundance, % of sample (row sums to at most 100) | mapped, but under `--min-covered-fraction` covered |
-| `depth` | length-weighted mean depth per bin from `--depth TABLE`, with the per-contig median | |
+| `depth` | length-weighted mean depth per bin from `--depth TABLE` | |
 
 On 76 CAMI2 GI gold-assembly bins across three samples: sylph ranked bins best (Spearman 0.868 vs
 salmon 0.827, CoverM 0.803) for 0.126 CPU-hours (salmon 1.08, CoverM 2.37) and 1.3 GB peak memory

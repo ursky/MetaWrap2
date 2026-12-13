@@ -158,7 +158,9 @@ def _landing_path(dataset: Dataset, remote: Remote, dest: str) -> str:
     """
     if remote.is_archive:
         folder = "archives"
-    elif any(remote is entry for entry in dataset.files):
+    elif remote in dataset.files:
+        # Compared by value, not identity: a Remote rebuilt from the same declaration is the same
+        # file, and identity sent it to gold/ instead.
         folder = "extracted"
     else:
         folder = "gold"
@@ -174,6 +176,11 @@ def plan(dataset: Dataset, dest: str, *, hash_it: bool = False) -> FetchPlan:
     A verified archive whose contents are not extracted still counts as needed. Without this, a
     fetch interrupted between download and extraction (three verified archives, one extracted
     sample) was reported complete, and a benchmark ran on one sample while reporting three.
+
+    An archive that is gone but whose sample is extracted is not needed: :func:`fetch` deletes each
+    archive once it has unpacked it, unless ``--keep-archives``. Without this the archive the
+    fetcher removed itself read as "missing", so one failed file in a ten-archive dataset put all
+    ten back on the list and the next run downloaded 95 GB again.
     """
     result = FetchPlan(dataset=dataset, dest=dest)
     for remote in list(dataset.files) + list(dataset.gold_standard):
@@ -183,13 +190,27 @@ def plan(dataset: Dataset, dest: str, *, hash_it: bool = False) -> FetchPlan:
         else:
             path = _landing_path(dataset, remote, dest)
             reason = verify(path, remote, hash_it=hash_it)
-            if not reason and remote.is_archive and not _is_extracted(dataset, remote, dest):
-                reason = "downloaded but not extracted"
+            if remote.is_archive and _extraction_is_checkable(remote):
+                extracted = _is_extracted(dataset, remote, dest)
+                if extracted and reason == "missing":
+                    reason = OK
+                elif not reason and not extracted:
+                    reason = "downloaded but not extracted"
         if reason:
             result.needed.append((remote, reason))
         else:
             result.present.append(remote)
     return result
+
+
+def _extraction_is_checkable(remote: object) -> bool:
+    """Can :func:`_is_extracted` tell whether *remote* was unpacked?
+
+    Only for an archive belonging to a numbered sample, which is what names the extracted
+    directory. For any other archive the extracted state is unknown, and the archive itself is the
+    only evidence there is.
+    """
+    return getattr(remote, "sample", None) is not None
 
 
 def _is_extracted(dataset: Dataset, remote: object, dest: str) -> bool:
@@ -199,6 +220,9 @@ def _is_extracted(dataset: Dataset, remote: object, dest: str) -> bool:
     (``2017.12.04_18.56.22_sample_17``) and the keep list extracts only a subset of members. The
     test is a directory ending in ``_sample_<n>`` that holds at least one file, which needs no
     access to the archive.
+
+    An archive with no sample number cannot be checked this way and counts as extracted, so it is
+    not reported as half-fetched; see :func:`_extraction_is_checkable`.
     """
     sample = getattr(remote, "sample", None)
     if sample is None:
@@ -416,7 +440,11 @@ def download(
 
     Uses aria2c with several ranged connections when available, otherwise curl. Bytes land in
     ``.part``, are verified there, and are renamed only after a check passes. On :data:`OK` the
-    file matched its md5 or decompressed; on failure nothing is left on disk.
+    file matched its md5 or decompressed.
+
+    After a failure, a ``.part`` is left on disk only when the transfer itself stopped early, so
+    the next attempt (and the next run) resumes instead of starting over. A file the verification
+    rejected is deleted, because appending to a corrupt stream cannot repair it.
 
     *run* replaces ``subprocess.call``; ``install-db`` passes its own runner
     (:func:`metawrap2.commands.install_db._run`) for process-group tracking and output capture.
@@ -451,7 +479,16 @@ def download(
                 return OK
             last = problem
         say("  attempt %d of %d failed: %s" % (attempt, attempts, last))
-        _clear(path)
+        # A transport failure keeps the `.part`, so the next attempt resumes from where the
+        # transfer stopped: that is what `-C -` and `--continue=true` are passed for. Clearing it
+        # after every failure made them dead options and turned a dropped 90 GB download into
+        # four transfers from byte zero.
+        #
+        # Anything the verification rejected is deleted instead. A `.part` of the right length
+        # with a corrupt stream cannot be repaired by appending to it, and keeping it would make
+        # the next run resume past the damage.
+        if last.check != "transport":
+            _clear(path)
         if attempt < attempts:
             time.sleep(delay * 2 ** (attempt - 1))
     return "%s check failed after %d attempt(s): %s" % (last.check, attempts, last.detail)
@@ -476,11 +513,22 @@ def _wanted(name: str, keep: Sequence[str]) -> bool:
     return any(fnmatch.fnmatch(name, pattern) for pattern in keep)
 
 
-def extract(archive: str, into: str, keep: Sequence[str] = ()) -> Tuple[int, int]:
+def extract(
+    archive: str,
+    into: str,
+    keep: Sequence[str] = (),
+    *,
+    say: Optional[Callable[[str], None]] = None,
+) -> Tuple[int, int]:
     """Extract the members of *archive* matching *keep* into *into*.
 
     Returns ``(members, bytes)`` written. Symlinks and device nodes are skipped: a reads archive
     does not need them, and they can also point outside the destination.
+
+    A member the 'data' filter rejects for a reason the explicit checks above allow (an
+    absolute-link target, for instance) is skipped and named through *say*. Letting the filter's
+    exception out aborted the whole fetch on one member, losing the ``N file(s) failed`` summary and
+    every archive after it.
     """
     os.makedirs(into, exist_ok=True)
     members_written = 0
@@ -488,6 +536,7 @@ def extract(archive: str, into: str, keep: Sequence[str] = ()) -> Tuple[int, int
     # Use the Python 3.12+ 'data' filter where available, in addition to the explicit checks
     # (which keep behaviour the same on older versions). It also strips mode bits and ownership.
     filtered = hasattr(tarfile, "data_filter")
+    rejected = getattr(tarfile, "FilterError", ())
     with tarfile.open(archive) as tf:
         for member in tf:
             if not (member.isfile() or member.isdir()):
@@ -496,10 +545,15 @@ def extract(archive: str, into: str, keep: Sequence[str] = ()) -> Tuple[int, int
                 continue
             if member.isfile() and not _wanted(member.name, keep):
                 continue
-            if filtered:
-                tf.extract(member, into, filter="data")
-            else:
-                tf.extract(member, into)
+            try:
+                if filtered:
+                    tf.extract(member, into, filter="data")
+                else:
+                    tf.extract(member, into)
+            except rejected as problem:
+                if say is not None:
+                    say("  skipped %s: %s" % (member.name, problem))
+                continue
             if member.isfile():
                 members_written += 1
                 bytes_written += member.size
@@ -562,7 +616,7 @@ def fetch(
         if _reason == "downloaded but not extracted":
             # Downloaded and verified; extract without downloading again.
             say("  already downloaded and verified; extracting")
-            members, written = extract(path, extracted, dataset.keep)
+            members, written = extract(path, extracted, dataset.keep, say=say)
             say("  extracted %d file(s), %s" % (members, _limits.human(written)))
             if not keep_archives:
                 os.remove(path)
@@ -576,7 +630,7 @@ def fetch(
             say("  FAILED: %s" % problem)
             continue
         if remote.is_archive:
-            members, written = extract(path, extracted, dataset.keep)
+            members, written = extract(path, extracted, dataset.keep, say=say)
             say(
                 "  extracted %d file(s), %s%s"
                 % (

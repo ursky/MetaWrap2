@@ -6,7 +6,7 @@ in the repository. Setup and the test run:
 ```bash
 pip install -e ".[dev]"
 pre-commit install && pre-commit install --hook-type pre-push
-python tests/run_on_small_machine.py -q
+python tests/run_on_small_machine.py -q -n auto
 ```
 
 - Each module is one file, with its commands in the `COMMANDS` and `CONSTANTS` blocks at the top of

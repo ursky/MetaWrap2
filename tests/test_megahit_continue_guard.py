@@ -10,7 +10,13 @@ reproduced its failures with MetaWrap2 out of the loop.
 
 import os
 
-from metawrap2.modules.assembly import MEGAHIT_CONTINUE, MEGAHIT_PAIRED, megahit_resumable
+from metawrap2.modules.assembly import (
+    MEGAHIT_CONTINUE,
+    MEGAHIT_LEFTOVERS,
+    MEGAHIT_PAIRED,
+    megahit_restart,
+    megahit_resumable,
+)
 
 
 def _attempt(tmp_path, *, opts=True, checkpoints=("k79",), contigs=("k79",)):
@@ -67,3 +73,16 @@ def test_a_finished_assembly_is_resumable_when_its_checkpoints_are_intact(tmp_pa
     out = _attempt(tmp_path)
     open(os.path.join(out, "final.contigs.fa"), "w").close()
     assert megahit_resumable(out) is True
+
+
+def test_the_hybrid_leftover_assembly_resumes_the_same_way_as_the_paired_one(tmp_path):
+    """Both MEGAHIT calls go through the same guard; the leftover one used to have none."""
+    out = _attempt(tmp_path)
+    assert megahit_restart(MEGAHIT_LEFTOVERS, out).endswith(MEGAHIT_CONTINUE)
+    assert megahit_restart(MEGAHIT_PAIRED, out).endswith(MEGAHIT_CONTINUE)
+
+
+def test_a_leftover_directory_continue_cannot_use_is_cleared_rather_than_left_to_fail(tmp_path):
+    out = _attempt(tmp_path, contigs=())
+    assert megahit_restart(MEGAHIT_LEFTOVERS, out) == MEGAHIT_LEFTOVERS
+    assert not os.path.isdir(out)

@@ -730,13 +730,19 @@ def finish_run(
                 pass
         else:
             _write_incomplete(output_dir, rec.module, status)
+    # Set below, before finalize runs the tool-version probes, and read again by the cost line in
+    # the finally. None on a path that never reached it.
+    measured: Optional[Dict[str, Any]] = None
     try:
         # A dry run records its plan, but never over the record of a run that did the work.
         if not _cmd.runner.dry_run:
-            # Measured before the tool-version probes in finalize, which would add to it.
-            rec.finalize(
-                output_dir, input_paths=inputs, capture_versions=True, usage=self_usage(rec)
-            )
+            # Measured before the tool-version probes in finalize, which would add to it, and
+            # kept for the cost line below: measuring a second time after finalize put the
+            # `mamba run -n env <tool> --version` children (one per distinct tool) into
+            # RUSAGE_CHILDREN, so the figures printed on screen and into metawrap2.log included
+            # them while run_config.json did not.
+            measured = self_usage(rec)
+            rec.finalize(output_dir, input_paths=inputs, capture_versions=True, usage=measured)
         elif output_dir and not _real_run_recorded(output_dir):
             rec.finalize(output_dir, input_paths=inputs, capture_versions=False)
             _mark_dry_run(output_dir)
@@ -751,12 +757,16 @@ def finish_run(
         if not os.environ.get(DRIVEN_BY_RUN_ENV) and _cost_reported_for != rec.run_id:
             _cost_reported_for = rec.run_id
             threads = rec.parameters.get("threads")
+            # The same figures that went into run_config.json, so the two cannot differ. On a
+            # path that did not reach finalize (a dry run) there is nothing recorded yet, so it
+            # is measured here.
+            reported = measured if measured is not None else self_usage(rec)
             comm(
                 "%s used %s"
                 % (
                     rec.module,
                     _usage.summarise(
-                        self_usage(rec), threads=threads if isinstance(threads, int) else None
+                        reported, threads=threads if isinstance(threads, int) else None
                     ),
                 )
             )
@@ -783,6 +793,11 @@ def finish_run(
         if _active_disk_monitor is not None:
             _active_disk_monitor.stop()
             _active_disk_monitor = None
+        # Remove this run's scratch directories however the run ended. Each module's own rmtree
+        # is on its success path, so a failed or interrupted step left them behind.
+        if not _cmd.runner.dry_run:
+            for path in _scratch.cleanup():
+                comm("removed the scratch directory %s" % path)
 
 
 # Characters in a path that tend to break downstream shell pipelines / tools.
@@ -854,6 +869,11 @@ def resolve_threads(args, settings: Settings) -> int:
     """
     requested = getattr(args, "threads", None)
     budget = _limits.resolve(settings.limits)
+    if requested == THREADS_ALL:
+        # "every core the budget allows", which is what the flag's help says it means, so there is
+        # nothing to cap and nothing to warn about.
+        args.threads = budget.threads
+        return budget.threads
     if requested is None:
         threads = settings.threads or budget.threads
     else:
@@ -997,9 +1017,19 @@ def threads_arg(parser) -> None:
     )
 
 
+#: What ``-t all`` parses to, resolved by :func:`resolve_threads` to the whole thread budget.
+#:
+#: A sentinel rather than a count, because the count has to come from the budget. ``-t all`` used
+#: to resolve to ``os.cpu_count()``, which ignores CPU affinity and the cgroup quota that
+#: `limits.machine_cores` exists to read, and which then looked like an explicit oversized request:
+#: every normal machine printed "Asked for 16 threads but the budget allows 8", and inside a
+#: 4-CPU cgroup on a 128-core host, "Asked for 128 threads but this machine has 4 cores".
+THREADS_ALL = -1
+
+
 def _threads_value(text: str) -> int:
     if str(text).strip().lower() == "all":
-        return os.cpu_count() or 1
+        return THREADS_ALL
     try:
         return int(text)
     except ValueError:
@@ -1181,11 +1211,19 @@ def expect_produced(path: str, what: str, hint: str = "") -> None:
     ``expect_file`` only checks existence and non-emptiness; this also validates the format
     for FASTA/FASTQ, so an assembler that exits 0 having written a header and nothing else is
     caught here rather than in the next module.
+
+    ``--skip-validation`` is documented as skipping "input/intermediate file validation", so it
+    drops the format check here, which is what a user turns off after a false positive on a
+    valid FASTQ. It does not drop the existence and non-emptiness check: that is the
+    post-condition on a tool which exited 0, not validation of a file the user supplied, and
+    turning it off let a tool that wrote nothing pass straight to the next module.
     """
-    if dry_run() or _cmd.runner.skip_validation:
+    if dry_run():
         return
     lower = path.lower()
-    if lower.endswith((".fastq", ".fq", ".fastq.gz", ".fq.gz", ".fastq.bz2", ".fq.bz2")):
+    if _cmd.runner.skip_validation:
+        problem = _validate.require_file(path, what)
+    elif lower.endswith((".fastq", ".fq", ".fastq.gz", ".fq.gz", ".fastq.bz2", ".fq.bz2")):
         problem = _validate.check_fastq(path, what)
     elif lower.endswith((".fa", ".fasta", ".fna", ".fas", ".fa.gz", ".fasta.gz")):
         problem = _validate.check_fasta(path, what)
@@ -1350,6 +1388,28 @@ def _build_or_reuse_index(
             fh.write(command + "\n")
 
 
+#: Suffix of the marker written beside a BAM once its sort has finished.
+BAM_MARKER = ".mw2done"
+
+
+def bam_is_complete(bam: str) -> bool:
+    """Whether *bam* can be reused: it exists, is non-empty, and its sort finished.
+
+    ``samtools sort -o {bam}`` writes the BAM in place, so a step stopped mid-sort (Ctrl-C,
+    SIGTERM, the disk ceiling, an OOM kill) leaves a truncated file with no BGZF end-of-file
+    block. "The path exists" accepted it, the depth computation then read short coverage for the
+    tail contigs, and the binners binned on that. The marker is written only after the sort
+    command returns, as :func:`_index_is_current` does for an aligner index.
+    """
+    marker = bam + BAM_MARKER
+    try:
+        if os.path.getsize(bam) == 0:
+            return False
+        return os.path.getmtime(marker) >= os.path.getmtime(bam)
+    except OSError:
+        return False
+
+
 def align_read_sets(
     reference: str,
     reads: Sequence[str],
@@ -1368,8 +1428,8 @@ def align_read_sets(
     Returns the BAM paths in sample order. Shared by `binning` (every sample against one assembly)
     and the cohort coverage stage (every sample against the concatenated catalogue).
 
-    Existing BAMs are kept, so an interrupted pass resumes at the sample it stopped on.
-
+    A finished BAM is kept, so an interrupted pass resumes at the sample it stopped on; the one it
+    stopped on is re-aligned (see :func:`bam_is_complete`). ``--force`` re-aligns every sample.
     """
     spec = _aligners.ALIGNERS[aligner]
     if long_read_type:
@@ -1429,9 +1489,14 @@ def align_read_sets(
         sample = entry[0]
         bam = os.path.join(out_dir, sample + ".bam")
         bams.append(bam)
-        if not dry_run() and os.path.isfile(bam):
-            comm("skipping aligning %s reads; %s already exists" % (sample, bam))
+        if not dry_run() and not force() and bam_is_complete(bam):
+            comm("skipping aligning %s reads; %s is already there and complete" % (sample, bam))
             continue
+        if not dry_run() and os.path.isfile(bam) and not force():
+            comm(
+                "re-aligning %s: %s is there but its sort did not finish, so it may be truncated"
+                % (sample, bam)
+            )
         comm("Aligning and sorting %s reads back to assembly" % sample)
         if single_end:
             align = fill_command(spec["single"], threads=threads, index=index, reads=entry[1])
@@ -1453,4 +1518,8 @@ def align_read_sets(
             env=env,
             tool="%s | samtools sort" % aligner,
         )
+        if not dry_run():
+            # Written only now, so a later pass can tell this BAM from one a stopped sort left.
+            with open(bam + BAM_MARKER, "w") as fh:
+                fh.write("done\n")
     return bams

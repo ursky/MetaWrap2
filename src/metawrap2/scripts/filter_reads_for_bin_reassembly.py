@@ -25,11 +25,16 @@ Usage (``reassemble_bins`` does this for you)::
       | python -m metawrap2.scripts.filter_reads_for_bin_reassembly \\
             original_bins/ reads_for_reassembly/ 2 5
 
-A rewrite of the original MetaWrap1 script with the same recruitment rules and output. Two
-behaviours differ, both noted at their call sites: SAM flags are tested with bitwise masks
-instead of by indexing into ``bin(flag)`` (which raised IndexError on small flag values), and
-contigs are matched on their id instead of the whole header (so bins with tool-added header
-annotations still match).
+Mates are the two records an aligner writes together, and a pair is yielded only when both name
+the same read. ``bwa mem`` and ``minimap2`` write a template's records adjacently, so the check
+never fires on the stream ``reassemble_bins`` pipes in here. Pairing used to be positional, which
+on any other order paired a first mate with the next read's second mate (see :func:`iter_pairs`).
+
+A rewrite of the original MetaWrap1 script with the same recruitment rules and output. Three
+behaviours differ, each noted at its call site: SAM flags are tested with bitwise masks instead of
+by indexing into ``bin(flag)`` (which raised IndexError on small flag values), contigs are matched
+on their id instead of the whole header (so bins with tool-added header annotations still match),
+and mates are paired on QNAME rather than on position.
 """
 
 from __future__ import annotations
@@ -41,14 +46,32 @@ from typing import Dict, Iterator, List, Optional, TextIO, Tuple
 from ..constants import FASTA_EXTENSIONS
 from ..io.seqio import contig_id, iter_fasta
 from ..progress import bar
+from ..sam import (
+    FIRST_IN_PAIR,
+    FLAG_FIELD,
+    MANDATORY_FIELDS,
+    NOT_THE_READ_ITSELF,
+    QNAME,
+    QUAL,
+    REVERSE,
+    RNAME,
+    SECOND_IN_PAIR,
+    SECONDARY,
+    SEQ,
+    SUPPLEMENTARY,
+    UNMAPPED,
+)
+from ..sam import edit_distance as mismatches
+from ..sam import is_aligned as aligned
 
-# SAM FLAG bits we care about.
-FLAG_UNMAPPED = 0x4  # this record did not align
-FLAG_REVERSE = 0x10  # read aligned to the reverse strand
-FLAG_FIRST = 0x40  # first mate in the pair
-FLAG_SECOND = 0x80  # second mate in the pair
-FLAG_SECONDARY = 0x100  # an additional alignment of a read that already has a primary one
-FLAG_SUPPLEMENTARY = 0x800  # part of a chimeric alignment, SEQ hard-clipped to the piece
+# The FLAG bits this filter tests, from `metawrap2.sam` so that every module reading SAM tests the
+# same bits. The names are kept because filter_nanopore_reads_for_bin_reassembly imports them.
+FLAG_UNMAPPED = UNMAPPED
+FLAG_REVERSE = REVERSE
+FLAG_FIRST = FIRST_IN_PAIR
+FLAG_SECOND = SECOND_IN_PAIR
+FLAG_SECONDARY = SECONDARY
+FLAG_SUPPLEMENTARY = SUPPLEMENTARY
 
 #: Records that are not the read itself, and must not be turned back into a FASTQ record.
 #:
@@ -58,7 +81,7 @@ FLAG_SUPPLEMENTARY = 0x800  # part of a chimeric alignment, SEQ hard-clipped to 
 #:
 #: Supplementary records also carry the first/second-mate bits ``iter_pairs`` pairs on, so one
 #: would replace the real forward mate and be paired with the wrong reverse mate.
-EXTRA_ALIGNMENT_FLAGS = FLAG_SECONDARY | FLAG_SUPPLEMENTARY
+EXTRA_ALIGNMENT_FLAGS = NOT_THE_READ_ITSELF
 
 _COMPLEMENT = str.maketrans("ACGTacgtNn", "TGCAtgcaNn")
 
@@ -86,31 +109,6 @@ def load_contig_bins(bin_folder: str) -> Dict[str, str]:
     return contig_bins
 
 
-def mismatches(fields: List[str]) -> Optional[int]:
-    """The SAM ``NM`` edit distance for one alignment record, or None if it carries no NM tag.
-
-    None, not 0, because 0 means a perfect alignment. :func:`pair_mismatches` keeps such pairs out
-    of the strict set.
-    """
-    for field in fields[11:]:
-        if field.startswith("NM:i:"):
-            return int(field.rpartition(":")[2])
-    return None
-
-
-def aligned(fields: List[str]) -> bool:
-    """True if this record aligned, from the FLAG's unmapped bit.
-
-    The reference name is not enough: SAM allows an unmapped mate to be placed at its mate's
-    reference, and bwa does so. Testing for an ``NM:i:`` tag works only for aligners that always
-    write one, such as bwa.
-    """
-    try:
-        return not int(fields[1]) & FLAG_UNMAPPED
-    except ValueError:
-        return False
-
-
 def pair_mismatches(forward: List[str], reverse: List[str]) -> Optional[int]:
     """Edit distance summed over the mates that aligned, or None if one of them does not say.
 
@@ -128,39 +126,69 @@ def pair_mismatches(forward: List[str], reverse: List[str]) -> Optional[int]:
     return total
 
 
-def iter_pairs(stream: Iterator[str]) -> Iterator[Tuple[List[str], List[str]]]:
+def iter_pairs(
+    stream: Iterator[str], unpaired: Optional[Dict[str, int]] = None
+) -> Iterator[Tuple[List[str], List[str]]]:
     """Yield (forward_fields, reverse_fields) for each mate pair in a SAM stream.
 
     Header lines are skipped, as are secondary and supplementary alignments (see
     :data:`EXTRA_ALIGNMENT_FLAGS`). Records are paired by the FLAG's first/second-mate bits, tested
     with bitwise masks (the original indexed into ``bin(flag)``, which raises IndexError for small
     flag values).
+
+    A pair is yielded only when the two records carry the same QNAME. ``bwa mem`` and
+    ``minimap2`` write a template's records together, so on the stream this filter is given the
+    check never fires and the pairs are the same ones as before. On any other order it is what
+    keeps the mates together: pairing was positional, so a stream holding R1(a), R1(b), R2(a)
+    yielded R1(b) with R2(a) and wrote that chimera to a bin's FASTQ, with R1(a) and R2(b)
+    dropped.
+
+    *unpaired* counts, by reason, the records that did not become part of a pair, for a caller that
+    wants to report them. ``mate_out_of_order`` is a second-mate record whose QNAME does not match
+    the held first-mate record, and ``no_mate`` is a first-mate record displaced by another before
+    its own mate arrived.
+
+    The split and the FLAG conversion are written out here rather than taken from
+    :func:`metawrap2.sam.fields` and :func:`metawrap2.sam.flag`, which do the same thing. This loop
+    runs once per alignment record in the library, and two more Python calls per record cost 8% of
+    the filter's throughput on a 2 million pair stream, where the filter is what the pipeline waits
+    for above twelve aligner threads. The field positions and flag bits are still the shared ones.
     """
     forward: Optional[List[str]] = None
+    counts = unpaired if unpaired is not None else {}
     for line in stream:
         if not line or line[0] == "@":
             continue
         fields = line.rstrip("\n").split("\t")
-        if len(fields) < 11:
+        if len(fields) < MANDATORY_FIELDS:
             continue
         try:
-            flag = int(fields[1])
+            flag = int(fields[FLAG_FIELD])
         except ValueError:
             continue
         if flag & EXTRA_ALIGNMENT_FLAGS:
             continue
         if flag & FLAG_FIRST:
+            if forward is not None:
+                counts["no_mate"] = counts.get("no_mate", 0) + 1
             forward = fields
-        elif flag & FLAG_SECOND and forward is not None:
-            yield forward, fields
-            forward = None
+        elif flag & FLAG_SECOND:
+            if forward is None:
+                counts["no_mate"] = counts.get("no_mate", 0) + 1
+            elif forward[QNAME] == fields[QNAME]:
+                yield forward, fields
+                forward = None
+            else:
+                counts["mate_out_of_order"] = counts.get("mate_out_of_order", 0) + 1
+    if forward is not None:
+        counts["no_mate"] = counts.get("no_mate", 0) + 1
 
 
 def bin_for_pair(
     forward: List[str], reverse: List[str], contig_bins: Dict[str, str]
 ) -> Optional[str]:
     """The bin both mates belong to, or None if they disagree or are unbinned/unmapped."""
-    f_ref, r_ref = forward[2], reverse[2]
+    f_ref, r_ref = forward[RNAME], reverse[RNAME]
     if f_ref == "*" and r_ref == "*":
         return None
     if f_ref == r_ref:
@@ -173,11 +201,11 @@ def bin_for_pair(
 
 def as_fastq(fields: List[str], mate: int) -> str:
     """One FASTQ record for a SAM line, restored to the original read orientation."""
-    seq, qual = fields[9], fields[10]
-    if int(fields[1]) & FLAG_REVERSE:
+    seq, qual = fields[SEQ], fields[QUAL]
+    if int(fields[FLAG_FIELD]) & FLAG_REVERSE:
         seq = reverse_complement(seq)
         qual = qual[::-1]
-    return "@%s/%d\n%s\n+\n%s\n" % (fields[0], mate, seq, qual)
+    return "@%s/%d\n%s\n+\n%s\n" % (fields[QNAME], mate, seq, qual)
 
 
 class BinWriters:
@@ -224,11 +252,12 @@ def filter_reads(
     counts = {"pairs": 0, "recruited": 0, "strict": 0, "permissive": 0}
 
     print("Parsing the sam stream and routing reads to the bin they aligned to...")
+    unpaired: Dict[str, int] = {}
     try:
         # Reads every alignment in the library from a pipe, which can take a long time with no
         # other output, so show a progress bar.
         for forward, reverse in bar(
-            iter_pairs(sam_stream), desc="recruiting reads to bins", unit=" pair"
+            iter_pairs(sam_stream, unpaired), desc="recruiting reads to bins", unit=" pair"
         ):
             counts["pairs"] += 1
             bin_name = bin_for_pair(forward, reverse, contig_bins)
@@ -260,6 +289,21 @@ def filter_reads(
         print("closing files")
         writers.close()
 
+    out_of_order = unpaired.get("mate_out_of_order", 0)
+    orphans = unpaired.get("no_mate", 0)
+    if out_of_order or orphans:
+        # An aligner writes a template's records together, so a count here means the stream was
+        # reordered on the way in (a sorted SAM replayed into the filter, for instance) and those
+        # reads were left out of every bin. They used to be paired with whichever mate record came
+        # next, which put a chimeric pair in a bin's FASTQ.
+        print(
+            "WARNING: %d record(s) had no mate next to them in the stream and %d second mate(s) "
+            "named a different read than the first mate held, so those reads were not recruited. "
+            "This filter pairs the records an aligner writes together; a SAM sorted or regrouped "
+            "between the aligner and here has to be put back in aligner order (samtools collate) "
+            "before its pairs can be recruited." % (orphans, out_of_order)
+        )
+    counts["unpaired"] = orphans + out_of_order
     print(
         "Finished splitting reads! %d pairs seen, %d recruited to a bin "
         "(%d strict, %d permissive)"

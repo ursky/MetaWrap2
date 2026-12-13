@@ -2,11 +2,12 @@
 #
 # Builds the lightweight MetaWrap2 core (python3 + biopython + the metawrap2
 # package) on a micromamba base. Per-module tools live in the environments
-# under envs/ and can be added on top (see the note at the bottom).
+# under src/metawrap2/envs/ and can be added on top (see the note at the
+# bottom).
 #
-# Build:
-#   apptainer build metawrap2.sif containers/metawrap2.def
-#   # (or: singularity build metawrap2.sif containers/metawrap2.def)
+# Build, from the repository root:
+#   apptainer build metawrap2.sif packaging/containers/metawrap2.def
+#   # (or: singularity build metawrap2.sif packaging/containers/metawrap2.def)
 #
 # Run:
 #   apptainer run metawrap2.sif metawrap2 --help
@@ -18,10 +19,13 @@ From: mambaorg/micromamba:1.5-jammy
     . /opt/metawrap2
 
 %post
-    # Core runtime only; heavy tools come from the per-module envs.
+    # Core runtime only; heavy tools come from the per-module envs. Both bounds on every
+    # dependency, and pyrodigal and pyhmmer included, so the pip install below adds nothing from
+    # PyPI. Keep in step with [project].dependencies in pyproject.toml.
     micromamba install -y -n base -c conda-forge -c bioconda \
-        "python>=3.10" "biopython>=1.79" "numpy>=1.20" "pandas>=1.3" \
-        "matplotlib-base>=3.5" "seaborn>=0.11" "scipy>=1.7" "tqdm>=4.60" pip
+        "python>=3.10" "biopython>=1.79,<2" "numpy>=1.20,<3" "pandas>=1.3,<4" \
+        "matplotlib-base>=3.5,<4" "seaborn>=0.11,<0.14" "scipy>=1.7,<2" "tqdm>=4.60,<5" \
+        "pyrodigal>=3.0,<4" "pyhmmer>=0.10,<0.13" pip
     micromamba clean --all --yes
 
     # Install the metawrap2 package and its `metawrap2` console command on PATH.
@@ -38,8 +42,10 @@ From: mambaorg/micromamba:1.5-jammy
 
     This image carries the metawrap2 package plus the lightweight python core.
     Each module's heavy tools live in the per-module conda environments under
-    envs/. To include a module's tools, add its YAML in the %post section, e.g.:
+    src/metawrap2/envs/. The yamls are named after the environment rather than
+    the module, so the binning tools come from bins.yaml. To include a module's
+    tools, add its YAML in the %post section, e.g.:
 
-        micromamba install -y -n base -f /opt/metawrap2/envs/binning.yaml
+        micromamba install -y -n base -f /opt/metawrap2/src/metawrap2/envs/bins.yaml
 
     or create separate per-module images to keep each one small.

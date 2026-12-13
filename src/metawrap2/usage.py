@@ -465,6 +465,7 @@ def run_measured(
     threads: Optional[int] = None,
     step: str = "",
     on_warning: Optional[Callable[[str], None]] = None,
+    on_child: Optional[Callable[[subprocess.Popen], None]] = None,
 ) -> Tuple[int, Dict[str, Any]]:
     """Run *argv* to completion. Returns ``(returncode, usage)``.
 
@@ -479,13 +480,21 @@ def run_measured(
     *threads* is the step's thread grant, for the utilisation warning; it defaults to
     :func:`grant_from_argv`. *step* names the step in the warning, and *on_warning* is where the
     warning goes (the screen by default, never the step's log).
+
+    *on_child* is given the child as soon as it starts. The study driver registers it there so
+    that an interrupt in the driver's main thread can kill the child it is waiting for: this call
+    blocks in ``os.wait4`` on a worker thread, where no KeyboardInterrupt is ever delivered.
     """
     started = time.time()
     if not CAN_MEASURE:
-        rc = subprocess.call(list(argv), stdout=stdout, stderr=stderr, env=env)
-        return rc, {"wall_seconds": round(time.time() - started, 1)}
+        process = subprocess.Popen(list(argv), stdout=stdout, stderr=stderr, env=env)
+        if on_child is not None:
+            on_child(process)
+        return process.wait(), {"wall_seconds": round(time.time() - started, 1)}
 
     process = subprocess.Popen(list(argv), stdout=stdout, stderr=stderr, env=env)
+    if on_child is not None:
+        on_child(process)
     utilisation = configured_utilisation(
         threads if threads is not None else grant_from_argv(argv), step
     )

@@ -26,7 +26,7 @@ import os
 import re
 from dataclasses import dataclass
 from enum import Enum
-from typing import TYPE_CHECKING, Dict, Iterable, Iterator, List, Mapping, Optional, Sequence, Tuple
+from typing import TYPE_CHECKING, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 from .io.seqio import iter_fasta
 from .utils import FLAG_YES, flag_text, parse_flag
@@ -88,7 +88,9 @@ class ViralContig:
     virus_score: Optional[float]
     n_genes: int
     n_viral_genes: int
-    n_host_genes: int
+    #: CheckV's count of host genes, or None when CheckV did not score this sequence. None, not 0,
+    #: because a 0 reads as "no bacterial genes here" on a contig nothing measured.
+    n_host_genes: Optional[int]
     #: CheckV completeness, 0-100, or None where CheckV would not estimate one.
     completeness: Optional[float]
     completeness_confidence: str
@@ -102,6 +104,9 @@ class ViralContig:
 
     #: CheckV's own MIUViG tier for this contig, when CheckV scored it.
     checkv_tier: Optional[Tier] = None
+    #: CheckV's own gene count for this sequence, the denominator its host-gene count is over.
+    #: geNomad's `n_genes` counts the untrimmed sequence, so on a provirus the two differ.
+    checkv_gene_count: Optional[int] = None
 
     @property
     def completeness_is_reliable(self) -> bool:
@@ -118,10 +123,20 @@ class ViralContig:
 
         A high value on a viral contig usually means an untrimmed provirus or a misclassified
         chromosomal region, as GUNC detects in a prokaryotic bin.
+
+        None when CheckV did not score the sequence, since the count and the fraction then measure
+        nothing; a 0.0 there read as "no bacterial genes" beside a blank completeness.
+
+        The denominator is CheckV's own gene count where there is one, because the host-gene count
+        is over CheckV's provirus-trimmed sequence while geNomad's `n_genes` is over the whole
+        contig.
         """
-        if not self.n_genes:
+        if self.n_host_genes is None:
             return None
-        return self.n_host_genes / float(self.n_genes)
+        total = self.checkv_gene_count or self.n_genes
+        if not total:
+            return None
+        return self.n_host_genes / float(total)
 
 
 def tier_of(contig: ViralContig) -> Tier:
@@ -172,6 +187,14 @@ def _as_int(value: str, default: int = 0) -> int:
         return default
 
 
+def _as_optional_int(value: str) -> Optional[int]:
+    """The integer in *value*, or None for a cell that holds nothing (CheckV writes ``NA``)."""
+    try:
+        return int(float(value))
+    except (TypeError, ValueError):
+        return None
+
+
 def _as_float(value: str) -> Optional[float]:
     try:
         return float(value)
@@ -179,18 +202,76 @@ def _as_float(value: str) -> Optional[float]:
         return None
 
 
-def parse_genomad(path: str) -> Dict[str, Dict[str, str]]:
+#: Columns :func:`parse_genomad` reads from geNomad's ``*_virus_summary.tsv``.
+GENOMAD_VIRUS_COLUMNS: Tuple[str, ...] = (
+    "seq_name",
+    "length",
+    "topology",
+    "n_genes",
+    "n_hallmarks",
+    "virus_score",
+    "taxonomy",
+)
+
+#: Columns :func:`parse_genomad` reads from geNomad's ``*_plasmid_summary.tsv``. It has no
+#: taxonomy and scores plasmids rather than viruses, so the two summaries need separate sets.
+GENOMAD_PLASMID_COLUMNS: Tuple[str, ...] = (
+    "seq_name",
+    "length",
+    "topology",
+    "n_genes",
+    "n_hallmarks",
+    "plasmid_score",
+)
+
+#: Columns :func:`parse_checkv` reads from CheckV's ``quality_summary.tsv``.
+CHECKV_COLUMNS: Tuple[str, ...] = (
+    "contig_id",
+    "provirus",
+    "proviral_length",
+    "gene_count",
+    "host_genes",
+    "checkv_quality",
+    "completeness",
+    "completeness_method",
+    "contamination",
+)
+
+
+def _require_columns(path: str, fieldnames, columns: Sequence[str], what: str) -> None:
+    """Refuse a table that is missing any column the parser reads.
+
+    Checking one column and reading the rest with ``row.get(..., "")`` turned a renamed column
+    into an empty value on every row, which reads downstream as "this genome has none of these".
+    A tool that renames its columns between major versions has to be noticed here.
+    """
+    if fieldnames is None:
+        raise KeyError("%s is empty, so it is not %s output" % (path, what))
+    missing = [column for column in columns if column not in fieldnames]
+    if missing:
+        raise KeyError(
+            "%s does not look like %s output: no %s column(s). Found %r. A %s version that "
+            "renames its columns needs this parser updated."
+            % (path, what, ", ".join(repr(name) for name in missing), list(fieldnames), what)
+        )
+
+
+def parse_genomad(
+    path: str, columns: Sequence[str] = GENOMAD_VIRUS_COLUMNS
+) -> Dict[str, Dict[str, str]]:
     """geNomad's ``*_virus_summary.tsv``, keyed by its ``seq_name``.
 
     geNomad names a provirus ``<contig>|provirus_<start>_<end>``, so the key is not always an
     assembly contig id. :func:`merge` keeps both the geNomad name (which CheckV echoes) and the
     original contig.
+
+    *columns* is the set that must be present; pass :data:`GENOMAD_PLASMID_COLUMNS` for a plasmid
+    summary.
     """
     rows: Dict[str, Dict[str, str]] = {}
     with open(path) as fh:
         reader = csv.DictReader(fh, delimiter="\t")
-        if reader.fieldnames and "seq_name" not in reader.fieldnames:
-            raise KeyError("%s is not a geNomad virus summary (no seq_name column)" % path)
+        _require_columns(path, reader.fieldnames, columns, "geNomad")
         for row in reader:
             rows[row["seq_name"]] = row
     return rows
@@ -206,8 +287,7 @@ def parse_checkv(path: str) -> Dict[str, Dict[str, str]]:
     rows: Dict[str, Dict[str, str]] = {}
     with open(path) as fh:
         reader = csv.DictReader(fh, delimiter="\t")
-        if reader.fieldnames and "contig_id" not in reader.fieldnames:
-            raise KeyError("%s is not a CheckV quality summary (no contig_id column)" % path)
+        _require_columns(path, reader.fieldnames, CHECKV_COLUMNS, "CheckV")
         for row in reader:
             name = row["contig_id"]
             if "provirus" in row:
@@ -251,7 +331,7 @@ def merge(
                 virus_score=_as_float(grow.get("virus_score", "")),
                 n_genes=_as_int(grow.get("n_genes", "")),
                 n_viral_genes=_as_int(grow.get("n_hallmarks", "")),
-                n_host_genes=_as_int(crow.get("host_genes", "")),
+                n_host_genes=_as_optional_int(crow.get("host_genes", "")),
                 completeness=completeness,
                 completeness_confidence=parse_confidence(crow.get("completeness_method", "")),
                 contamination=_as_float(crow.get("contamination", "")),
@@ -262,6 +342,7 @@ def merge(
                 provirus=provirus == FLAG_YES,
                 trimmed_length=_as_int(crow.get("proviral_length", ""), 0) or None,
                 checkv_tier=CHECKV_TIERS.get(checkv_quality),
+                checkv_gene_count=_as_optional_int(crow.get("gene_count", "")),
             )
         )
     return out
@@ -302,7 +383,7 @@ def viral_row(contig: ViralContig) -> Dict[str, object]:
         "virus_score": "" if contig.virus_score is None else "%.4f" % contig.virus_score,
         "n_genes": contig.n_genes,
         "n_hallmark_genes": contig.n_viral_genes,
-        "n_host_genes": contig.n_host_genes,
+        "n_host_genes": "" if contig.n_host_genes is None else contig.n_host_genes,
         "host_gene_fraction": "" if fraction is None else "%.4f" % fraction,
         "completeness": "" if contig.completeness is None else "%.2f" % contig.completeness,
         "completeness_confidence": contig.completeness_confidence,
@@ -494,25 +575,6 @@ def host_link_row(link: HostLink) -> Dict[str, str]:
         "spacer_length": str(link.spacer_length),
         "orientation": "reverse" if link.reverse else "forward",
     }
-
-
-def crispr_host_links(
-    spacers: Mapping[str, Sequence[str]],
-    viral_sequences: Mapping[str, str],
-) -> Iterator[Tuple[str, str, str]]:
-    """(host genome, viral contig, spacer) for every exact spacer match in a viral sequence.
-
-    ``cctyper`` reads CRISPR arrays off the prokaryotic bins. A spacer from bin X found in vOTU Y is
-    direct evidence that X is a host of Y. Exact matching only; approximate matching of 25-40 bp
-    spacers would need a mismatch tolerance that has not been measured.
-    """
-    for host, host_spacers in spacers.items():
-        for spacer in host_spacers:
-            if len(spacer) < 20:
-                continue
-            for contig, sequence in viral_sequences.items():
-                if spacer in sequence or _reverse_complement(spacer) in sequence:
-                    yield host, contig, spacer
 
 
 _COMPLEMENT = str.maketrans("ACGTacgtNn", "TGCAtgcaNn")

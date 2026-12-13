@@ -130,6 +130,28 @@ def test_a_second_run_into_the_same_folder_succeeds(tmp_path):
     assert "binsA" in os.listdir(work) and "binsB" in os.listdir(work)
 
 
+def test_force_keeps_a_bin_set_given_from_inside_the_output(tmp_path):
+    """--force clears every bins* directory under -o, which used to delete an input living there.
+
+    A second refinement of a first run's own sets (-b OUT/work_files/binsA,...) destroyed them
+    and then stopped with "No valid bin sets were given".
+    """
+    first = _run(tmp_path, "AB")
+    inside = [os.path.join(first, "work_files", name) for name in ("binsA", "binsB")]
+    bins_before = [sorted(os.listdir(path)) for path in inside]
+    assert all(bins_before), "the first run has to leave its input sets in work_files"
+
+    argv = ["-o", first, "-t", "1", "-m", "8", "-c", "50", "-x", "10", "--skip-gunc"]
+    argv += ["-b", ",".join(inside)]
+    command.set_force(True)
+    try:
+        assert bin_refinement.main(argv) == 0
+    finally:
+        command.set_force(False)
+    assert [sorted(os.listdir(path)) for path in inside] == bins_before
+    assert _final(first)
+
+
 def test_resuming_does_not_clean_what_it_is_resuming_from(tmp_path):
     """--resume does not delete the bin sets its checkpoints skip rebuilding.
 

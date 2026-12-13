@@ -42,6 +42,7 @@ CONSTANTS block. The algorithm is in ``metawrap2.grouping``, as pure functions.
 from __future__ import annotations
 
 import argparse
+import csv
 import json
 import math
 import os
@@ -247,10 +248,27 @@ def _kmers(count: float) -> str:
 def read_sets(
     reads: Sequence[str], *, single_end: bool = False, interleaved: bool = False
 ) -> List[Tuple[str, str, str]]:
-    """``(sample, r1, r2)`` for every sample, with an empty r2 for unpaired input."""
+    """``(sample, r1, r2)`` for every sample, with an empty r2 for unpaired input.
+
+    A name used twice is an error. Sample names come from file names, so two cohorts of libraries
+    sharing accession basenames (``runA/S1_1.fastq`` and ``runB/S1_1.fastq``) both become ``S1``,
+    and one group's membership then stands for two read sets in ``groups.tsv``. ``commands.run``
+    refuses a repeated sample name in a sheet for the same reason.
+    """
     if single_end or interleaved:
-        return [(name, path, "") for name, path in collect_reads(list(reads))]
-    return [(name, r1, r2) for name, r1, r2 in collect_read_pairs(list(reads))]
+        sets = [(name, path, "") for name, path in collect_reads(list(reads))]
+    else:
+        sets = [(name, r1, r2) for name, r1, r2 in collect_read_pairs(list(reads))]
+    seen: Dict[str, str] = {}
+    for name, r1, _r2 in sets:
+        if name in seen:
+            raise ValueError(
+                "two read sets are both called %r (%s and %s). Sample names come from the file "
+                "names and have to be distinct, because each one is grouped and assembled once; "
+                "rename or symlink one of them." % (name, seen[name], r1)
+            )
+        seen[name] = r1
+    return sets
 
 
 def write_sketch_manifest(sets: Sequence[Tuple[str, str, str]], path: str) -> None:
@@ -259,10 +277,15 @@ def write_sketch_manifest(sets: Sequence[Tuple[str, str, str]], path: str) -> No
     One row per sample, both mates on it, so manysketch merges the pair into one signature. A
     sample whose mate is missing would otherwise be sketched as if it were paired and silently
     lose half its k-mers, so ``read_sets`` resolves the pairing first.
+
+    Written with ``csv.writer``: a read file under a directory with a comma in its name
+    (``/data/run,2/S1_1.fastq``) made four extra fields when the rows were interpolated by hand,
+    and manysketch either failed to parse it or sketched ``/data/run`` as the read path.
     """
     with open(path, "w", newline="") as fh:
-        fh.write("name,read1,read2\n")
-        fh.writelines("%s,%s,%s\n" % (name, r1, r2) for name, r1, r2 in sets)
+        writer = csv.writer(fh, lineterminator="\n")
+        writer.writerow(["name", "read1", "read2"])
+        writer.writerows(sets)
 
 
 def kmer_ceiling(
@@ -388,8 +411,27 @@ def record(
     *,
     budget_kmers: Optional[float],
     budget_source: str,
+    iterations: int = ANNEAL_ITERATIONS,
 ) -> Dict[str, object]:
-    """The provenance record: the objective, the grouper, every parameter and the chosen k."""
+    """The provenance record: the objective, the grouper, every parameter and the chosen k.
+
+    ``anneal_iterations`` is the count the run passed to :func:`choose_groups`, and is left out
+    for the groupers that do not anneal. ``benchmark.scoring`` reads this file as a grouping arm's
+    provenance, so a parameter that was not used must not appear in it.
+    """
+    parameters: Dict[str, object] = {
+        "ksize": args.ksize,
+        "scaled": matrix.scaled,
+        "min_abund": MIN_ABUND,
+        "t_low": args.t_low,
+        "t_pool": args.t_pool,
+        "requested_groups": args.groups,
+        "max_group_kmers_ceiling": None if budget_kmers is None else int(budget_kmers),
+        "ceiling_from": budget_source,
+        "seed": args.seed,
+    }
+    if args.grouper == "anneal":
+        parameters["anneal_iterations"] = iterations
     return {
         "grouper": args.grouper,
         "search": partition.search,
@@ -400,26 +442,60 @@ def record(
         "groups": len(partition.groups),
         "group_sizes": [len(g) for g in _grouping.canonical(partition.groups)],
         "samples": matrix.n_samples,
-        "parameters": {
-            "ksize": args.ksize,
-            "scaled": matrix.scaled,
-            "min_abund": MIN_ABUND,
-            "t_low": args.t_low,
-            "t_pool": args.t_pool,
-            "requested_groups": args.groups,
-            "max_group_kmers_ceiling": None if budget_kmers is None else int(budget_kmers),
-            "ceiling_from": budget_source,
-            "anneal_iterations": ANNEAL_ITERATIONS,
-            "seed": args.seed,
-        },
+        "parameters": parameters,
     }
+
+
+def stage_parameters(
+    args: argparse.Namespace,
+    samples: Sequence[str],
+    *,
+    budget_kmers: Optional[float],
+    given: Optional[Dict[str, str]] = None,
+) -> Dict[str, object]:
+    """What the chosen partition depends on, as the grouping stage's checkpoint parameters.
+
+    A ``--resume`` reuses ``groups.tsv`` only when these match the ones its marker recorded.
+    Without them the marker said only that the stage had finished once, so a re-run at another
+    ``--grouper``, ``-k``, memory ceiling or threshold kept the earlier partition while
+    ``grouping.json`` and the run's own record claimed the new settings, and every later step
+    assembled the groups the first run chose.
+
+    The ceiling is here as its k-mer figure rather than as ``-m``, because that is the number the
+    search enforces and it is the same whichever of the two set it. Threads are left out, as
+    resource grants are left out of every resume key. ``--groups-from`` is here as the table it
+    holds rather than as its path, so an edited table counts as a change too.
+
+    The keys mirror :func:`record`'s ``parameters``, which is the same question asked of a run that
+    has finished; a setting added to one belongs in the other.
+    """
+    parameters: Dict[str, object] = {
+        "grouper": args.grouper,
+        "samples": list(samples),
+        "ksize": args.ksize,
+        "scaled": SCALED,
+        "min_abund": MIN_ABUND,
+        "t_low": args.t_low,
+        "t_pool": args.t_pool,
+        "requested_groups": args.groups,
+        "max_group_kmers_ceiling": None if budget_kmers is None else int(budget_kmers),
+        "seed": args.seed,
+        "given": None if given is None else sorted(given.items()),
+    }
+    if args.grouper == "anneal":
+        parameters["anneal_iterations"] = ANNEAL_ITERATIONS
+    return parameters
 
 
 # --- the orchestration --------------------------------------------------------------------
 
 
-def _load_given(path: Optional[str], samples: Sequence[str]) -> Optional[List[List[int]]]:
-    """Read a ``sample<TAB>group`` table into index groups, checking it covers the cohort."""
+def _load_given(path: Optional[str], samples: Sequence[str]) -> Optional[Dict[str, str]]:
+    """Read a ``sample<TAB>group`` table, checking it covers the cohort.
+
+    The labels are returned as well as being turned into index groups by the caller, so the
+    partition is written back out under the names the user gave it.
+    """
     if not path:
         return None
     try:
@@ -433,7 +509,7 @@ def _load_given(path: Optional[str], samples: Sequence[str]) -> Optional[List[Li
             "exactly one group, because every sample is assembled exactly once."
             % (path, len(missing), len(samples), ", ".join(missing[:5]))
         )
-    return _grouping.groups_from_labels(labels, samples)
+    return labels
 
 
 def main(argv: List[str]) -> int:
@@ -460,6 +536,11 @@ def main(argv: List[str]) -> int:
             "-k/--groups is %d but there are only %d sample(s). Choose a k of at most %d."
             % (args.groups, len(sets), len(sets))
         )
+    samples = [name for name, _r1, _r2 in sets]
+    # Read here and not in the grouping stage for two reasons: the stage's checkpoint is
+    # fingerprinted with the table it was handed, and a table that does not cover the cohort is
+    # worth refusing before an hour of sketching rather than after it.
+    given_labels = _load_given(args.groups_from, samples)
     validate_inputs(
         "group_samples",
         [(check_fastq, path, "reads") for path in args.reads],
@@ -552,10 +633,16 @@ def main(argv: List[str]) -> int:
             )
             announcement("SAMPLE GROUPING FINISHED SUCCESSFULLY!!!")
             return 0
-        if not ckpt.todo("group"):
+        parameters = stage_parameters(args, samples, budget_kmers=budget_kmers, given=given_labels)
+        if not ckpt.todo("group", params=parameters):
             comm("skipping the grouping (already done; --resume): %s" % groups_table)
             announcement("SAMPLE GROUPING FINISHED SUCCESSFULLY!!!")
             return 0
+        if ckpt.changed_parameters("group"):
+            comm(
+                "the settings that decide the partition changed since %s was written, so the "
+                "groups are chosen again" % groups_table
+            )
 
         announcement("CHOOSING THE GROUPS")
         try:
@@ -573,11 +660,20 @@ def main(argv: List[str]) -> int:
                 "A --resume reuses them, so if --ksize changed since they were built, re-run with "
                 "--force to sketch again." % (exc, sketches)
             )
-        if matrix.n_samples != len(sets):
+        if sorted(matrix.samples) != sorted(samples):
+            # Compared by name, not by count: a --resume given a different cohort of the same size
+            # reuses the sketches, and the partition would then be written under the names of the
+            # cohort that was sketched.
             error(
-                "sketched %d sample(s) but %d read set(s) were given, so some sample has no "
-                "sketch and would be left out of every group. Check %s."
-                % (matrix.n_samples, len(sets), manifest)
+                "sketched %d sample(s) (%s) but %d read set(s) were given (%s), so a sample has "
+                "no sketch and would be left out of every group. Check %s; --force sketches again."
+                % (
+                    matrix.n_samples,
+                    ", ".join(sorted(matrix.samples)[:5]),
+                    len(sets),
+                    ", ".join(sorted(samples)[:5]),
+                    manifest,
+                )
             )
         if not matrix.n_hashes:
             error(
@@ -599,7 +695,7 @@ def main(argv: List[str]) -> int:
 
         th = _grouping.Thresholds(t_low=args.t_low, t_pool=args.t_pool)
         distance = _grouping.distance_matrix(_grouping.read_pairwise(pairwise), matrix.samples)
-        given = _load_given(args.groups_from, matrix.samples)
+        given = _grouping.groups_from_labels(given_labels, matrix.samples) if given_labels else None
         try:
             partition = choose_groups(
                 matrix,
@@ -645,8 +741,21 @@ def main(argv: List[str]) -> int:
                     over + "Nothing could be moved out of it at %d group(s). Raise "
                     "--max-group-kmers (or -m), or ask for more groups with -k." % len(sizes)
                 )
+        if args.groups is not None and args.grouper not in ("budget", "none"):
+            # -k's help offers a ceil(n/k) cap per group, which the searches apply to the moves
+            # they make and not to the seed they start from, so a lopsided seed can keep a group
+            # over it. Say so rather than letting the comparability claim stand unchecked.
+            cap = math.ceil(matrix.n_samples / args.groups)
+            if max(sizes) > cap:
+                warning(
+                    "the largest group holds %d sample(s), above the %d (ceil(%d/%d)) that -k %d "
+                    "offers. The search starts from a clustering cut, which can already be over "
+                    "the cap, and moving samples out of it would lower the objective. Treat the "
+                    "partition as unbalanced when comparing it with a balanced one at the same k."
+                    % (max(sizes), cap, matrix.n_samples, args.groups, args.groups)
+                )
 
-        _grouping.write_groups(groups_table, partition.groups, matrix.samples)
+        _grouping.write_groups(groups_table, partition.groups, matrix.samples, given_labels)
         _grouping.write_stats(
             os.path.join(args.output, STATS_TABLE),
             _grouping.stats_rows(
@@ -654,6 +763,7 @@ def main(argv: List[str]) -> int:
                 partition.groups,
                 th,
                 budget_hashes=None if budget_kmers is None else budget_kmers / matrix.scaled,
+                given=given_labels,
             ),
         )
         with open(os.path.join(args.output, RECORD_FILE), "w") as fh:

@@ -442,3 +442,96 @@ def test_a_genome_named_only_by_a_study_wide_table_has_a_blank_sample(tmp_path):
     extra = [row for row in table.rows if row[1] == "derep_1"]
     assert len(extra) == 1
     assert extra[0][0] == M.BLANK
+
+
+def test_a_blank_header_cell_does_not_shift_the_sample_columns(tmp_path):
+    """Each sample is read from the column it was found at, not from its place in the name list.
+
+    A blank header cell was dropped from the sample list and then the body was indexed by that
+    list's positions, so every later sample took the value of the column to its left. The consumer
+    is the report, so the symptom was a wrong abundance number in the PDF with nothing saying so.
+    """
+    table = tmp_path / "bin_abundance_table.tsv"
+    table.write_text(
+        "Genomic bins\tsampleA\t\tsampleB\n" "bin.1\t1.0\t99.0\t2.0\n" "bin.2\t3.0\t99.0\t4.0\n"
+    )
+    samples, values = M.read_abundance(str(table))
+    assert samples == ["sampleA", "sampleB"]
+    assert values["bin.1"] == {"sampleA": "1.0", "sampleB": "2.0"}
+    assert values["bin.2"] == {"sampleA": "3.0", "sampleB": "4.0"}
+
+
+def test_a_table_with_no_blank_header_cells_is_unchanged(tmp_path):
+    table = tmp_path / "bin_abundance_table.tsv"
+    table.write_text("Genomic bins\ts1\ts2\n" "bin.1\t1.0\t2.0\n")
+    samples, values = M.read_abundance(str(table))
+    assert samples == ["s1", "s2"]
+    assert values["bin.1"] == {"s1": "1.0", "s2": "2.0"}
+
+
+def test_a_row_that_stops_short_reads_blank_rather_than_raising(tmp_path):
+    table = tmp_path / "bin_abundance_table.tsv"
+    table.write_text("Genomic bins\ts1\ts2\n" "bin.1\t1.0\n")
+    _samples, values = M.read_abundance(str(table))
+    assert values["bin.1"] == {"s1": "1.0", "s2": M.BLANK}
+
+
+# ── bin_taxonomy.tsv arrives in two alphabets ────────────────────────────────────────────────
+
+
+def _taxonomy(tmp_path, text):
+    path = Path(tmp_path) / "bin_taxonomy.tsv"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text)
+    return str(path)
+
+
+def test_a_gtdbtk_lineage_is_read_in_the_same_alphabet_as_a_taxator_one(tmp_path):
+    """classify_bins has two classifiers and they write the same column two ways.
+
+    GTDB-Tk writes seven prefixed ranks under a user_genome header, taxator-tk bare NCBI names
+    against bin.1.fa style names. Both have to end up meaning the same thing.
+    """
+    gtdb = _taxonomy(
+        tmp_path / "a",
+        "user_genome\tclassification\n"
+        "bin.1\td__Bacteria;p__Bacillota;c__Clostridia;o__Eubacteriales;"
+        "f__Oscillospiraceae;g__Faecalibacterium;s__Faecalibacterium prausnitzii\n",
+    )
+    assert M.read_taxonomy(gtdb) == {
+        "bin.1": (
+            "Bacteria;Bacillota;Clostridia;Eubacteriales;Oscillospiraceae;"
+            "Faecalibacterium;Faecalibacterium prausnitzii"
+        )
+    }
+    taxator = _taxonomy(tmp_path / "b", "bin.1.fa\tBacteria;Bacillota;Clostridia;Eubacteriales\n")
+    assert M.read_taxonomy(taxator) == {"bin.1": "Bacteria;Bacillota;Clostridia;Eubacteriales"}
+
+
+def test_a_rank_gtdbtk_could_not_place_is_dropped_and_not_written_as_a_bare_prefix(tmp_path):
+    """``g__`` with nothing after it is GTDB-Tk saying "not placed", not a genus."""
+    path = _taxonomy(
+        tmp_path,
+        "bin.2\td__Bacteria;p__Bacteroidota;c__Bacteroidia;o__Bacteroidales;"
+        "f__Tannerellaceae;g__;s__\n",
+    )
+    assert M.read_taxonomy(path) == {
+        "bin.2": "Bacteria;Bacteroidota;Bacteroidia;Bacteroidales;Tannerellaceae"
+    }
+
+
+def test_a_gtdbtk_row_placed_at_no_rank_at_all_is_blank(tmp_path):
+    path = _taxonomy(tmp_path, "bin.3\td__;p__;c__;o__;f__;g__;s__\n")
+    assert M.read_taxonomy(path) == {"bin.3": M.BLANK}
+
+
+def test_a_bin_with_no_lineage_stays_blank_in_either_alphabet(tmp_path):
+    assert M.read_taxonomy(_taxonomy(tmp_path / "a", "bin.4\t\n")) == {"bin.4": M.BLANK}
+    assert M.read_taxonomy(_taxonomy(tmp_path / "b", "bin.5\n")) == {"bin.5": M.BLANK}
+
+
+def test_a_bare_name_lineage_is_left_exactly_as_the_classifier_wrote_it(tmp_path):
+    """Only a prefixed lineage is rewritten, so an NCBI name holding __ is not mangled."""
+    assert M.gtdb_lineage("Bacillota;Clostridia") is None
+    path = _taxonomy(tmp_path, "bin.6\tCandidatus Saccharibacteria;TM7x\n")
+    assert M.read_taxonomy(path) == {"bin.6": "Candidatus Saccharibacteria;TM7x"}

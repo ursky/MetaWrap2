@@ -80,3 +80,34 @@ def test_extraction_keeps_only_the_members_the_registry_asks_for(tmp_path):
     assert members == 1
     assert os.path.isfile(into / "a" / "keep.txt")
     assert not os.path.exists(tmp_path / "escaped.txt")
+
+
+def test_a_comparison_cannot_rank_on_a_metric_no_scorer_produces(tmp_path):
+    """A declared metric nothing emits is refused at load time.
+
+    `benchmark score` prints a metric only when it found rows for it, so a metric no scorer
+    produces leaves the comparison's question unanswered with nothing in the output saying so. The
+    assembler comparison declared ``gold_recall_bp`` this way for as long as it existed.
+    """
+    import pytest
+
+    path = tmp_path / "configurations.toml"
+    path.write_text(
+        "schema = 1\n\n"
+        "[assembler]\n"
+        'module = "assembly"\n'
+        'metrics = ["assembly_n50", "gold_recall_bp"]\n\n'
+        "[[assembler.variants]]\n"
+        'name = "megahit"\n'
+        "default = true\n\n"
+        "[[assembler.variants]]\n"
+        'name = "metaspades"\n'
+    )
+    with pytest.raises(registry.RegistryError) as caught:
+        registry.load_configurations(str(path))
+    assert "gold_recall_bp" in str(caught.value)
+    assert "assembly_n50" in str(caught.value), "the message lists the metrics that do exist"
+
+    good = path.read_text().replace(', "gold_recall_bp"', "")
+    path.write_text(good)
+    assert registry.load_configurations(str(path))["assembler"].metrics == ("assembly_n50",)

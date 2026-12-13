@@ -58,6 +58,17 @@ def test_a_run_with_only_empty_sets_finishes_with_an_empty_final_set(tmp_path):
     assert header == ["\t".join(bin_refinement._checkm.STATS_HEADER)]
 
 
+def test_a_set_of_zero_byte_bin_files_is_reported_rather_than_dividing_by_zero(tmp_path, capsys):
+    """`drop_empty_bin_sets` only looks for .fa* names, so empty files reach the size filter."""
+    touched = tmp_path / "touched"
+    touched.mkdir()
+    for i in range(2):
+        (touched / ("bin.%d.fa" % i)).write_text("")
+    assert bin_refinement._copy_bins(str(touched), str(tmp_path / "binsA")) == 0
+    text = unbanner("".join(capsys.readouterr()))
+    assert "below the 50kb floor" in text and "% of the set's sequence" not in text
+
+
 def test_nothing_changes_when_every_set_has_bins(tmp_path, capsys):
     sets = [_bin_set(tmp_path / name, 1) for name in ("a", "b", "c")]
     assert bin_refinement.drop_empty_bin_sets(sets) == sets

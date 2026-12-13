@@ -266,7 +266,7 @@ def prepare_reads(
                 say("  (dry run) would split interleaved reads for %s" % sample)
             else:
                 say("  splitting interleaved reads for %s" % sample)
-                _reads.deinterleave(path, r1, r2)
+                _split_once(path, r1, r2)
             pairs.append((sample, r1, r2))
         return pairs
 
@@ -279,13 +279,44 @@ def prepare_reads(
     return sorted(triples, key=lambda triple: triple[0])
 
 
+#: Suffix of a file being written, removed by a rename once it is complete. A split or a
+#: concatenation killed halfway (OOM, Ctrl-C, pre-emption) otherwise leaves a truncated file under
+#: its final name, which the "already done" tests accept and every variant is then measured on.
+PARTIAL_SUFFIX = ".part"
+
+
+def _split_once(source: str, r1: str, r2: str) -> None:
+    """Deinterleave *source* into *r1* and *r2*, which appear only once both are complete.
+
+    The mate files are written beside their final names and renamed after, so an interrupted split
+    leaves no file that the next run reads as a finished one.
+    """
+    partial = (r1 + PARTIAL_SUFFIX, r2 + PARTIAL_SUFFIX)
+    try:
+        _reads.deinterleave(source, partial[0], partial[1])
+    except BaseException:
+        for leftover in partial:
+            try:
+                os.remove(leftover)
+            except OSError:
+                pass
+        raise
+    for temporary, final in zip(partial, (r1, r2)):
+        os.replace(temporary, final)
+
+
 def _sample_label(path: str) -> str:
     """A stable sample label from a CAMI2-style path.
 
     The published directories are timestamp-prefixed (``2017.12.04_18.45.54_sample_0``) with a
     different timestamp per sample, so the label is taken from the ``sample_N`` part.
+
+    Components are read from the file outwards, so the nearest one wins. Reading from the root
+    instead let any ancestor directory decide the label: under ``--data
+    /mnt/scratch/sample_2024/cami2_gi`` every read file resolved to ``sample_2024``, which collapsed
+    the dataset to one sample for ``--max-samples`` and ``--sample``.
     """
-    for part in os.path.abspath(path).split(os.sep):
+    for part in reversed(os.path.abspath(path).split(os.sep)):
         if "sample_" in part:
             tail = part.split("sample_", 1)[1]
             digits = "".join(c for c in tail if c.isdigit())
@@ -633,8 +664,20 @@ def publish_external_bins(variant: Variant, out_dir: str) -> str:
             )
         shutil.rmtree(published)
     os.makedirs(published)
+    linked: Dict[str, str] = {}
     for path in bins:
-        link = os.path.join(published, bin_label(os.path.basename(path)) + BIN_EXTENSION)
+        name = bin_label(os.path.basename(path)) + BIN_EXTENSION
+        if name in linked:
+            # bin_label drops the extension, so bin.1.fa and bin.1.fasta publish under one name.
+            # Raised as a RunnerError so run_comparison records the arm and carries on, as it does
+            # for the rest of this function's refusals.
+            raise RunnerError(
+                "Two of %s's bins publish under the same name %r:\n  %s\n  %s\n"
+                "Give the arm's bins distinct names, or point 'bins' at a directory with one "
+                "file per bin." % (published, name, linked[name], path)
+            )
+        linked[name] = path
+        link = os.path.join(published, name)
         # Relative, so the published set still resolves after the work directory is moved or
         # copied.
         os.symlink(os.path.relpath(path, published), link)
@@ -878,10 +921,22 @@ def prepare_coassembly(
             continue
         say("  concatenating %d file(s) into %s" % (len(group), os.path.basename(target)))
         os.makedirs(os.path.dirname(os.path.abspath(target)), exist_ok=True)
-        with open(target, "wb") as out:
-            for src in group:
-                with open(src, "rb") as fh:
-                    shutil.copyfileobj(fh, out, length=8 << 20)
+        # Written beside the target and renamed, so an interrupted concatenation cannot satisfy
+        # _is_current on the next run. A half-written file is non-empty and newer than its sources,
+        # which is all that test asks for.
+        partial = target + PARTIAL_SUFFIX
+        try:
+            with open(partial, "wb") as out:
+                for src in group:
+                    with open(src, "rb") as fh:
+                        shutil.copyfileobj(fh, out, length=8 << 20)
+        except BaseException:
+            try:
+                os.remove(partial)
+            except OSError:
+                pass
+            raise
+        os.replace(partial, target)
     return Inputs(
         pairs=[("coassembly", dest[0], dest[1])],
         assembly=inputs.assembly,

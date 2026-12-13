@@ -11,6 +11,10 @@ filter. `--aligner` picks it from the registry `binning` and `blobology` use
 (`metawrap2.aligners`). The default here is bwa, not the registry's minimap2; see
 `HYBRID_ALIGNER`.
 
+`--filter-reads` thins the pair before assembling it, with the filter in
+:mod:`metawrap2.readfilter`. It is off by default here and the assemblers are the only consumers of
+the filtered pair; `metawrap2 filter_reads` runs the same filter on its own reads.
+
 `--keep-graph` puts each assembler's assembly graph at a fixed, named path in the output
 directory, for plasmid-aware or graph-aware binners. Without it the graphs stay inside the
 assemblers' own directories under different names, and MEGAHIT writes none. It is off by default
@@ -25,17 +29,18 @@ from __future__ import annotations
 
 import argparse
 import csv
-import json
 import os
 import re
 import shutil
 from typing import Dict, List, Optional
 
+from .. import cleanup as _cleanup
 from .. import limits as _limits
 from .. import longreads as _long
+from .. import readfilter as _readfilter
 from ..aligners import ALIGNERS, INDEX_SUFFIXES, index_path, with_index_batch
 from ..cliformat import make_parser
-from ..config import MODULE_ENVS, OPTIONAL_ENVS, conda_env_exists, load_settings
+from ..config import MODULE_ENVS, load_settings
 from ..constants import TSV_SUFFIX
 from ..limits import human
 from ..pyrun import PY
@@ -55,8 +60,8 @@ from ._common import (
     expect_produced,
     fill_command,
     finish_run,
+    force,
     fs_move,
-    fs_remove,
     listdir,
     make_checkpoint,
     memory_arg,
@@ -90,24 +95,12 @@ EXTRACT_UNMAPPED = (
     "set -o pipefail; {align}"
     " | " + PY + " -m metawrap2.scripts.sam_to_fastq --unmapped - > {fastq}"
 )
-#: Optional k-mer depth filter, off unless --filter-reads is given. It thins reads whose k-mers
-#: the group already covers, so a co-assembly holds fewer distinct k-mers and fits in less memory;
-#: 26_read_filtering of the benchmark set measures what it costs and buys. Two properties decide
-#: how it is wired here. It is a co-assembly-aware filter, so every sample of the group goes in one
-#: invocation with one --in per pair rather than per sample. And the filtered reads are for the
+#: Where the filtered pair is written, under the output directory. The filtered reads are for the
 #: assembler only: `coverage` must still align the raw reads, because thinning flattens the depth
-#: signal a binner separates genomes by, so this module rewrites the reads it hands the assembler
-#: and leaves the paths it recorded for the run untouched.
-FILTER_READS = (
-    "mw2norm {inputs} --out-1 {o1} --out-2 {o2} --k {k} --target {target}"
-    " --per-sample-cap {cap} --threads {threads} --memory-gb {mem} --stats {stats}"
-)
-#: The filter's own default sketch size, used only when this run has no memory budget to pass on.
-FILTER_DEFAULT_MEMORY_GB = 16.0
-#: `mw2norm` is on no conda channel, so it lives in its own env, built by `install-env norm` from
-#: the source vendored at `src/metawrap2/mw2norm/`. The module reaches it the way it reaches every
-#: other tool rather than requiring it on PATH.
-FILTER_ENV = OPTIONAL_ENVS["mw2norm"]
+#: signal a binner separates genomes by, so this module rewrites the reads it hands the assemblers
+#: and leaves the paths it recorded for the run untouched. The command, the options and the
+#: environment are in :mod:`metawrap2.readfilter`, shared with the `filter_reads` module.
+FILTERED_READS_DIR = "filtered_reads"
 MEGAHIT_LEFTOVERS = "megahit -r {reads} -o {out} -t {threads} -m {mem} --tmp-dir {tmp}"
 MEGAHIT_PAIRED = "megahit -1 {r1} -2 {r2} -o {out} --tmp-dir {tmp} -t {threads} -m {mem}"
 #: ``--continue`` resumes from MEGAHIT's own checkpoints, and is added only when the output
@@ -132,7 +125,7 @@ MEGAHIT_CONTIG2FASTG = "megahit_toolkit contig2fastg {k} {contigs}"
 QUAST = "quast -t {threads} -o {out} -m {quast_min} {assembly}"
 # ─── CONSTANTS ───────────────────────────────────────────────────────────────────────────
 MIN_CONTIG_LEN = 1000  # -l default; contigs shorter than this are dropped
-METASPADES_KEEP_LEN = 1500  # scaffolds kept for the leftover-read remapping step
+METASPADES_KEEP_LEN = 1500  # floor for the scaffolds the leftover reads are remapped against
 QUAST_MIN_CONTIG = 500  # QUAST -m; ignore contigs shorter than this in the report
 MEGAHIT_MEM_BYTES = 1_000_000_000  # MEGAHIT -m takes bytes, so memory_gb * this
 # --aligner default. Differs from aligners.DEFAULT_ALIGNER (minimap2) because this stage reads only
@@ -159,9 +152,8 @@ HYBRID_ALIGNER = "bwa"
 # --keep-haplotypes is not passed: it keeps strain variants as separate contigs, which binning puts
 # in the same bin and CheckM2 counts as contamination.
 FLYE = "flye {flag} {reads} --meta --out-dir {out} --threads {threads}"
-#: Number of Flye polishing rounds. Flye's default of one is kept; extra rounds cost time and
-#: converge quickly.
-FLYE_ITERATIONS = 1
+# Flye's default of one polishing round is kept, so the FLYE template passes no --iterations.
+# A constant naming the number used to sit here as if it were a knob, and nothing read it.
 # --keep-graph: the graph each assembler writes, and the name it is kept under.
 #
 # From metaSPAdes, assembly_graph_with_scaffolds.gfa: GFA with scaffold paths is what graph-aware
@@ -182,6 +174,24 @@ KEPT_GRAPHS: Dict[str, str] = {
 }
 #: ``k<k>.contigs.fa`` in MEGAHIT's intermediates, the files the FASTG is built from.
 MEGAHIT_K_CONTIGS = re.compile(r"^k(\d+)\.contigs\.fa$")
+# --cleanup: what an assembly leaves behind that nothing reads once final_assembly.fasta exists.
+#
+# metaSPAdes keeps `corrected/` (its error-corrected copy of the input reads) and one working
+# directory per k after a successful run; `before_rr.fasta` is the assembly before repeat
+# resolution and `long_scaffolds.fasta` the filtered reference the hybrid path remaps against.
+# MEGAHIT keeps `intermediate_contigs/`, the per-k contigs its final assembly came from. metaFlye
+# keeps its numbered stage directories. The hybrid path writes the reads metaSPAdes could not place
+# as an uncompressed FASTQ, and --filter-reads writes the thinned pair the assemblers read.
+#
+# Left alone: final_assembly.fasta, each assembler's own assembly (scaffolds.fasta,
+# final.contigs.fa, flye's assembly.fasta), the assembly graphs (so --resume --keep-graph can still
+# take them), the QUAST report and every log.
+SPADES_SPENT_DIRS = ("corrected", "tmp", "misc")
+SPADES_SPENT_FILES = ("long_scaffolds.fasta", "before_rr.fasta", "unused_by_metaspades.fastq")
+#: metaSPAdes' per-k working directories, ``K21``/``K33``/``K55``.
+SPADES_K_DIR = re.compile(r"^K\d+$")
+#: metaFlye's numbered stage directories, ``00-assembly`` through ``40-polishing``.
+FLYE_STAGE_DIR = re.compile(r"^\d\d-")
 # ───────────────────────────────────────────────────────────────────────────────────────────
 
 
@@ -260,122 +270,135 @@ def _parse_args(argv: List[str]) -> argparse.Namespace:
     )
     p.add_argument(
         "--filter-reads",
+        dest="filter_reads",
         action="store_true",
-        help="thin reads whose k-mers the group already covers before assembling, with mw2norm. "
-        "Off by default, and needs mw2norm on PATH: it is not in any MetaWrap2 environment. "
-        "The assembler sees the filtered reads and nothing else does, so a later `coverage` "
-        "aligns the raw reads and the binners keep the depth signal thinning would flatten. "
-        "On six cohorts it removed 59%% to 80%% of read pairs, cut peak assembly memory by 54%% "
-        "to 81%% and assembly wall clock by 29%% to 54%%, and recovered as many clean MAGs as "
-        "assembling every read. It is off by default because those cohorts were 1 to 20 samples "
-        "and one 18-sample group lost 16.7 of 118 clean MAGs",
+        help="thin reads whose k-mers the group already covers before assembling, with mw2norm "
+        "(`metawrap2 install-env norm` builds it; `metawrap2 filter_reads` runs the same filter on "
+        "its own). The assemblers see the filtered reads and nothing else does, so a later "
+        "`coverage` aligns the raw reads and the binners keep the depth signal thinning would "
+        "flatten. On six cohorts it removed 59%% to 80%% of read pairs, cut peak assembly memory "
+        "by 54%% to 81%% and assembly wall clock by 29%% to 54%%, and recovered as many clean MAGs "
+        "as assembling every read. Off by default on this module, because those cohorts were 1 to "
+        "20 samples and one 18-sample group lost 16.7 of 118 clean MAGs",
     )
     p.add_argument(
-        "--filter-target",
-        type=float,
-        default=20.0,
-        help="coverage the filter thins towards (default 20)",
+        "--no-filter-reads",
+        dest="filter_reads",
+        action="store_false",
+        help="assemble every read, the default here. It also turns the filter off for the "
+        "assembly step of a `run` or `cohort` study (`[modules] assembly` in the sample sheet)",
     )
-    p.add_argument(
-        "--filter-k",
-        type=int,
-        default=20,
-        help="k-mer length the filter counts on, at most 32 (default 20)",
-    )
-    p.add_argument(
-        "--filter-per-sample-cap",
-        type=float,
-        default=2.0,
-        help="cap one sample at this multiple of the group's median kept pairs; 0 disables "
-        "(default 2)",
-    )
-    p.add_argument(
-        "--filter-memory",
-        type=float,
-        help="sketch size for the filter in GB (default: this run's memory budget)",
+    p.set_defaults(filter_reads=False)
+    _readfilter.add_filter_args(p)
+    _cleanup.add_cleanup_arg(
+        p,
+        "the assemblers' intermediate files (metaSPAdes' per-k directories and its corrected "
+        "reads, MEGAHIT's intermediate_contigs, metaFlye's stage directories, the hybrid path's "
+        "unused_by_metaspades.fastq, and the thinned pair --filter-reads wrote)",
+        kept="Each assembler's own assembly, the assembly graphs and every log are kept.",
     )
     p.add_argument("--config", help="path to metawrap2.toml")
     return p.parse_args(argv)
 
 
-def _filter_reads(args, env, out_dir, settings):
-    """Thin the reads the assembler will see, leaving the recorded input paths alone.
+def cleanup_targets(out_dir: str, megahit_out: str, spades_out: str, flye_out: str) -> List[str]:
+    """What ``--cleanup`` removes from an assembly run.
 
-    One invocation per co-assembly group, because the decision is group-wide: a read is dropped
-    when the group already covers its k-mers, which cannot be decided a sample at a time. The
-    filtered pair is written under the output directory and the caller points the assemblers at
-    it; nothing else in the pipeline sees it, so `coverage` aligns the raw reads and the binners
-    keep the differential-coverage signal thinning would flatten.
-
-    Returns the filtered (R1, R2) paths.
+    Every path is inside *out_dir*, and none of them is a declared input or output of any step in
+    the study driver's plan: `metawrap2.commands.run` declares an assembly step's reads as its
+    inputs and ``final_assembly.fasta`` as its output, and no step declares anything under
+    ``metaspades/``, ``megahit/``, ``flye/`` or ``filtered_reads/``. The paths that do not exist
+    for a given run are dropped by the cleaner.
     """
-    ensure_dir(out_dir)
-    # The filter runs before the assembler, so a missing binary here would otherwise surface as a
-    # command-not-found that reads like a broken module. Named instead, with the command that
-    # fixes it.
-    if not dry_run() and not conda_env_exists(FILTER_ENV) and shutil.which("mw2norm") is None:
-        error(
-            "--filter-reads needs mw2norm, which is not installed. Run "
-            "`metawrap2 install-env norm` to build it, then re-run. Dropping --filter-reads "
-            "assembles every read instead."
-        )
-    out_1 = os.path.join(out_dir, "filtered_1.fastq.gz")
-    out_2 = os.path.join(out_dir, "filtered_2.fastq.gz")
-    stats = os.path.join(out_dir, "filter_stats.json")
-    announcement("FILTERING READS BEFORE ASSEMBLY")
-    comm(
-        "thinning reads whose k-mers the group already covers, at k=%d towards %gx"
-        % (args.filter_k, args.filter_target)
+    targets = [
+        os.path.join(out_dir, FILTERED_READS_DIR),
+        os.path.join(out_dir, "unused_by_metaspades.fastq"),
+        os.path.join(megahit_out, MEGAHIT_INTERMEDIATES),
+    ]
+    targets += [os.path.join(spades_out, name) for name in SPADES_SPENT_DIRS]
+    targets += [os.path.join(spades_out, name) for name in SPADES_SPENT_FILES]
+    # The hybrid path removes this index itself once its FASTQ is written; a run killed in between
+    # leaves it, and a minimap2 .mmi is larger than the scaffolds it indexes.
+    targets += [
+        os.path.join(spades_out, "long_scaffolds.fasta" + suffix) for suffix in INDEX_SUFFIXES
+    ]
+    targets += [
+        os.path.join(spades_out, name) for name in listdir(spades_out) if SPADES_K_DIR.match(name)
+    ]
+    targets += [
+        os.path.join(flye_out, name) for name in listdir(flye_out) if FLYE_STAGE_DIR.match(name)
+    ]
+    return targets
+
+
+def _cleanup_run(args, ckpt, user_reads: List[str], megahit_out, spades_out, flye_out) -> None:
+    """Remove this assembly's intermediates, after its results are written (``--cleanup``).
+
+    *user_reads* are the paths the command line named, not ``args.reads_1``/``args.reads_2``: a
+    ``--filter-reads`` run has replaced those with the filtered pair inside the output directory,
+    which is a target rather than something to protect.
+
+    The filter stage's marker is cleared with its output, as `binning` clears its alignment stages
+    with the BAMs, so a later ``--resume`` filters again instead of handing an assembler a pair
+    that is no longer there.
+    """
+    announcement("REMOVING THE ASSEMBLY'S INTERMEDIATE FILES")
+    filtered = os.path.join(args.output, FILTERED_READS_DIR)
+    had_filtered = os.path.isdir(filtered)
+    cleaner = _cleanup.Cleaner(args.output, keep=user_reads)
+    cleaner.remove(
+        cleanup_targets(args.output, megahit_out, spades_out, flye_out),
+        "the assemblers' intermediate files",
     )
-    comm("the assembler reads the filtered pair; coverage and binning keep the raw reads")
-    # The filter's sketch is sized from this run's memory budget unless asked for separately. The
-    # budget is resolved before any step runs; the fallback is for a caller that skipped that, and
-    # it is the tool's own default rather than a guess of ours.
-    budget = args.filter_memory or getattr(args, "memory", None)
-    memory = float(budget) if budget else FILTER_DEFAULT_MEMORY_GB
-    run(
-        fill_command(
-            FILTER_READS,
-            inputs="--in %s,%s" % (args.reads_1, args.reads_2),
-            o1=out_1,
-            o2=out_2,
-            k=args.filter_k,
-            target=args.filter_target,
-            cap=args.filter_per_sample_cap,
-            threads=args.threads or 1,
-            mem=memory,
-            stats=stats,
-        ),
-        env=FILTER_ENV if conda_env_exists(FILTER_ENV) else env,
+    if had_filtered and not os.path.isdir(filtered):
+        ckpt.clear("filter_reads")
+
+
+def _filter_reads(args, env, out_dir, settings):
+    """Thin the reads the assemblers will see, leaving the recorded input paths alone.
+
+    The pair is written under the output directory and the caller points the assemblers at it;
+    nothing else in the pipeline sees it, so `coverage` aligns the raw reads and the binners keep
+    the differential-coverage signal thinning would flatten.
+
+    Returns the filtered (R1, R2) paths. The filter itself is in :mod:`metawrap2.readfilter`; this
+    passes it one pair, since one `assembly` run assembles one pair however many samples went into
+    it.
+    """
+    announcement("FILTERING READS BEFORE ASSEMBLY")
+    comm("the assemblers read the filtered pair; coverage and binning keep the raw reads")
+    out_1, out_2 = _readfilter.filter_pairs(
+        [(args.reads_1, args.reads_2)],
+        out_dir,
+        k=args.filter_k,
+        target=args.filter_target,
+        per_sample_cap=args.filter_per_sample_cap,
+        threads=args.threads,
+        memory=_readfilter.memory_gb(args),
+        env=_readfilter.env_for_filter(env),
+        asked_by="--filter-reads",
+        hint="%s assembles every read instead." % _readfilter.OFF_FLAG,
     )
     if not dry_run():
-        kept = _filter_summary(stats)
+        kept = _readfilter.kept_share(os.path.join(out_dir, _readfilter.STATS))
         if kept is not None:
             comm("kept %s of the read pairs" % kept)
     return out_1, out_2
-
-
-def _filter_summary(stats_path):
-    """`pairs_kept / pairs_in` as a percentage string, or None if the report is unreadable.
-
-    A missing or malformed report is not a failure of the filter: the reads are written before the
-    report is, so the run goes on and the log simply says nothing about how much came out.
-    """
-    try:
-        with open(stats_path) as handle:
-            report = json.load(handle)
-        total, kept = float(report["pairs_in"]), float(report["pairs_kept"])
-    except (OSError, ValueError, KeyError, TypeError, ZeroDivisionError):
-        return None
-    if total <= 0:
-        return None
-    return "%.1f%%" % (100.0 * kept / total)
 
 
 def _run_metaspades(args, env, spades_out, settings):
     announcement("ASSEMBLING WITH METASPADES")
     comm("Using reads %s and %s for assembly," % (args.reads_1, args.reads_2))
     tmp = scratch_dir(settings, args.output, "metaspades")
+    # `--force` asks for the assembly to be made again, so a leftover log must not send metaSPAdes
+    # into restart mode: it would reproduce the previous assembly, with whatever reads and
+    # parameters that run used, and report success. The same leftover log is why this cannot key on
+    # the directory alone. MEGAHIT's equivalent guard is `megahit_restart` above.
+    if force() and os.path.isdir(spades_out) and not dry_run():
+        comm(
+            "--force: clearing %s so metaspades assembles again rather than restarting" % spades_out
+        )
+        shutil.rmtree(spades_out, ignore_errors=True)
     if not dry_run() and os.path.isfile(os.path.join(spades_out, "spades.log")):
         run(
             fill_command(
@@ -405,18 +428,31 @@ def _run_metaspades(args, env, spades_out, settings):
     shutil.rmtree(tmp, ignore_errors=True)
 
 
+def metaspades_keep_len(min_len):
+    """Length floor for the metaSPAdes scaffolds a hybrid run keeps.
+
+    The same set is used twice: as the reference the leftover reads are remapped against, and as
+    the metaSPAdes half of the combined assembly. The two used to disagree with each other, so a
+    `-l 2000` hybrid run shipped metaSPAdes scaffolds of 1500 bp in `final_assembly.fasta` while
+    the MEGAHIT half honoured 2000. Taking the larger of the two keeps the user's cutoff and keeps
+    the remapping reference at the 1.5 kb the recruitment step was measured at.
+    """
+    return max(int(min_len), METASPADES_KEEP_LEN)
+
+
 def _extract_unmapped(args, env, spades_out):
     """Keep long metaSPAdes scaffolds, then pull out reads that do not map back to them."""
     announcement("SORTING OUT UNASSEMBLED READS")
     scaffolds = os.path.join(spades_out, "scaffolds.fasta")
     long_scaffolds = os.path.join(spades_out, "long_scaffolds.fasta")
+    keep_len = metaspades_keep_len(args.min_len)
     if not dry_run():
         with open(long_scaffolds, "w") as out:
-            rm_short_contigs.remove_short_contigs(METASPADES_KEEP_LEN, scaffolds, out)
+            rm_short_contigs.remove_short_contigs(keep_len, scaffolds, out)
         if not os.path.getsize(long_scaffolds):
             error(
-                "metaSPAdes produced no contigs over 1.5kb, so the rest of the pipeline cannot "
-                "run. Exiting."
+                "metaSPAdes produced no contigs over %d bp, so the rest of the pipeline cannot "
+                "run. Exiting." % keep_len
             )
 
     aligner = ALIGNERS[args.aligner]
@@ -560,6 +596,32 @@ def megahit_resumable(out_dir: str) -> bool:
     return True
 
 
+def megahit_restart(command, megahit_out):
+    """*command* with ``--continue`` when *megahit_out* can be resumed, clearing it when it cannot.
+
+    MEGAHIT refuses to start on a non-empty output directory, so an interrupted attempt is a
+    permanent failure unless it is either resumed or cleared. Both MEGAHIT calls go through this:
+    the leftover assembly of a hybrid run used to have neither, so a hybrid run killed during
+    MEGAHIT could not be resumed and the user had to delete `OUT/megahit` by hand.
+    """
+    if megahit_resumable(megahit_out):
+        comm("megahit resumes from its own checkpoints in %s" % megahit_out)
+        return command + MEGAHIT_CONTINUE
+    if os.path.isdir(megahit_out) and not dry_run():
+        # Not resumable and no finished assembly: continue mode would read the interrupted
+        # attempt's checkpoints and exit on its missing per-k contigs, and would do so again on
+        # every later attempt. The directory is MetaWrap2's own output, so it is cleared and
+        # the assembly starts over rather than failing forever.
+        comm(
+            "clearing %s: it holds an interrupted megahit attempt that continue mode cannot "
+            "resume, so the assembly starts over" % megahit_out
+        )
+        # rmtree, not fs_remove: fs_remove only unlinks files, so the directory the whole guard
+        # exists to clear survived it and MEGAHIT refused to start on it anyway.
+        shutil.rmtree(megahit_out, ignore_errors=True)
+    return command
+
+
 def _run_megahit(args, env, megahit_out, spades_out, hybrid, settings):
     announcement("ASSEMBLING READS WITH MEGAHIT")
     tmp = scratch_dir(settings, args.output, "megahit")
@@ -567,9 +629,13 @@ def _run_megahit(args, env, megahit_out, spades_out, hybrid, settings):
     if hybrid:
         unused_fastq = os.path.join(args.output, "unused_by_metaspades.fastq")
         comm("assembling %s with megahit" % unused_fastq)
+        command = megahit_restart(
+            with_assembler_args(MEGAHIT_LEFTOVERS, getattr(args, "megahit_args", None)),
+            megahit_out,
+        )
         run(
             fill_command(
-                with_assembler_args(MEGAHIT_LEFTOVERS, getattr(args, "megahit_args", None)),
+                command,
                 reads=unused_fastq,
                 out=megahit_out,
                 threads=args.threads,
@@ -583,20 +649,9 @@ def _run_megahit(args, env, megahit_out, spades_out, hybrid, settings):
     else:
         comm("assembling %s and %s with megahit" % (args.reads_1, args.reads_2))
         warn_if_memory_unavailable(args.memory)
-        command = with_assembler_args(MEGAHIT_PAIRED, getattr(args, "megahit_args", None))
-        if megahit_resumable(megahit_out):
-            command += MEGAHIT_CONTINUE
-            comm("megahit resumes from its own checkpoints in %s" % megahit_out)
-        elif os.path.isdir(megahit_out) and not dry_run():
-            # Not resumable and no finished assembly: continue mode would read the interrupted
-            # attempt's checkpoints and exit on its missing per-k contigs, and would do so again on
-            # every later attempt. The directory is MetaWrap2's own output, so it is cleared and
-            # the assembly starts over rather than failing forever.
-            comm(
-                "clearing %s: it holds an interrupted megahit attempt that continue mode cannot "
-                "resume, so the assembly starts over" % megahit_out
-            )
-            fs_remove(megahit_out)
+        command = megahit_restart(
+            with_assembler_args(MEGAHIT_PAIRED, getattr(args, "megahit_args", None)), megahit_out
+        )
         run(
             fill_command(
                 command,
@@ -673,8 +728,6 @@ def _run_flye(args, env, flye_out, settings):
         "metaFlye produced no assembly. Its own log is %s/flye.log" % flye_out,
     )
     comm(_long.LONG_READ_CAVEAT)
-    if args.reads_1:
-        comm(_long.HYBRID_CAVEAT)
 
 
 def _link_or_copy(src: str, dest: str) -> None:
@@ -849,7 +902,15 @@ def _format_assembly(
                 os.path.join(megahit_out, "final.contigs.fa"), args.min_len, out
             )
         combined = os.path.join(args.output, "combined_assembly.fasta")
-        shutil.copyfile(os.path.join(spades_out, "long_scaffolds.fasta"), combined)
+        # Filtered again rather than copied, so the stated ">= -l" contract holds for the
+        # metaSPAdes half whatever cutoff long_scaffolds.fasta was written at (a resumed run can
+        # carry one from an earlier -l).
+        with open(combined, "w") as out:
+            rm_short_contigs.remove_short_contigs(
+                metaspades_keep_len(args.min_len),
+                os.path.join(spades_out, "long_scaffolds.fasta"),
+                out,
+            )
         with open(combined, "a") as out, open(long_contigs) as inp:
             shutil.copyfileobj(inp, out)
         with open(final_assembly, "w") as out:
@@ -862,7 +923,7 @@ def _format_assembly(
                 args.min_len, os.path.join(spades_out, "scaffolds.fasta"), out
             )
         if not os.path.getsize(final_assembly):
-            error("metaspades failed to produce long contigs (>500bp). Exiting.")
+            error("metaspades failed to produce contigs over %d bp. Exiting." % args.min_len)
     elif do_megahit:
         comm("Reads were assembled with megahit. Formatting and sorting the assembly...")
         with open(final_assembly, "w") as out:
@@ -897,8 +958,16 @@ def main(argv: List[str]) -> int:
     absolutize_paths(args)
     if not args.long_reads and not (args.reads_1 and args.reads_2):
         error(
-            "nothing to assemble: pass -1/-2 for short reads, -L for long reads, or both. A "
+            "nothing to assemble: pass -1/-2 for short reads, or -L for long reads. A "
             "short-read assembly needs both mates"
+        )
+    # Decidable from argv, and the refusal used to come from the format stage instead, after
+    # metaFlye and MEGAHIT had each run to completion (77 CPU-hours for one MEGAHIT co-assembly).
+    if args.long_reads and args.reads_1:
+        error(
+            "long and short reads cannot be assembled together in one run: a merged metagenome "
+            "assembly cannot tell a duplicate contig from a new one. Assemble them in separate "
+            "runs, with -1/-2 or with -L, and bin each assembly"
         )
     # The filter counts k-mers over a paired short-read set and writes a pair back. A long-read
     # run has no pair to thin, and without this the command was built with the unset mate paths.
@@ -924,13 +993,10 @@ def main(argv: List[str]) -> int:
         args.output,
     )
     env = env_for("assembly", settings)
-    rec = start_run(
-        "assembly",
-        args,
-        env,
-        settings,
-        inputs=[p for p in [args.reads_1, args.reads_2, *(args.long_reads or [])] if p],
-    )
+    # Kept before the read filter rewrites args.reads_1/args.reads_2, so --cleanup knows which
+    # paths are the user's and which are this run's own copies.
+    user_reads = [p for p in [args.reads_1, args.reads_2, *(args.long_reads or [])] if p]
+    rec = start_run("assembly", args, env, settings, inputs=list(user_reads))
 
     ckpt = make_checkpoint(args.output)
     try:
@@ -946,14 +1012,17 @@ def main(argv: List[str]) -> int:
         # Before any assembler, and only when asked for: the filtered pair replaces the one the
         # assemblers are given. `rec` keeps the raw paths, which is what a later `coverage` reads.
         if args.filter_reads:
-            filtered = os.path.join(args.output, "filtered_reads")
-            if ckpt.todo("filter_reads"):
+            filtered = os.path.join(args.output, FILTERED_READS_DIR)
+            # The stage records what the filtered pair depends on, so a --resume at a different
+            # --filter-k or --filter-target filters again instead of assembling the earlier pair.
+            filter_params = _readfilter.stage_parameters([(args.reads_1, args.reads_2)], args)
+            if ckpt.todo("filter_reads", params=filter_params):
                 args.reads_1, args.reads_2 = _filter_reads(args, env, filtered, settings)
                 ckpt.done("filter_reads")
             else:
                 comm("skipping the read filter (already done; --resume)")
-                args.reads_1 = os.path.join(filtered, "filtered_1.fastq.gz")
-                args.reads_2 = os.path.join(filtered, "filtered_2.fastq.gz")
+                args.reads_1 = os.path.join(filtered, _readfilter.OUT_1)
+                args.reads_2 = os.path.join(filtered, _readfilter.OUT_2)
 
         if do_flye and ckpt.todo("flye"):
             _run_flye(args, env, flye_out, settings)
@@ -1014,6 +1083,12 @@ def main(argv: List[str]) -> int:
             ckpt.done("quast")
         else:
             comm("skipping QUAST report (already done; --resume)")
+
+        # Last, so the assembly, its report and any kept graph are already on disk. It also runs
+        # on a --resume that skipped every stage, as --keep-graph does, so --cleanup can be added
+        # to a finished assembly.
+        if args.cleanup:
+            _cleanup_run(args, ckpt, user_reads, megahit_out, spades_out, flye_out)
 
         announcement("ASSEMBLY PIPELINE COMPLETED SUCCESSFULLY!!!")
     finally:

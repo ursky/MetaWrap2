@@ -11,7 +11,9 @@ Layout: one JSON file per scorer configuration under ``[settings] score_cache_di
 ``~/.metawrap2/score_cache``), named ``<scorer>.<hash of the configuration>.json``. It holds the
 configuration and, for each bin, the six scored columns of a ``.stats.tsv`` row (completeness
 through size), keyed by a hash of the bin's sequences (:func:`content_identity`). The per-run cache
-keys on contig names, which identify a contig within one assembly but not across assemblies.
+(:func:`metawrap2.checkm.bin_identity`) hashes each contig's name with its sequence, so it also
+keeps apart bins from different assemblies that reuse contig names. The shared key leaves the names
+out, which matches the same sequences renamed by another assembler.
 
 The configuration (:func:`scorer_configuration`) is the scorer (``checkm2``, ``checkm1_reduced``
 or ``checkm1``), the scorer's conda package version read from its environment's ``conda-meta``,

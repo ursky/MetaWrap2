@@ -1,10 +1,29 @@
-"""plot_binning_results draws a figure when one bin set has no bins, instead of raising NameError."""
+"""plot_binning_results draws a figure for the bin sets that break its label layout.
+
+bin_refinement runs this without ``check=False``, so anything raised here fails the step after the
+binning itself has succeeded.
+"""
 
 import os
 import subprocess
 import sys
 
 from metawrap2.checkm import STATS_HEADER
+
+#: The script does its work at import time from ``sys.argv``, so its helpers cannot be imported
+#: and the two claims about its label layout are checked against the source instead.
+SOURCE = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+    "src",
+    "metawrap2",
+    "scripts",
+    "plot_binning_results.py",
+)
+
+
+def _source():
+    with open(SOURCE) as fh:
+        return fh.read()
 
 
 def _stats(path, rows):
@@ -17,17 +36,59 @@ def _stats(path, rows):
     return str(path)
 
 
-def test_an_empty_bin_set_does_not_stop_the_plot(tmp_path):
-    # The empty set comes first, so no x_pos is left over from an earlier set.
-    empty = _stats(tmp_path / "binsA.stats.tsv", [])
-    full = _stats(tmp_path / "binsB.stats.tsv", [(95, 1), (80, 3), (72, 8)])
+def _plot(tmp_path, comp, cont, stats):
     env = dict(os.environ, MPLBACKEND="Agg")
-    result = subprocess.run(
-        [sys.executable, "-m", "metawrap2.scripts.plot_binning_results", "70", "10", empty, full],
+    return subprocess.run(
+        [sys.executable, "-m", "metawrap2.scripts.plot_binning_results", comp, cont, *stats],
         cwd=tmp_path,
         env=env,
         capture_output=True,
         text=True,
         check=False,
     )
+
+
+def test_an_empty_bin_set_does_not_stop_the_plot(tmp_path):
+    # The empty set comes first, so no x_pos is left over from an earlier set.
+    empty = _stats(tmp_path / "binsA.stats.tsv", [])
+    full = _stats(tmp_path / "binsB.stats.tsv", [(95, 1), (80, 3), (72, 8)])
+    result = _plot(tmp_path, "70", "10", [empty, full])
     assert result.returncode == 0, result.stderr[-2000:]
+
+
+def test_no_stats_files_at_all_does_not_stop_the_plot(tmp_path):
+    """Every bin set empty means no .stats.tsv is written, and the label spacing divided by zero."""
+    result = _plot(tmp_path, "70", "10", [])
+    assert result.returncode == 0, result.stderr[-2000:]
+    assert os.path.isfile(tmp_path / "binning_results.png")
+
+
+def test_the_labels_of_six_bin_sets_do_not_land_on_one_line(tmp_path):
+    """Two integer floor divisions gave 0 at the thresholds a three-binner run uses.
+
+    The legacy combination plan builds six bin sets plus the refined one, and -c 90 / -x 10 then
+    stacked every label on the top of the completion panel and the bottom of the contamination one.
+    """
+    source = _source()
+    assert "// N // 2" not in source
+    assert "_label_step(" in source
+    stats = [_stats(tmp_path / ("bins%d.stats.tsv" % i), [(95, 1), (92, 2)]) for i in range(6)]
+    result = _plot(tmp_path, "90", "10", stats)
+    assert result.returncode == 0, result.stderr[-2000:]
+
+
+def test_the_contamination_axis_is_not_labelled_as_logarithmic():
+    """set_yscale("log") is commented out, so a "log scale" label misread every value."""
+    source = _source()
+    assert 'plt.ylabel("Estimated bin contamination", fontsize=16)' in source
+    assert "# ax.set_yscale('log')" in source
+
+
+def test_the_progress_line_names_only_the_figure_it_writes(tmp_path):
+    """An EPS was announced and never saved, so a user went looking for a file that is not there."""
+    full = _stats(tmp_path / "binsB.stats.tsv", [(95, 1), (80, 3)])
+    result = _plot(tmp_path, "70", "10", [full])
+    assert result.returncode == 0, result.stderr[-2000:]
+    assert ".eps" not in result.stdout
+    assert os.path.isfile(tmp_path / "binning_results.png")
+    assert not os.path.isfile(tmp_path / "binning_results.eps")

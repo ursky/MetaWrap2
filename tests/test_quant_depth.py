@@ -8,6 +8,9 @@ alignment and uses the binner's scale.
 
 from __future__ import annotations
 
+import gzip
+import os
+
 import pytest
 
 from metawrap2.modules import quant_bins
@@ -45,7 +48,7 @@ def _setup(tmp_path, bins):
 def _read(path):
     import pandas as pd
 
-    return pd.read_csv(path, sep="\t").set_index("bin")
+    return pd.read_csv(path, sep="\t").set_index("Genomic bins")
 
 
 def test_abundance_is_length_weighted_not_a_plain_average(tmp_path):
@@ -60,8 +63,39 @@ def test_abundance_is_length_weighted_not_a_plain_average(tmp_path):
     row = _read(table).loc["binA"]
     assert row["s1"] == pytest.approx((10 * 1000 + 6 * 3000) / 4000)  # 7.0
     assert row["s1"] != pytest.approx(8.0), "that would be the unweighted mean"
-    assert row["length"] == 4000 and row["contigs"] == 2
     # Every sample column is carried through, the variance columns are not.
     cols = set(_read(table).columns)
-    assert {"s1", "s2", "s1-median", "s2-median"} <= cols
+    assert {"s1", "s2"} <= cols
     assert not any(c.endswith("-var") for c in cols) and "totalAvgDepth" not in cols
+
+
+def test_the_table_is_bins_by_samples_and_nothing_else(tmp_path):
+    """Every reader takes the header's remaining cells as the sample list.
+
+    This quantifier used to put bin length and contig count first and a ``<sample>-median``
+    column after each sample, so magtable, quantify_function, pathways and the abundance scorer
+    read a genome length in base pairs as the first sample's abundance.
+    """
+    args, table = _setup(tmp_path, {"binA": ["c1", "c2"], "binB": ["c3"]})
+    quant_bins._quantify_depth(args, [], table, None, None)
+    with open(table) as fh:
+        header = fh.readline().rstrip("\n").split("\t")
+    assert header == ["Genomic bins", "s1", "s2"]
+
+
+def test_the_length_and_the_median_go_to_a_table_of_their_own(tmp_path):
+    args, table = _setup(tmp_path, {"binA": ["c1", "c2"]})
+    quant_bins._quantify_depth(args, [], table, None, None)
+    detail = _read(os.path.join(args.output, "bin_depth_details.tsv")).loc["binA"]
+    assert detail["length"] == 4000 and detail["contigs"] == 2
+    assert detail["s1-median"] == pytest.approx(8.0)  # median of 10 and 6, not the weighted mean
+
+
+def test_a_gzipped_bin_keys_the_same_way_as_in_the_other_quantifiers(tmp_path):
+    """bin_label, so a table from `depth` and one from salmon name the same bin alike."""
+    args, table = _setup(tmp_path, {"binA": ["c1"]})
+    gzipped = os.path.join(args.bins, "binB.fa.gz")
+    with gzip.open(gzipped, "wt") as fh:
+        fh.write(">c3\n%s\n" % ("ACGT" * 10))
+    quant_bins._quantify_depth(args, [], table, None, None)
+    assert set(_read(table).index) == {"binA", "binB"}

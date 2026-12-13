@@ -108,10 +108,67 @@ def test_an_unreadable_trusted_cell_stops_the_crispr_parse(tmp_path):
 def test_an_unreadable_provirus_cell_stops_the_checkv_parse(tmp_path):
     """CheckV writes Yes/No; a cell outside the vocabulary is refused, not read as "not one"."""
     table = tmp_path / "quality_summary.tsv"
-    columns = "contig_id\tprovirus\tproviral_length\tcheckv_quality\n"
-    table.write_text(columns + "c1\tYes\t3000\tHigh-quality\n")
+    columns = "\t".join(viruses.CHECKV_COLUMNS) + "\n"
+    table.write_text(columns + "c1\tYes\t3000\t12\t0\tHigh-quality\t95.0\tAAI-based\t0.0\n")
     assert viruses.parse_checkv(str(table))["c1"]["provirus"] == "yes"
 
-    table.write_text(columns + "c1\tpartial\t3000\tHigh-quality\n")
+    table.write_text(columns + "c1\tpartial\t3000\t12\t0\tHigh-quality\t95.0\tAAI-based\t0.0\n")
     with pytest.raises(TableValueError):
         viruses.parse_checkv(str(table))
+
+
+# ── a sequence CheckV did not score ───────────────────────────────────────────────────────────
+
+
+def test_a_sequence_checkv_did_not_score_has_no_host_gene_fraction():
+    """host_gene_fraction is blank, not 0.0000, when CheckV failed or was skipped.
+
+    The field is the chimerism signal, so a 0 on an unmeasured contig reads as "no bacterial
+    genes, not chimeric" beside a blank completeness that gives the reader no reason to doubt it.
+    """
+    unscored = viruses.merge("assembly", viruses.parse_genomad(GENOMAD), {})
+    assert unscored
+    for contig in unscored:
+        assert contig.n_host_genes is None
+        assert contig.host_gene_fraction is None
+        assert viruses.viral_row(contig)["host_gene_fraction"] == ""
+        assert viruses.viral_row(contig)["n_host_genes"] == ""
+
+
+def test_the_host_gene_fraction_is_over_checkvs_own_gene_count(merged):
+    """The host-gene count and its denominator both come from CheckV.
+
+    CheckV counts host genes over its provirus-trimmed sequence while geNomad's `n_genes` is over
+    the whole contig, so mixing them overstated the fraction on proviruses.
+    """
+    scored = [c for c in merged if c.n_host_genes is not None]
+    assert scored
+    for contig in scored:
+        assert contig.checkv_gene_count is not None
+        assert contig.host_gene_fraction == contig.n_host_genes / contig.checkv_gene_count
+
+
+def test_a_summary_missing_a_column_this_parser_reads_is_refused(tmp_path):
+    """A renamed geNomad or CheckV column is an error, not an empty value on every row.
+
+    Checking one column and reading the rest with row.get turned a schema change into a table of
+    rows with no score, no taxonomy and no host genes.
+    """
+    summary = tmp_path / "virus_summary.tsv"
+    columns = [c for c in viruses.GENOMAD_VIRUS_COLUMNS if c != "virus_score"]
+    summary.write_text("\t".join(columns) + "\n")
+    with pytest.raises(KeyError) as caught:
+        viruses.parse_genomad(str(summary))
+    assert "virus_score" in str(caught.value) and "geNomad" in str(caught.value)
+
+    # A plasmid summary has no taxonomy or virus score, so it is checked against its own set.
+    plasmid = tmp_path / "plasmid_summary.tsv"
+    plasmid.write_text(
+        "\t".join(viruses.GENOMAD_PLASMID_COLUMNS) + "\np1\t900\tlinear\t3\t0\t0.9\n"
+    )
+    assert list(viruses.parse_genomad(str(plasmid), viruses.GENOMAD_PLASMID_COLUMNS)) == ["p1"]
+
+    empty = tmp_path / "empty.tsv"
+    empty.write_text("")
+    with pytest.raises(KeyError):
+        viruses.parse_genomad(str(empty))

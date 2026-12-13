@@ -78,3 +78,28 @@ def test_the_representative_column_accepts_a_spelling_and_refuses_a_token(tmp_pa
     unreadable.write_text(header + "cluster_0001\tbin_001\tmaybe\n")
     with pytest.raises(TableValueError):
         pan.read_clusters(str(unreadable))
+
+
+def test_a_group_with_no_persistent_partition_is_still_flagged_suspect():
+    """A group PPanGGOLiN wrote no persistent.txt for is the worst case, not the cleanest.
+
+    parse_partitions only adds a key for a partition file that exists, and suspect_groups
+    defaulted the persistent share to 100%, so such a group was reported as 100% outside the
+    persistent partition and got no warning.
+    """
+    summary = pan.PangenomeSummary(
+        group="cluster_0027",
+        genomes=3,
+        families={pan.SHELL: 4000, pan.CLOUD: 3361},
+        mean_genes=3214.0,
+        reliable=False,
+    )
+    assert summary.openness == 100.0
+    assert pan.suspect_groups([summary]) == [summary]
+
+    # A group with nothing partitioned at all has no share to judge, so it is not flagged.
+    nothing = pan.PangenomeSummary(
+        group="empty", genomes=0, families={}, mean_genes=None, reliable=False
+    )
+    assert nothing.openness is None
+    assert pan.suspect_groups([nothing]) == []

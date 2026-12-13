@@ -19,6 +19,10 @@ from .utils import TableValueError
 # module name -> (import path, one-line description shown in help)
 MODULES = {
     "read_qc": ("metawrap2.modules.read_qc", "Read QC (trimming and host/contaminant removal)"),
+    "filter_reads": (
+        "metawrap2.modules.filter_reads",
+        "Thin reads whose k-mers are already covered, before an assembly",
+    ),
     "assembly": ("metawrap2.modules.assembly", "Metagenomic assembly (metaSPAdes or MEGAHIT)"),
     "kraken2": ("metawrap2.modules.kraken2", "Taxonomy profiling of reads/contigs with KRAKEN2"),
     "blobology": ("metawrap2.modules.blobology", "GC-vs-abundance blobplots of contigs and bins"),
@@ -169,9 +173,18 @@ RETIRED = {
 }
 
 
-def _retirement_notice(argv: List[str]) -> Optional[str]:
-    """The explanation for the first retired name in *argv*, if there is one."""
+def _retirement_notice(argv: List[str], flags_only: bool = False) -> Optional[str]:
+    """The explanation for the first retired name in *argv*, if there is one.
+
+    With *flags_only*, only tokens that look like options are considered. The retired module
+    names are checked against the subcommand alone: scanning a module's whole argument list for
+    them refused every command that mentioned one as a value or a positional, so
+    ``metawrap2 status kraken``, ``metawrap2 assembly -o kraken`` and any sample sheet or study
+    directory named ``kraken`` exited 2 with a note about KRAKEN1.
+    """
     for token in argv:
+        if flags_only and not token.startswith("-"):
+            continue
         if token in RETIRED:
             return "%s: %s" % (token, RETIRED[token])
     return None
@@ -214,7 +227,9 @@ def git_revision() -> Optional[str]:
 
 
 def version_string() -> str:
-    """What `metawrap2 -v` prints: ``MetaWrap2 2.1.2``, plus the commit in a checkout.
+    """What `metawrap2 -v` prints: ``MetaWrap2 <version>``, plus the commit in a checkout.
+
+    The version is not written out here, so this does not go stale with each release.
 
     Formatted to be pasted into a bug report as is.
     """
@@ -412,13 +427,6 @@ def _tool_error_message(exc: ToolError) -> str:
 
 def main(argv: Optional[List[str]] = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
-    if not argv or argv[0] in ("-h", "--help"):
-        print(help_message())
-        return 0
-    if argv[0] in ("-v", "--version"):
-        print(version_string())
-        return 0
-
     from .limits import LimitsError
 
     try:
@@ -427,8 +435,14 @@ def main(argv: Optional[List[str]] = None) -> int:
         # Report a bad budget flag before any module starts.
         print("\n%s\n" % exc, file=sys.stderr)
         return 2
-    if not argv:
+    # Checked after the global flags are stripped, because the help text says they come before
+    # the module name: `metawrap2 --dry-run --help` and `metawrap2 --max-threads 4 -v` used to
+    # reach the module lookup and print "Unknown module '--help'" with exit code 1.
+    if not argv or argv[0] in ("-h", "--help"):
         print(help_message())
+        return 0
+    if argv[0] in ("-v", "--version"):
+        print(version_string())
         return 0
     name, rest = argv[0], argv[1:]
     entry = MODULES.get(name) or UTILITIES.get(name)
@@ -441,7 +455,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 1
 
     # Explain retired flags here, before the module's parser rejects them as unrecognised.
-    notice = _retirement_notice(rest)
+    notice = _retirement_notice(rest, flags_only=True)
     if notice:
         print("\n%s\n" % notice, file=sys.stderr)
         return 2

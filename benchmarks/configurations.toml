@@ -47,7 +47,10 @@ one for the other."""
 [assembler]
 module = "assembly"
 question = "Which assembler should `metawrap2 assembly` reach for when not told?"
-metrics = ["assembly_n50", "assembly_total_bp", "gold_recall_bp"]
+# Contiguity and assembled length only. Recall against the gold assembly (how much of the truth
+# the assembler recovered) would answer more, but no scorer here produces it, and a metric nothing
+# emits is silently never ranked.
+metrics = ["assembly_n50", "assembly_total_bp"]
 
 [[assembler.variants]]
 name = "metaspades"

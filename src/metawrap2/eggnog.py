@@ -190,7 +190,9 @@ def _check_header(line: str, path: str) -> Tuple[str, ...]:
     On a mismatch (an eggNOG-mapper version whose columns differ from 2.1.13's), the error lists
     the missing and unexpected columns.
     """
-    found = tuple(line.lstrip(COMMENT).rstrip("\n").split("\t"))
+    # "\r\n" as well as "\n": a CRLF file left a trailing "\r" on the last column name, so the
+    # whole file was rejected as not eggNOG-mapper output.
+    found = tuple(line.lstrip(COMMENT).rstrip("\r\n").split("\t"))
     expected = ANNOTATION_COLUMNS
     if found == expected or found == expected + (MD5_COLUMN,):
         return found
@@ -228,9 +230,16 @@ def parse_annotations(path: str, genome: str) -> List[EggnogRow]:
                     "%s has data rows before any %s%s header line"
                     % (path, COMMENT, ANNOTATION_COLUMNS[0])
                 )
-            fields = line.rstrip("\n").split("\t")
+            fields = line.rstrip("\r\n").split("\t")
             if len(fields) < len(ANNOTATION_COLUMNS):
-                continue
+                # The header already pinned the column count, so a short row means a truncated
+                # file (a killed emapper, a full disk). Skipping it gave the genome a partial
+                # annotation table reported as complete.
+                raise AnnotationFormatError(
+                    "%s has a row with %d of %d columns, so the file is truncated. Delete it and "
+                    "run eggNOG-mapper again.\n  %.120s"
+                    % (path, len(fields), len(ANNOTATION_COLUMNS), line.rstrip("\r\n"))
+                )
             cell = dict(zip(columns, fields))
             rows.append(
                 EggnogRow(

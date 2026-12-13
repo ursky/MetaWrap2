@@ -87,6 +87,18 @@ ABUNDANCE_HEATMAP = "bin_abundance_heatmap.png"
 #: reference run).
 WHEELS_PER_PAGE = 2
 
+#: Distinct values listed per breakdown on a module-summary page. The rest are summed into one
+#: line, so the listed counts add up to the row count above them.
+BREAKDOWN_VALUES = 12
+
+#: Written at the top of a module's output directory while the run is unfinished and removed when
+#: it completes, so its presence says the run stopped early. Named here as well as in
+#: :mod:`metawrap2.modules._common`, which writes it; a test holds the two names together.
+INCOMPLETE_MARKER = "RUN_INCOMPLETE"
+
+#: Prefix of the line in that marker that says why the run stopped.
+_REASON_PREFIX = "Reason:"
+
 #: Printed on the "what was not run" page, so a missing page is not read as a negative result.
 ABSENCE_NOTE = (
     "A module listed here produced no output under the directories this report was built from, "
@@ -176,7 +188,9 @@ def _relative(path: str, run_dirs: Sequence[str]) -> str:
     target = os.path.abspath(path)
     for root in run_dirs:
         root = os.path.abspath(root)
-        if target == root or target.startswith(root + os.sep):
+        if target == root:
+            return os.path.basename(root)
+        if target.startswith(root + os.sep):
             return os.path.join(os.path.basename(root), os.path.relpath(target, root))
     return path
 
@@ -230,23 +244,30 @@ def _fastqc_total(report_dir: str) -> Optional[int]:
 
     Summed over mates, not taken from R1 alone; the page footer says so.
 
+    One count per mate. FastQC writes ``X_fastqc.html`` and ``X_fastqc.zip``, and unpacking the zip
+    in place (the way to read its per-module tables) leaves ``X_fastqc.html`` and ``X_fastqc/``
+    side by side, which counted that mate twice. Both are keyed on the mate's stem and the first
+    one found wins.
+
     Returns None, not 0, when no report states a count, so a parse failure is not shown as zero
     reads.
     """
     if not os.path.isdir(report_dir):
         return None
-    total: Optional[int] = None
+    per_mate: Dict[str, int] = {}
     for name in sorted(os.listdir(report_dir)):
         path = os.path.join(report_dir, name)
-        count: Optional[int] = None
         if name.endswith("_fastqc.html") and os.path.isfile(path):
-            count = _search(TOTAL_SEQUENCES_HTML, path)
+            stem, count = name[: -len(".html")], _search(TOTAL_SEQUENCES_HTML, path)
         elif name.endswith("_fastqc") and os.path.isdir(path):
             data = os.path.join(path, "fastqc_data.txt")
+            stem = name
             count = _search(TOTAL_SEQUENCES_TEXT, data) if os.path.isfile(data) else None
+        else:
+            continue
         if count is not None:
-            total = count if total is None else total + count
-    return total
+            per_mate.setdefault(stem, count)
+    return sum(per_mate.values()) if per_mate else None
 
 
 def _fastp_totals(path: str) -> Tuple[Optional[int], Optional[int]]:
@@ -288,9 +309,16 @@ def assembly_stats(run_dirs: Sequence[str]) -> List[Tuple[str, Dict[str, str]]]:
 
     Read from ``QUAST_out/report.tsv`` (written by ``assembly``), not measured from the FASTA, so
     the page matches QUAST's report.
+
+    The name is the directory the report was found in, relative to the run directory given. QUAST
+    names its column after the input FASTA's basename and every MetaWrap2 assembly is written as
+    ``final_assembly.fasta``, so a grouped study's rows were all labelled ``final_assembly`` with
+    no column saying which group each one was. QUAST's own name is kept beside the directory when
+    one report covers several assemblies, which is the only case where it distinguishes them.
     """
     stats: List[Tuple[str, Dict[str, str]]] = []
     for path in _with(run_dirs, "QUAST_out", "report.tsv"):
+        directory = _relative(os.path.dirname(os.path.dirname(path)), run_dirs)
         header, rows = _table(path)
         for index, name in enumerate(header[1:]):
             metrics = {
@@ -299,7 +327,8 @@ def assembly_stats(run_dirs: Sequence[str]) -> List[Tuple[str, Dict[str, str]]]:
                 if row[0].strip() in QUAST_METRICS and index + 1 < len(row)
             }
             if metrics:
-                stats.append((name, metrics))
+                label = directory if len(header) <= 2 else "%s %s" % (directory, name)
+                stats.append((label, metrics))
     return stats
 
 
@@ -315,16 +344,21 @@ def krona_inputs(run_dirs: Sequence[str]) -> List[str]:
     return found
 
 
-def _wheel(krona_txt: str, work_dir: str) -> Optional[str]:
+def _wheel(krona_txt: str, work_dir: str, ordinal: int) -> Optional[str]:
     """The wheel PNG for a Krona input, reusing the one beside it when it is current.
 
     ``pathways`` already draws these, and each takes about 1.3 s (24 s for the 18 wheels of the
     reference run). A PNG older than its input is redrawn.
+
+    A redrawn wheel is named from *ordinal*, its position in the report's list of inputs.
+    ``pathways`` run twice over per-sample bin sets writes the same ``hierarchy/krona/<unit>.txt``
+    name in sibling directories, so a name taken from the basename gave both of them one PNG in the
+    shared work directory and a page showed the other bin set's wheel under this one's caption.
     """
     beside = os.path.splitext(krona_txt)[0] + ".png"
     if os.path.isfile(beside) and os.path.getmtime(beside) >= os.path.getmtime(krona_txt):
         return beside
-    name = os.path.splitext(os.path.basename(krona_txt))[0] + ".png"
+    name = "%04d.%s.png" % (ordinal, os.path.splitext(os.path.basename(krona_txt))[0])
     return _sunburst.draw_from_krona_text(krona_txt, os.path.join(work_dir, name))
 
 
@@ -547,34 +581,39 @@ def _title_page(doc: _Pdf, title: str, records: Sequence[Tuple[str, Dict[str, ob
         doc.paginate(title, [], body, footer=_NO_CONFIG_FOOTER)
         return
 
+    outcomes = [_outcome(directory) for directory, _record in records]
     rows = [
         [
             str(record.get("module") or "?"),
+            outcome,
             str(record.get("started") or ""),
             str(record.get("finished") or ""),
             _duration(record.get("duration_seconds")),
             str(record.get("metawrap2_version") or ""),
             os.path.basename(directory.rstrip(os.sep)),
         ]
-        for directory, record in records
+        for (directory, record), (outcome, _reason) in zip(records, outcomes)
     ]
     body.append("what was run")
     body.extend(
         "  " + line
         for line in _table_lines(
-            ("module", "started", "finished", "duration", "MetaWrap2", "directory"), rows
+            ("module", "outcome", "started", "finished", "duration", "MetaWrap2", "directory"),
+            rows,
         )
     )
-    doc.paginate(
-        title,
-        [],
-        body,
-        footer=(
-            "Resolved parameters, tool versions and databases for each run are in the appendix "
-            "at the end of this report. The full records are in each directory's %s and %s."
-            % (CONFIG_NAME, ENVIRONMENT_NAME)
-        ),
+    footer = (
+        "Resolved parameters, tool versions and databases for each run are in the appendix "
+        "at the end of this report. The full records are in each directory's %s and %s."
+        % (CONFIG_NAME, ENVIRONMENT_NAME)
     )
+    if any(outcome != COMPLETED_OUTCOME for outcome, _reason in outcomes):
+        footer += (
+            " A module marked %s left a %s file in its directory, so its results are partial and "
+            "its parameters in the appendix were not all honoured. The appendix gives the reason "
+            "each one stopped." % (STOPPED_OUTCOME, INCOMPLETE_MARKER)
+        )
+    doc.paginate(title, [], body, footer=footer)
 
 
 def _duration(seconds: object) -> str:
@@ -582,6 +621,35 @@ def _duration(seconds: object) -> str:
     if not isinstance(seconds, (int, float)):
         return _magtable.BLANK
     return "%.0f s" % seconds if seconds < 600 else "%.1f h" % (seconds / 3600.0)
+
+
+#: What the outcome column says. The words, not a yes/no flag, because "what was not run" already
+#: uses absence for a module that was never pointed at and this is a third state.
+COMPLETED_OUTCOME = "completed"
+STOPPED_OUTCOME = "STOPPED EARLY"
+
+
+def _outcome(directory: str) -> Tuple[str, str]:
+    """Whether a run finished, and the reason it recorded when it did not.
+
+    ``run_config.json`` carries no outcome: modules write it from a ``finally``, so a module that
+    crashed or called ``error()`` leaves a record with ``started``, ``finished`` and
+    ``duration_seconds`` all filled in. The outcome is the :data:`INCOMPLETE_MARKER` file the
+    module leaves beside it, which also says which step stopped and why.
+    """
+    path = os.path.join(directory, INCOMPLETE_MARKER)
+    if not os.path.isfile(path):
+        return COMPLETED_OUTCOME, ""
+    try:
+        with open(path, errors="replace") as fh:
+            lines = fh.read().splitlines()
+    except OSError:
+        return STOPPED_OUTCOME, ""
+    for line in lines:
+        if line.startswith(_REASON_PREFIX):
+            return STOPPED_OUTCOME, line[len(_REASON_PREFIX) :].strip()
+    # The marker a run leaves while it is still going has no Reason line.
+    return STOPPED_OUTCOME, lines[0].strip() if lines else ""
 
 
 #: Identity fields shown per run, in display order, read from ``run_config.json``.
@@ -615,6 +683,11 @@ def _provenance_appendix(doc: _Pdf, records: Sequence[Tuple[str, Dict[str, objec
         duration = record.get("duration_seconds")
         if isinstance(duration, (int, float)):
             body.append("  %-12s %.0f s" % ("duration", duration))
+        outcome, reason = _outcome(directory)
+        if outcome != COMPLETED_OUTCOME:
+            body.append(
+                "  %-12s %s" % ("outcome", "%s: %s" % (outcome, reason) if reason else outcome)
+            )
         body.extend(_provenance_lines(directory, record))
         body.append("")
     if not records:
@@ -805,7 +878,11 @@ def _abundance_pages(doc: _Pdf) -> None:
         doc.image_page(
             "Abundance heatmap",
             [(heatmap, "")],
-            caption="Drawn by quant_bins: %s" % _relative(heatmap, doc.run_dirs),
+            caption=(
+                "Drawn by quant_bins: %s. Its cells are not the table's units: each sample's "
+                "column is rescaled to counts per million and natural-log transformed before the "
+                "rows and columns are clustered." % _relative(heatmap, doc.run_dirs)
+            ),
         )
 
 
@@ -823,23 +900,24 @@ def _krona_unit(krona_txt: str) -> Tuple[str, str]:
 def _function_pages(doc: _Pdf, work_dir: str) -> None:
     """The functional wheels, two to a page, drawn by :mod:`metawrap2.sunburst`.
 
-    Grouped by unit, so a genome's full and pathway-only wheels are side by side.
+    Grouped by unit and by the directory the inputs came from, so a genome's full and pathway-only
+    wheels are side by side and two bin sets whose units share a name keep a page each.
     """
     inputs = krona_inputs(doc.run_dirs)
     if not inputs:
         doc.missing("pathways / annotate", os.path.join(KRONA_DIR, "*.txt"))
         return
-    drawn: Dict[str, List[Tuple[str, str, str]]] = {}
-    for krona_txt in inputs:
+    drawn: Dict[Tuple[str, str], List[Tuple[str, str, str]]] = {}
+    for ordinal, krona_txt in enumerate(inputs):
         unit, variant = _krona_unit(krona_txt)
-        png = _wheel(krona_txt, work_dir)
+        png = _wheel(krona_txt, work_dir, ordinal)
         if png is None:
             # sunburst returns None for an empty distribution (a genome with no KO). List it on
             # "what was not run" so the missing wheel is explained.
             doc.missing("pathways", "a non-empty distribution in %s" % os.path.basename(krona_txt))
             continue
-        drawn.setdefault(unit, []).append((png, variant, krona_txt))
-    for unit, wheels in drawn.items():
+        drawn.setdefault((os.path.dirname(krona_txt), unit), []).append((png, variant, krona_txt))
+    for (_directory, unit), wheels in drawn.items():
         for start in range(0, len(wheels), WHEELS_PER_PAGE):
             pair = wheels[start : start + WHEELS_PER_PAGE]
             doc.image_page(
@@ -861,14 +939,27 @@ def _summary_page(
 
     *tables* is ``(filename, what one row is, column to break down by)``; an empty column means
     only the rows are counted.
+
+    A breakdown longer than :data:`BREAKDOWN_VALUES` ends on a line holding the rest, so the
+    listed counts add up to the row count above them. A column the table does not have is named,
+    since an empty breakdown otherwise looks like a table with nothing in that column.
     """
     lines: List[str] = []
     for filename, unit, column in tables:
         for path in _with(doc.run_dirs, filename):
             lines.append(path)
             lines.append("  %-30s %d" % (unit, _row_count(path)))
-            for value, count in _column_counts(path, column)[:12] if column else ():
+            breakdown = _column_counts(path, column) if column else []
+            for value, count in breakdown[:BREAKDOWN_VALUES]:
                 lines.append("    %-28s %d" % (_truncate(value, 28), count))
+            rest = breakdown[BREAKDOWN_VALUES:]
+            if rest:
+                lines.append(
+                    "    %-28s %d"
+                    % ("%d more %s value(s)" % (len(rest), column), sum(n for _v, n in rest))
+                )
+            elif column and not breakdown and _row_count(path):
+                lines.append("    no %r column in this table, so no breakdown" % column)
             lines.append("")
     if not lines:
         doc.missing(module, " / ".join(name for name, _unit, _column in tables))

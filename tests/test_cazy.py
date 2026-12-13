@@ -37,9 +37,10 @@ def test_a_real_bins_calls_are_parsed():
     cbm_only = [call for call in calls if call.classes and set(call.classes) == {"CBM"}]
     assert cbm_only, "the fixture has CBM-only proteins"
     assert all(not call.is_catalytic for call in cbm_only)
-    # This bin: 24 glycoside hydrolases in 18 families, 6 of them confident.
+    # This bin: 24 glycoside hydrolases in 13 base families, 6 of them confident. The 18 distinct
+    # names include five GH13 subfamilies beside GH13 itself; the count is at base-family level.
     by_class = {s.cazy_class: s for s in cazy.summarise_classes(calls, "bin_006")}
-    assert (by_class["GH"].genes, by_class["GH"].families) == (24, 18)
+    assert (by_class["GH"].genes, by_class["GH"].families) == (24, 13)
     assert by_class["GH"].confident_genes == 6
 
 
@@ -82,12 +83,76 @@ def test_a_missing_tool_count_column_is_refused(tmp_path):
 
 
 def test_a_tool_count_that_is_not_a_number_is_refused(tmp_path):
-    columns = [
-        cazy.OVERVIEW_COLUMNS["gene"],
-        cazy.OVERVIEW_COLUMNS["hmm"],
-        cazy.OVERVIEW_COLUMNS["tools"],
-    ]
+    columns = list(cazy.OVERVIEW_COLUMNS.values())
+    row = {
+        cazy.OVERVIEW_COLUMNS["gene"]: "gene_1",
+        cazy.OVERVIEW_COLUMNS["hmm"]: "GH5",
+        cazy.OVERVIEW_COLUMNS["tools"]: "three",
+    }
     overview = tmp_path / "overview.tsv"
-    overview.write_text("\t".join(columns) + "\ngene_1\tGH5\tthree\n")
+    overview.write_text(
+        "\t".join(columns)
+        + "\n"
+        + "\t".join(row.get(column, cazy.EMPTY) for column in columns)
+        + "\n"
+    )
     with pytest.raises(TableValueError):
+        cazy.parse_overview(str(overview), "genome")
+
+
+def test_distinct_families_are_counted_at_base_family_level(tmp_path):
+    """One family counts once whether or not dbCAN-sub's subfamily suffix survived the consensus.
+
+    A gene with ``GH13`` agreed by two methods contributed ``GH13`` and a gene with only
+    dbCAN-sub's ``GH13_e82`` contributed ``GH13_e82``, so the class reported two families where
+    there is one, and the count moved with how many methods --cazy-methods ran.
+    """
+    agreed = cazy.CazymeCall(
+        genome="g",
+        gene="gene_a",
+        families=("GH13",),
+        families_agreed=("GH13",),
+        recommended="GH13",
+        diamond=("GH13",),
+        hmm=("GH13",),
+        subfamily=(),
+        tools=2,
+        ec="",
+        substrate="",
+    )
+    subfamily_only = cazy.CazymeCall(
+        genome="g",
+        gene="gene_b",
+        families=("GH13_e82",),
+        families_agreed=(),
+        recommended="",
+        diamond=(),
+        hmm=(),
+        subfamily=("GH13_e82",),
+        tools=1,
+        ec="",
+        substrate="",
+    )
+
+    (summary,) = cazy.summarise_classes([agreed, subfamily_only], "g")
+    assert summary.cazy_class == "GH"
+    assert summary.genes == 2
+    assert summary.families == 1
+
+
+def test_an_overview_missing_a_method_column_is_refused(tmp_path):
+    """A renamed method column is an error; it used to give empty families on every row."""
+    overview = tmp_path / "overview.tsv"
+    header = [column.replace("dbCAN_sub", "dbCAN-sub") for column in cazy.OVERVIEW_COLUMNS.values()]
+    overview.write_text("\t".join(header) + "\n")
+    with pytest.raises(KeyError) as caught:
+        cazy.parse_overview(str(overview), "genome")
+    assert "dbCAN_sub" in str(caught.value)
+
+
+def test_a_completely_empty_overview_is_not_read_as_a_genome_without_cazymes(tmp_path):
+    """A zero-byte overview.tsv is an error. dbCAN writes a header even with no calls."""
+    overview = tmp_path / "overview.tsv"
+    overview.write_text("")
+    with pytest.raises(KeyError):
         cazy.parse_overview(str(overview), "genome")

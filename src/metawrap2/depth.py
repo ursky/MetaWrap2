@@ -27,23 +27,40 @@ The algorithm matches jgi's so numbers stay comparable with earlier measurements
   read the variance column.
 
 Per-base depths come from ``samtools depth``, which piles up in C and writes one row per position.
-The rest is numpy over chunks, so the pileup dominates the cost. Only two running sums per contig
-per sample are kept, so memory does not grow with per-base data.
+Only two running sums per contig per sample are kept, so memory does not grow with per-base data.
+
+The pileup was assumed to dominate the cost and does not. On a 20 Mbp, 19 million row fixture,
+``samtools view -u -e <identity> | samtools depth`` writes the rows in 0.97 s (19.5M rows/s) while
+reading them with pandas and folding them with numpy takes 4.87 s (3.9M rows/s): four fifths of the
+stage is the consumer, and the pileup spends the run blocked on a full pipe. That is why the stage
+looks like a hang, and why ``ps`` shows low CPU.
+
+So the rows are consumed by `mw2depth`, a small Rust program vendored at ``mw2depth/`` that keeps
+the same two sums and hands them back as binary f64, which makes `samtools depth` the limit. It
+decides nothing about coverage: the identity expression and the flag and mapping-quality filters
+stay in the samtools processes upstream of it, so there is still one definition of coverage and it
+is htslib's. Where the binary is not built, the pandas reader below does the same arithmetic and
+the table is identical; :func:`fast_consumer` says which path a run takes.
 """
 
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
+import tempfile
 import threading
 from concurrent.futures import ThreadPoolExecutor
-from typing import Dict, List, Optional, Sequence, Tuple
+from functools import lru_cache
+from typing import IO, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import pandas as pd
 
 from .command import runner
-from .modules._common import comm
+from .config import OPTIONAL_ENVS, env_prefix
+from .modules._common import comm, warning
+from .sam import EXCLUDED_FROM_DEPTH, identity_expression
 
 #: Bases trimmed from each end of a contig before averaging. jgi's ``--maxEdgeBases`` default, about
 #: one read length: the region where coverage drops because alignments cannot start before the
@@ -75,20 +92,23 @@ EDGE_BASES = 75
 #: A floor is kept (90 instead of 0) because a read 20% divergent from a contig likely comes from
 #: another organism; 0 and 90 are within 0.002 AMBER F1. Measured on one dataset with one binner,
 #: so it is a module constant and an argument.
+#:
+#: Pass ``--percent-identity 97`` to reproduce MetaWrap1 or jgi depth tables: 97 is jgi's own
+#: default and what metaBAT2's published validation used. A constant naming that value used to sit
+#: below, and nothing read it.
 PERCENT_IDENTITY = 90.0
-#: jgi's default, used by metaBAT2's published validation; needed to reproduce MetaWrap1 results
-#: or jgi depth tables.
-JGI_PERCENT_IDENTITY = 97.0
 #: Minimum MAPQ. 0, as jgi's ``--minMapQual`` default: multi-mapping reads are kept, since a repeat
 #: shared between two genomes is coverage of both. Raise it to drop repeats instead.
 MIN_MAP_QUAL = 0
 #: SAM flags excluded from the pileup: unmapped, secondary, QC fail, PCR/optical duplicate.
-#: The primary record of a multi-mapping read still counts, so each read contributes once.
-EXCLUDED_FLAGS = 0x4 | 0x100 | 0x200 | 0x400
+#: Defined in :mod:`metawrap2.sam`, which the blobplot's coverage column reads as well, so the two
+#: definitions of which records count move together.
+EXCLUDED_FLAGS = EXCLUDED_FROM_DEPTH
 #: Rows parsed per chunk; keeps a chunk to a few hundred MB at ten samples.
 CHUNK_ROWS = 4_000_000
 
-#: How many samtools threads one BAM's pileup gets, and so how many BAMs are measured at once.
+#: How many samtools threads one BAM's pileup gets on the pandas path, and so how many BAMs are
+#: measured at once.
 #:
 #: `samtools depth` does not scale with threads: a user measured ~2 minutes per BAM on a large
 #: machine at ~25% utilisation, over hours for 50 BAMs in sequence. Each BAM fills its own column
@@ -97,9 +117,47 @@ CHUNK_ROWS = 4_000_000
 #: numpy accumulation release the GIL.
 DEPTH_THREADS_PER_BAM = 4
 
-#: Maximum pileups at once. Each worker holds up to CHUNK_ROWS rows, so this bounds memory as well
-#: as the number of samtools processes.
+#: The same, with `mw2depth` consuming the rows, where two BAMs fit in the cores one used to take.
+#:
+#: A BAM's pipeline is three processes and the consumer is no longer one whole core: on the 19
+#: million row fixture `view` takes 0.46 CPU-seconds, `depth` about 0.6, and `mw2depth` 0.2, so
+#: about 1.3 cores are busy per BAM against 2.2 on the pandas path. Two rather than one so a
+#: worker can still thread the BGZF decode, which is the larger half of the producer; `samtools
+#: depth` itself is one thread whatever it is given (-@ 3 on both measured 0.99 s against 0.77 s
+#: with none on a 30 MB BAM, where there is little to decode). What is left of the budget goes
+#: into more BAMs at once, which is the scaling that was measured.
+FAST_THREADS_PER_BAM = 2
+
+#: Maximum pileups at once, whatever the thread budget allows. Bounds the number of processes and,
+#: on the pandas path, the memory they hold.
 MAX_DEPTH_WORKERS = 16
+
+#: Peak resident memory one pandas worker needs, measured at CHUNK_ROWS on the fixture above
+#: (1.03 GB of RSS for a single BAM). Sixteen workers is 16 GB, which is why a caller's ``-m``
+#: bounds how many run at once. `mw2depth` holds two f64 per contig and no rows, a few MB for a
+#: 200,000-contig catalogue, so the fast path is not bounded by this.
+PANDAS_WORKER_MB = 1024
+
+#: Share of a caller's ``-m`` the pandas workers' chunks may take together. Half, because nothing
+#: else of this stage is large: the aligner and its sort have finished by the time depth is
+#: measured, and ``-m`` is otherwise only read by that sort (see _common.sort_memory_per_thread).
+DEPTH_MEMORY_SHARE = 0.5
+
+#: The vendored Rust consumer: its source, the name it is built under, and the first bytes of its
+#: output. See mw2depth/src/main.rs.
+MW2DEPTH = "mw2depth"
+MW2DEPTH_SRC = os.path.join(os.path.dirname(os.path.abspath(__file__)), MW2DEPTH)
+SUMS_MAGIC = b"MW2DEPTH"
+
+#: Points the stage at a `mw2depth` built somewhere else. Set it empty to measure the pandas path
+#: against the fast one on the same BAMs, which is how the two are compared.
+MW2DEPTH_ENV_VAR = "METAWRAP2_MW2DEPTH"
+
+#: Where `install-env` compiles it: the env that already carries a Rust toolchain, because
+#: `mw2norm` is on no conda channel either. The binary is then run by its path from inside this
+#: stage rather than through ``mamba run -n``, which a pipeline of file descriptors has no room
+#: for; it links nothing but libc, so it runs the same outside the env it was built in.
+MW2DEPTH_ENV = OPTIONAL_ENVS["mw2norm"]
 
 #: The first three columns, then two per sample. Defined once; three places used to spell it out
 #: and one had it wrong.
@@ -113,6 +171,49 @@ def _samtools(env: Optional[str]) -> List[str]:
     from .command import _run_flags
 
     return [runner.env_manager, "run"] + _run_flags(runner.env_manager) + ["-n", env, "samtools"]
+
+
+@lru_cache(maxsize=4)
+def fast_consumer(env: Optional[str] = None) -> Optional[str]:
+    """Path to a built `mw2depth`, or None when the rows have to go through pandas.
+
+    Four places, in the order of how deliberate each one is: the environment variable, the env
+    `install-env norm` compiles the vendored Rust tools into (`mw2norm` lives there too, and that
+    env exists because it ships a Rust toolchain), PATH, and a release build left in the crate
+    directory by a checkout.
+
+    *env* is the calling module's conda env, and only says whether this run uses conda envs at all.
+    Asking conda where its environments are costs about two seconds of subprocesses on this
+    machine, which is nothing against a stage that takes minutes, but there is no reason to spend
+    it for a run that was told not to use envs.
+
+    Cached for the same reason, and because the answer cannot change inside a run. Tests replace
+    this function rather than clearing the cache, so a host that happens to have a build does not
+    change what they cover.
+    """
+    override = os.environ.get(MW2DEPTH_ENV_VAR)
+    if override is not None:
+        # Set and empty asks for the pandas path, which is how the two are compared. Set to
+        # something that cannot be run is a mistake worth reporting, rather than quietly running
+        # the slow path for hours.
+        if not override:
+            return None
+        if not os.access(override, os.X_OK):
+            raise RuntimeError(
+                "%s=%s is not an executable file, so the depth stage cannot use it."
+                % (MW2DEPTH_ENV_VAR, override)
+            )
+        return override
+    prefix = env_prefix(MW2DEPTH_ENV) if env else None
+    candidates = [
+        os.path.join(prefix, "bin", MW2DEPTH) if prefix else None,
+        shutil.which(MW2DEPTH),
+        os.path.join(MW2DEPTH_SRC, "target", "release", MW2DEPTH),
+    ]
+    for candidate in candidates:
+        if candidate and os.access(candidate, os.X_OK):
+            return candidate
+    return None
 
 
 def contig_lengths(bam: str, env: Optional[str] = None) -> Dict[str, int]:
@@ -144,24 +245,9 @@ def contig_lengths(bam: str, env: Optional[str] = None) -> Dict[str, int]:
     return lengths
 
 
-def _identity_expression(percent_identity: float) -> List[str]:
-    """A ``samtools view`` filter expression keeping reads at or above *percent_identity*.
-
-    Identity is ``1 - NM/qlen``, where NM counts mismatches and indel bases. A multiplication avoids
-    division by zero, and ``[NM]`` makes a BAM without NM tags fail at the filter instead of
-    passing every read.
-
-    Open difference from jgi: ``qlen`` here is the CIGAR query length, including soft-clipped and
-    inserted bases, while jgi's ``percentIdentity`` uses the aligned length. A 150 bp read with
-    90 bp soft-clipped passes with ``NM <= 15`` over 60 aligned bases (about 75% identity), and
-    minimap2 ``-ax sr`` soft-clips often, so the effective floor is looser than requested. The
-    effect on means is small (Pearson 0.9992 against jgi over 210,632 CAMI2 contigs). Changing it
-    would shift every depth table and binning result, so it needs a separate re-measurement.
-    """
-    if percent_identity <= 0:
-        return []
-    keep = (100.0 - percent_identity) / 100.0
-    return ["-e", "[NM] <= (qlen * %g)" % keep]
+#: The identity floor as a ``samtools view`` expression. It lives in :mod:`metawrap2.sam` with the
+#: flag sets, because it is the other half of which records count toward a depth.
+_identity_expression = identity_expression
 
 
 def write_depth_table(
@@ -175,11 +261,18 @@ def write_depth_table(
     min_contig_len: int = 1,
     env: Optional[str] = None,
     threads: int = 1,
+    memory_gb: Optional[int] = None,
 ) -> str:
     """Write a contig x sample depth table for *bams* to *out_path*. Returns *out_path*.
 
     *samples* names the columns and defaults to each BAM's filename without extension. Column order
     follows *bams*.
+
+    *threads* is the whole stage's budget, already capped by ``[limits]`` where a module resolved
+    it, and is divided between the BAMs measured at once. *memory_gb* is the caller's ``-m``, and
+    bounds how many BAMs the pandas path measures at once, each of which holds about
+    PANDAS_WORKER_MB; with `mw2depth` consuming the rows nothing per worker is large enough to
+    bound.
     """
     if not bams:
         raise ValueError("no BAMs given; there is nothing to measure depth from.")
@@ -203,7 +296,8 @@ def write_depth_table(
     # got a divisor of 1 in the others, and a 4 Mbp contig reported a depth of 1.6 million.
     widths = trimmed_widths(np.array([lengths[c] for c in order], dtype=np.int64), edge_bases)
 
-    workers = depth_workers(len(bams), threads)
+    consumer = fast_consumer(env)
+    workers = depth_workers(len(bams), threads, memory_gb=memory_gb, fast=consumer is not None)
     per_bam = max(1, threads // workers) if workers > 1 else threads
 
     def measure(job: Tuple[int, str]) -> None:
@@ -224,6 +318,10 @@ def write_depth_table(
         )
 
     jobs = list(enumerate(bams))
+    comm(
+        "folding the pileup with %s"
+        % ("mw2depth (%s)" % consumer if consumer else "pandas (mw2depth is not built)")
+    )
     if workers == 1:
         for job in jobs:
             measure(job)
@@ -238,19 +336,60 @@ def write_depth_table(
             for future in [pool.submit(measure, job) for job in jobs]:
                 future.result()
 
+    warn_if_no_depth(total, names, percent_identity)
     _write(out_path, order, lengths, names, total, total_sq, widths)
     return out_path
 
 
-def depth_workers(bam_count: int, threads: int) -> int:
-    """How many pileups to run at once, given *threads* for the whole stage.
+def warn_if_no_depth(total: np.ndarray, names: Sequence[str], percent_identity: float) -> None:
+    """Say so when a BAM contributed no depth at all, naming the identity filter as a cause.
 
-    At most the number of BAMs and MAX_DEPTH_WORKERS, and each worker gets DEPTH_THREADS_PER_BAM
-    threads. One worker for a single BAM or a small thread budget.
+    An all-zero column is a table every binner will read as "this sample has no reads", and both
+    ways of getting one are quiet. The identity filter is a ``samtools view`` expression over the
+    ``NM`` aux tag, and a BAM whose aligner did not write NM has no tag for the expression to
+    compare, so nothing is claimed here about whether htslib errors or drops the read: either way
+    the stage says which samples came out empty rather than writing a table of zeros and exiting 0.
+    The other way is a BAM aligned against a different assembly, whose contig names do not appear
+    in the header the table is built from.
     """
-    if bam_count <= 1 or threads <= DEPTH_THREADS_PER_BAM:
+    empty = [name for name, column in zip(names, total.sum(axis=0)) if not column]
+    if not empty:
+        return
+    warning(
+        "no read survived the pileup for %d of %d sample(s) (%s), so their depth is zero "
+        "everywhere. Either nothing aligned, or the reads were aligned against a different "
+        "assembly, or the BAM carries no NM tag for the %g%% identity filter to read "
+        "(--percent-identity 0 turns the filter off)."
+        % (len(empty), len(names), ", ".join(empty[:5]), percent_identity)
+    )
+
+
+def depth_workers(
+    bam_count: int,
+    threads: int,
+    *,
+    memory_gb: Optional[int] = None,
+    fast: bool = False,
+) -> int:
+    """How many pileups to run at once, given *threads* and *memory_gb* for the whole stage.
+
+    At most the number of BAMs and MAX_DEPTH_WORKERS, and each worker gets a share of *threads*:
+    DEPTH_THREADS_PER_BAM on the pandas path, FAST_THREADS_PER_BAM where `mw2depth` consumes the
+    rows, which is how the same budget measures more BAMs at once. One worker for a single BAM or a
+    thread budget too small to divide.
+
+    *memory_gb* bounds the pandas path, where each worker holds a chunk of rows: sixteen workers at
+    PANDAS_WORKER_MB is 16 GB, more than a run given ``-m 8`` may use. It does not bound the fast
+    path, which holds no rows.
+    """
+    per_bam = FAST_THREADS_PER_BAM if fast else DEPTH_THREADS_PER_BAM
+    if bam_count <= 1 or threads <= per_bam:
         return 1
-    return max(1, min(bam_count, MAX_DEPTH_WORKERS, threads // DEPTH_THREADS_PER_BAM))
+    workers = max(1, min(bam_count, MAX_DEPTH_WORKERS, threads // per_bam))
+    if not fast and memory_gb:
+        affordable = int(memory_gb * 1024 * DEPTH_MEMORY_SHARE) // PANDAS_WORKER_MB
+        workers = max(1, min(workers, affordable))
+    return workers
 
 
 def trimmed_widths(contig_len: np.ndarray, edge_bases: int) -> np.ndarray:
@@ -279,71 +418,181 @@ def _accumulate_bam(
 
     One BAM per call because the identity filter is a ``samtools view`` expression, and view reads
     one file. Rows then need not line up across samples, and errors name the failing BAM.
+
+    The rows go to `mw2depth` where it is built and to pandas where it is not, and the two produce
+    the same column: both add the same f64 values in the same order, so the table is byte-identical
+    either way (tests/test_depth_consumer.py measures it on BAMs).
+
+    ``samtools depth`` is no longer asked for ``-a``, which filled in the zero-depth positions of
+    references that carry reads. It was there so the divisor could be counted from the rows, and
+    the divisor is now the trimmed length from the BAM header (see trimmed_widths), so a row of
+    depth 0 adds 0 to both sums and the position is counted whether or not it arrives. The rows it
+    removes are the uncovered positions of covered contigs: 0.007% of the stream on a fixture at
+    12x, more where coverage is patchy, and never a changed value in the table. A reference with no
+    reads at all emits nothing either way, which is what made the counted divisor wrong.
     """
+    consumer = fast_consumer(env)
     identity = _identity_expression(percent_identity)
     extra_threads = ["-@", str(max(0, threads - 1))] if threads > 1 else []
-    view = subprocess.Popen(
-        _samtools(env) + ["view", "-u"] + extra_threads + identity + [bam],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-    )
-    pileup = None
-    try:
-        pileup = subprocess.Popen(
+    stages = [
+        ("samtools view", _samtools(env) + ["view", "-u"] + extra_threads + identity + [bam]),
+        (
+            "samtools depth",
             _samtools(env)
-            + ["depth", "-a", "-Q", str(min_map_qual), "-G", str(EXCLUDED_FLAGS)]
+            + ["depth", "-Q", str(min_map_qual), "-G", str(EXCLUDED_FLAGS)]
             + extra_threads
             + ["-"],
-            stdin=view.stdout,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-        )
-    finally:
-        # Closed on both paths so view gets EPIPE if the pileup failed to start or exits first.
-        if view.stdout is not None:
-            view.stdout.close()
-        if pileup is None:
-            view.kill()
-            if view.stderr is not None:
-                view.stderr.close()
-            view.wait()
-    assert pileup.stdout is not None
-    # Drain both stderrs in threads started before stdout is read. One warning per read can fill
-    # the 64 KiB pipe buffer, which blocks samtools and then pd.read_csv below (a deadlock).
-    errors: Dict[str, str] = {}
-    drains = [
-        threading.Thread(target=_drain, args=(pipe, errors, name), daemon=True)
-        for name, pipe in (("view", view.stderr), ("pileup", pileup.stderr))
+        ),
     ]
-    for thread in drains:
-        thread.start()
+    scratch = tempfile.mkdtemp(prefix="mw2depth-") if consumer else None
     try:
-        frames = pd.read_csv(
-            pileup.stdout,
-            sep="\t",
-            header=None,
-            names=["contig", "pos", "depth"],
-            chunksize=CHUNK_ROWS,
-            dtype={"contig": str, "pos": np.int64, "depth": np.float64},
-            engine="c",
-        )
-        for chunk in frames:
-            _accumulate(chunk, column, lengths, index, edge_bases, total, total_sq)
-    finally:
-        pileup.stdout.close()
-        pileup_rc, view_rc = pileup.wait(), view.wait()
+        if consumer and scratch:
+            contigs = os.path.join(scratch, "contigs.tsv")
+            _write_contigs(contigs, lengths, index)
+            stages.append(
+                (
+                    MW2DEPTH,
+                    [consumer, "--contigs", contigs, "--edge-bases", str(edge_bases)],
+                )
+            )
+        procs = _start_chain(stages)
+        last = procs[-1][1]
+        assert last.stdout is not None
+        # Drain every stderr in threads started before stdout is read. One warning per read can
+        # fill the 64 KiB pipe buffer, which blocks samtools and then the read below (a deadlock).
+        errors: Dict[str, str] = {}
+        drains = [
+            threading.Thread(target=_drain, args=(proc.stderr, errors, name), daemon=True)
+            for name, proc in procs
+        ]
         for thread in drains:
-            thread.join()
-        pileup_err = errors.get("pileup", "")
-        view_err = errors.get("view", "")
-    if view_rc != 0:
-        raise RuntimeError(
-            "samtools view failed on %s (exit %d).\n%s" % (bam, view_rc, view_err.strip())
+            thread.start()
+        blob: Optional[bytes] = None
+        try:
+            if consumer:
+                blob = last.stdout.read()
+            else:
+                frames = pd.read_csv(
+                    last.stdout,
+                    sep="\t",
+                    header=None,
+                    names=["contig", "pos", "depth"],
+                    chunksize=CHUNK_ROWS,
+                    dtype={"contig": str, "pos": np.int64, "depth": np.float64},
+                    engine="c",
+                )
+                for chunk in frames:
+                    _accumulate(chunk, column, lengths, index, edge_bases, total, total_sq)
+        finally:
+            last.stdout.close()
+            codes = [(name, proc.wait()) for name, proc in procs]
+            for thread in drains:
+                thread.join()
+        # Exit statuses first: a consumer that refused the stream has a message about why, and a
+        # short read is its consequence rather than the thing to report.
+        _raise_for_chain(bam, codes, errors)
+        if blob is not None:
+            _fold_sums(blob, column, total, total_sq, bam)
+    finally:
+        if scratch:
+            shutil.rmtree(scratch, ignore_errors=True)
+
+
+#: Exit codes of a stage that died because the stage after it stopped reading, as a signal and as
+#: a shell would report it. Such a stage is a casualty and not the cause.
+BROKEN_PIPE_CODES = (-13, 141)
+
+
+def _start_chain(
+    stages: Sequence[Tuple[str, List[str]]],
+) -> List[Tuple[str, subprocess.Popen]]:
+    """Start *stages* as a pipeline, returning each stage's name and process in order.
+
+    Every stage's stderr is a pipe for the caller to drain, and the last stage's stdout is a pipe
+    for the caller to read. A stage's stdout is closed in this process once the next stage holds
+    it, so an upstream stage gets EPIPE when a downstream one exits instead of writing into a pipe
+    nobody will read. A stage that cannot start takes the ones already running down with it, rather
+    than leaving a samtools process writing into a pipe with no reader.
+    """
+    procs: List[Tuple[str, subprocess.Popen]] = []
+    upstream: Optional[IO[bytes]] = None
+    try:
+        for name, argv in stages:
+            proc = subprocess.Popen(
+                argv,
+                stdin=upstream,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            if upstream is not None:
+                upstream.close()
+            upstream = proc.stdout
+            procs.append((name, proc))
+    except OSError:
+        for _name, proc in procs:
+            if proc.stdout is not None:
+                proc.stdout.close()
+            proc.kill()
+            if proc.stderr is not None:
+                proc.stderr.close()
+            proc.wait()
+        raise
+    return procs
+
+
+def _raise_for_chain(bam: str, codes: Sequence[Tuple[str, int]], errors: Dict[str, str]) -> None:
+    """Raise naming the stage that failed, with every failing stage's output.
+
+    The furthest downstream failure that is not a broken pipe is the one named, because a stage
+    that exits takes the ones feeding it with it: a consumer that refused the stream would
+    otherwise be reported as "samtools view failed", which names a tool that did nothing wrong.
+    Every failing stage's stderr goes into the message, so the choice does not hide evidence.
+    """
+    failures = [(name, code) for name, code in codes if code != 0]
+    if not failures:
+        return
+    candidates = [f for f in failures if f[1] not in BROKEN_PIPE_CODES] or failures
+    name, code = candidates[-1]
+    details = "\n".join(
+        "%s: %s" % (failed, errors.get(failed, "").strip())
+        for failed, _code in failures
+        if errors.get(failed, "").strip()
+    )
+    raise RuntimeError("%s failed on %s (exit %d).\n%s" % (name, bam, code, details))
+
+
+def _write_contigs(path: str, lengths: Dict[str, int], index: Dict[str, int]) -> None:
+    """Write the contigs `mw2depth` measures, in the row order its sums are read back in.
+
+    Only the measured contigs are listed, so `mw2depth` drops a row for anything else exactly as
+    the pandas path drops a contig with no index entry.
+    """
+    with open(path, "w") as out:
+        out.writelines(
+            "%s\t%d\n" % (contig, lengths[contig])
+            for contig, _row in sorted(index.items(), key=lambda item: item[1])
         )
-    if pileup_rc != 0:
+
+
+def _fold_sums(blob: bytes, column: int, total: np.ndarray, total_sq: np.ndarray, bam: str) -> None:
+    """Fold `mw2depth`'s two sums per contig into *column*.
+
+    The sums arrive as little-endian f64 rather than as text, so the numbers the table is computed
+    from are the ones that were accumulated, with no formatting or re-parsing between.
+    """
+    rows = total.shape[0]
+    header = len(SUMS_MAGIC) + 8
+    expected = header + 16 * rows
+    count = int.from_bytes(blob[len(SUMS_MAGIC) : header], "little") if len(blob) >= header else -1
+    if not blob.startswith(SUMS_MAGIC) or len(blob) != expected or count != rows:
         raise RuntimeError(
-            "samtools depth failed on %s (exit %d).\n%s" % (bam, pileup_rc, pileup_err.strip())
+            "mw2depth did not return one pair of sums per contig for %s: %d bytes for %d "
+            "contig(s), expected %d. Its output was cut short, or it is not mw2depth."
+            % (bam, len(blob), rows, expected)
         )
+    pairs = np.frombuffer(blob, dtype="<f8", count=2 * rows, offset=header).reshape(rows, 2)
+    total[:, column] += pairs[:, 0]
+    total_sq[:, column] += pairs[:, 1]
 
 
 def _drain(pipe, into: Dict[str, str], name: str) -> None:

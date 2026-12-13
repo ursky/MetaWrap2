@@ -17,14 +17,14 @@ import argparse
 import csv
 import os
 from collections import defaultdict
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 from .. import biomout as _biom
 from .. import funcabund as _fa
 from .. import hierarchy as _hierarchy
 from ..cliformat import make_parser
 from ..config import load_settings
-from ..constants import TSV_SUFFIX
+from ..constants import TSV_SUFFIX, bin_label
 from ._common import (
     absolutize_paths,
     announcement,
@@ -163,16 +163,13 @@ def _read_abundance(
         header = next(reader, None)
         if not header or len(header) < 2:
             error("%s has no sample columns" % path)
-            return entries
         samples = header[1:]
         for row in reader:
             if len(row) < 2:
                 continue
-            genome = row[0]
-            for extension in (".fasta", ".fa", ".fna", ".fas"):
-                if genome.endswith(extension):
-                    genome = genome[: -len(extension)]
-                    break
+            # The shared helper, so a gzipped bin (`bin.1.fa.gz`) keys the same way as the plain
+            # one, as it does in magtable and pathways.
+            genome = bin_label(row[0])
             for sample, raw in zip(samples, row[1:]):
                 try:
                     value = float(raw)
@@ -206,6 +203,11 @@ def _read_lengths(path: Optional[str]) -> Optional[Dict[str, int]]:
     return out
 
 
+#: The units written, one file each. Every member of :class:`metawrap2.funcabund.Unit`, so a unit
+#: cannot be declared without a table behind it.
+WRITTEN_UNITS: Tuple[_fa.Unit, ...] = tuple(_fa.Unit)
+
+
 def _write_units(
     output: str,
     template: str,
@@ -220,7 +222,7 @@ def _write_units(
     """Write one file per unit and return the paths written."""
     written: List[str] = []
 
-    for unit in (_fa.Unit.RELATIVE, _fa.Unit.PER_GENOME_EQUIVALENT):
+    for unit in WRITTEN_UNITS:
         rows: List[Dict[str, object]] = []
         for sample, features in sorted(per_sample.items()):
             if unit is _fa.Unit.RELATIVE:
@@ -327,6 +329,21 @@ def main(argv: List[str]) -> int:
         if args.microbial_fraction:
             fractions = _fa.parse_singlem_fraction(args.microbial_fraction)
             comm("microbial fraction for %d sample(s)" % len(fractions))
+            # Named here, because the per-genome-equivalent file simply has no rows for them and
+            # a reader comparing samples across it would not know one was left out.
+            unmeasured = [sample for sample in samples if not fractions.get(sample)]
+            if unmeasured:
+                warning(
+                    "%d of %d sample(s) have no microbial fraction in %s, so they are left out "
+                    "of the %s file, the only unit comparable across samples: %s"
+                    % (
+                        len(unmeasured),
+                        len(samples),
+                        args.microbial_fraction,
+                        _fa.Unit.PER_GENOME_EQUIVALENT.value,
+                        ", ".join(unmeasured[:5]) + (" ..." if len(unmeasured) > 5 else ""),
+                    )
+                )
         else:
             comm(
                 "no --microbial-fraction, so the per-genome-equivalent unit is not reported. "

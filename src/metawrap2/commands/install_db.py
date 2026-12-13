@@ -74,6 +74,10 @@ class Database(NamedTuple):
     on_disk: str
     small_size: Optional[str]
     describe: str
+    #: What a ``--small`` install downloads, when that differs from what it leaves on disk. The
+    #: ``host`` index is built locally from one chromosome, so ``--small`` fetches 12 MB and
+    #: writes 9 GB; without this, the dry run told the user to expect a 9 GB download.
+    small_download: Optional[str] = None
     #: Path under the install directory to write into the config instead of the directory itself:
     #: a file the tool takes (GUNC's ``--db_file`` .dmnd) or a subdirectory the downloader creates
     #: (geNomad's ``genomad_db/``).
@@ -107,6 +111,7 @@ DATABASES: Dict[str, Database] = {
         on_disk="~1.4 GB",
         small_size=None,
         describe="CheckM1 marker-gene reference data (only for --checkm1; CheckM2 is the default)",
+        archive_removed=True,
     ),
     "taxdump": Database(
         key="TAXDUMP",
@@ -115,6 +120,7 @@ DATABASES: Dict[str, Database] = {
         on_disk="~550 MB",
         small_size=None,
         describe="NCBI taxonomy dump (names.dmp / nodes.dmp)",
+        archive_removed=True,
     ),
     "kraken2": Database(
         key="KRAKEN2_DB",
@@ -123,6 +129,7 @@ DATABASES: Dict[str, Database] = {
         on_disk="~90 GB",
         small_size="8 GB",
         describe="Kraken2 standard database (--small: the capped 8 GB standard build)",
+        archive_removed=True,
     ),
     "blast": Database(
         key="BLASTDB",
@@ -178,6 +185,7 @@ DATABASES: Dict[str, Database] = {
         small_size=None,
         describe="Pfam-A HMMs with their per-family gathering thresholds, plus the release notes",
         key_file="Pfam-A.hmm",
+        archive_removed=True,
     ),
     "eggnog": Database(
         key="EGGNOG_DB",
@@ -209,6 +217,7 @@ DATABASES: Dict[str, Database] = {
         small_size=None,
         describe="CARD's resistance ontology and reference sequences (card.json plus its FASTAs)",
         key_file="card.json",
+        archive_removed=True,
     ),
     "amrfinder": Database(
         key="AMRFINDER_DB",
@@ -222,12 +231,15 @@ DATABASES: Dict[str, Database] = {
     ),
     "genomad": Database(
         key="GENOMAD_DB",
-        used_by="viruses, amr --mobile-elements",
+        # `amr --mobile-elements DIR` reads a geNomad output directory that `viruses` already
+        # produced, not this database, so it is not listed as a user of it and
+        # MODULE_DB_NEEDS["amr"] declares no GENOMAD_DB need.
+        used_by="viruses",
         download="1.5 GB",
         on_disk="~1.5 GB",
         small_size=None,
-        describe="geNomad marker database, installed by `genomad download-database`; used for "
-        "the viral calls and for the plasmid calls that amr reads",
+        describe="geNomad marker database, installed by `genomad download-database`; its plasmid "
+        "markers are what `amr --mobile-elements` reads a viruses run for",
         key_file="genomad_db",
     ),
     "checkv": Database(
@@ -259,6 +271,7 @@ DATABASES: Dict[str, Database] = {
         on_disk="~1.5 GB",
         small_size=None,
         describe="KOfam HMM profiles and their per-profile thresholds (ko_list)",
+        archive_removed=True,
     ),
     "kegg": Database(
         key="KEGG_BRITE",
@@ -267,15 +280,20 @@ DATABASES: Dict[str, Database] = {
         on_disk="~4 MB",
         small_size=None,
         describe="KEGG BRITE ko00001: KO -> pathway -> category, projected to one table",
+        archive_removed=True,
     ),
     "host": Database(
         key="BMTAGGER_DB",
+        # What is fetched is hg38.fa.gz, under 1 GB. The ~20 GB is the bitmask and srprism index
+        # built from it, so the download and on-disk figures are not the same number here.
         used_by="read_qc host removal",
-        download="~20 GB",
+        download="~1 GB",
         on_disk="~20 GB",
         small_size="~9 GB",
+        small_download="~12 MB",
         describe="bmtagger index of the host genome (--small: human chr21 only). The bitmask and "
         "srprism index are built locally; building takes longer than the download",
+        archive_removed=True,
     ),
 }
 
@@ -411,13 +429,23 @@ def _run(cmd: List[str], **kw) -> int:
 def _install_capturing(name: str, target: str, small: bool, jobs: int) -> Tuple[bool, List[str]]:
     """Run one installer with its child output captured, and hand back whatever it said.
 
+    A full install over a capped one is refused here rather than attempted, so the reason reaches
+    the FAILED line the same way an installer's own output does.
+
     An exception's text is appended to the captured lines as well as printed. Only `Exception` is
     caught, so Ctrl-C stops the whole run.
     """
     sink: Deque[str] = collections.deque(maxlen=_CAPTURE_LINES)
+    blocked = _capped_build_in_the_way(name, target, small)
+    if blocked:
+        for line in blocked.split("\n"):
+            sink.append(line)
+        return False, list(sink)
     _CAPTURED.lines = sink
     try:
         ok = INSTALLERS[name](target, small, jobs)
+        if ok and small and DATABASES[name].small_size:
+            _mark_small(target)
     except Exception as exc:  # noqa: BLE001 - one bad database must not stop the others
         sink.append("%s: %s" % (type(exc).__name__, exc))
         _say("  ERROR installing %s: %s" % (name, exc))
@@ -571,12 +599,19 @@ def _extract(archive: str, into: str) -> bool:
     All archives in this module are unpacked here. Compression (gz, bz2) is detected from the
     file. A separate check in the CARD installer once rejected valid archives, so there is only
     this one.
+
+    Members are extracted as the archive is read, one member at a time. Building the full member
+    list first (`getmembers`) decompresses the whole stream to the end before `extractall`
+    decompresses it again, which doubled the unpack time of the 90 GB Kraken2 and 110 GB GTDB-Tk
+    tarballs and held a TarInfo per member in memory meanwhile.
     """
     print("  unpacking %s" % os.path.basename(archive))
+    kwargs = {"filter": "data"} if hasattr(tarfile, "data_filter") else {}
+    rejected = getattr(tarfile, "FilterError", ())
     try:
         with tarfile.open(archive) as tf:
-            safe = []
-            for member in tf.getmembers():
+            os.makedirs(into, exist_ok=True)
+            for member in tf:
                 if _escapes(member):
                     print("  skipping %s: it would be written outside %s" % (member.name, into))
                     continue
@@ -584,22 +619,39 @@ def _extract(archive: str, into: str) -> bool:
                     # Skip device nodes and fifos.
                     print("  skipping %s: not a file, directory or link" % member.name)
                     continue
-                safe.append(member)
-            if hasattr(tarfile, "data_filter"):
-                tf.extractall(into, members=safe, filter="data")
-            else:
-                tf.extractall(into, members=safe)
+                try:
+                    tf.extract(member, into, **kwargs)  # type: ignore[arg-type]
+                except rejected as problem:
+                    # One member the filter rejects for a reason the checks above allow must not
+                    # abort a 90 GB unpack, as it does when the exception leaves this loop.
+                    print("  skipping %s: %s" % (member.name, problem))
+                    continue
+                if member.isdir():
+                    # `extractall` applies directory modes only after every member is out, so a
+                    # directory recorded read-only cannot stop its own contents from being
+                    # written. Extracting member by member needs the same guarantee, and a
+                    # reference database has no use for a mode that excludes its owner.
+                    _make_writable(os.path.join(into, member.name))
     except (OSError, tarfile.TarError) as problem:
         print("  could not unpack %s: %s" % (os.path.basename(archive), problem))
         return False
     return True
 
 
+def _make_writable(directory: str) -> None:
+    """Add owner read/write/execute to *directory*, ignoring a filesystem that refuses."""
+    try:
+        os.chmod(directory, os.stat(directory).st_mode | 0o700)
+    except OSError:
+        pass
+
+
 def _untar(archive: str, into: str) -> None:
     """`_extract`, and remove the archive once it has been unpacked.
 
-    A failed unpack keeps the archive, which is usually a truncated download that `_fetch` can
-    resume on the next run.
+    A failed unpack keeps the archive, so the reason can be read from it. It is not re-fetched on
+    the next run either: `_fetch` treats a non-empty destination as already downloaded. Delete it
+    to start over.
     """
     if _extract(archive, into):
         os.remove(archive)
@@ -674,7 +726,10 @@ CARD_URL = "https://card.mcmaster.ca/latest/data"
 #: "Finished" over zero-byte files because it does not check wget's exit status. Fetching directly
 #: also gives this module's resume and `.part` handling.
 EGGNOG_DB_VERSION = "5.0.2"
-EGGNOG_BASE_URL = "http://eggnog5.embl.de/download/emapperdb-%s" % EGGNOG_DB_VERSION
+#: HTTPS, because this is 12 GB of reference data that every `annotate --eggnog` result derives
+#: from and eggNOG publishes no checksums for these files, so the transport is the only integrity
+#: check there is. The host serves the same paths over TLS.
+EGGNOG_BASE_URL = "https://eggnog5.embl.de/download/emapperdb-%s" % EGGNOG_DB_VERSION
 #: Files `-m diamond` needs: annotation SQLite, taxonomy and DIAMOND protein database. All are
 #: gzipped on the server except the taxonomy, which is a tarball.
 EGGNOG_FILES: Tuple[str, ...] = (
@@ -759,8 +814,12 @@ def _run_downloader(name: str, target: str, small: bool) -> int:
 # Databases whose key is the install directory itself list marker files here.
 PRESENT_WHEN: Dict[str, Tuple[str, ...]] = {
     "checkm": ("taxon_marker_sets.tsv",),
-    "taxdump": ("names.dmp",),
-    "kraken2": ("hash.k2d",),
+    #: Both dumps blobology and classify_bins read, so an unpack interrupted between them is
+    #: re-installed rather than skipped. `dbcheck.DB_CONTENTS["TAXDUMP"]` requires the same two.
+    "taxdump": ("names.dmp", "nodes.dmp"),
+    #: All three files kraken2 opens. Listing hash.k2d alone let an interrupted 90 GB unpack
+    #: count as installed, which `dbcheck` then reported INCOMPLETE.
+    "kraken2": ("hash.k2d", "opts.k2d", "taxo.k2d"),
     "dbcan": ("dbCAN.hmm",),
     "kofam": ("ko_list.gz", "profiles"),
     #: Installed when the destination holds a subdirectory, as GTDB-Tk's download-db.sh checks.
@@ -771,6 +830,54 @@ PRESENT_WHEN: Dict[str, Tuple[str, ...]] = {
     #: EGGNOG_DB is the directory, because emapper takes --data_dir.
     "eggnog": ("eggnog.db", "eggnog_proteins.dmnd"),
 }
+
+
+#: Written into a database's directory by a `--small` install, so the full install of the same
+#: database is not mistaken for one that is already done.
+#:
+#: Needed because the capped builds are indistinguishable from the full ones by filename: the
+#: 8 GB Kraken2 build unpacks the same `hash.k2d`, the chr21 host index is still named `hg38.*`,
+#: and the stand-in BLAST database is deliberately called `nt` so `blastdb.find` matches it.
+#: Without the marker, `install-db --all --small` followed by `install-db kraken2 blast host`
+#: printed "already present" and left the config pointing at the test-sized data.
+#:
+#: Kept beside the data rather than in the config, because `--dir` is often shared by several
+#: configs and because deleting the directory is how a user undoes the capped install.
+SMALL_MARKER = ".metawrap2_small_install"
+
+
+def _mark_small(target: str) -> None:
+    """Record that what is in *target* is the capped `--small` build."""
+    try:
+        with open(os.path.join(target, SMALL_MARKER), "w") as fh:
+            fh.write(
+                "This directory holds the reduced --small build, for testing.\n"
+                "Delete the directory and re-run install-db without --small for the full one.\n"
+            )
+    except OSError:
+        # Only costs the full install a skipped-as-present message; not worth failing over.
+        pass
+
+
+def _small_build_present(target: str) -> bool:
+    """Was what is in *target* installed with ``--small``?"""
+    return os.path.isfile(os.path.join(target, SMALL_MARKER))
+
+
+def _capped_build_in_the_way(name: str, target: str, small: bool) -> str:
+    """Why *name* cannot be installed into *target* right now, or ``""``.
+
+    A full install is refused over a capped one instead of being written on top of it, because
+    the installers reuse what they find: `_install_host` keeps an existing `hg38.fa` (which under
+    `--small` is chr21), and `update_blastdb.pl` would add nt volumes beside the stand-in
+    database of the same name. Refusing names the directory to delete and leaves the data alone.
+    """
+    if small or not DATABASES[name].small_size or not _small_build_present(target):
+        return ""
+    return (
+        "%s holds the reduced --small build, which the full database cannot be written on top "
+        "of. Delete the directory and run this again:\n  rm -rf %s" % (target, target)
+    )
 
 
 def _already_installed(name: str, target: str, small: bool) -> bool:
@@ -884,12 +991,23 @@ def _install_blast(target: str, small: bool, jobs: int = 8) -> bool:
             return False
     else:
         print("  downloading NCBI nt with update_blastdb.pl (this is very large)")
+        # `update_blastdb.pl` has no destination option; it writes into its working directory.
+        # Without `cwd` the ~300 GB of nt volumes landed wherever the user happened to run
+        # install-db (usually $HOME, often a quota'd filesystem), and the install directory the
+        # config key was then set to stayed empty.
         if (
-            _mamba_run(MODULE_ENVS["classify_bins"], ["update_blastdb.pl", "--decompress", "nt"])
+            _mamba_run(
+                MODULE_ENVS["classify_bins"],
+                ["update_blastdb.pl", "--decompress", "nt"],
+                cwd=target,
+            )
             != 0
         ):
             return False
-    return True
+    # Checked rather than assumed: `update_blastdb.pl` exits 0 when it downloads nothing, and a
+    # bare `return True` had install-db report success and write a key pointing at an empty
+    # directory, which `check classify_bins` then reported as missing.
+    return _already_installed("blast", target, small)
 
 
 _SMALL_BLAST_SCRIPT = r"""#!/bin/bash
@@ -1395,9 +1513,13 @@ def _size_label(db: Database, small: bool) -> str:
 def _planned_text(db: Database, small: bool, on_disk: bool) -> str:
     """The size string that applies to this install: the capped one under ``--small``.
 
-    A `--small` size is only known as a download size, so it is used for both columns.
+    A ``--small`` size is the size on disk. It stands in for the download too unless the entry
+    states ``small_download``, which the locally built indexes do because what they fetch is
+    orders of magnitude smaller than what they write.
     """
     if small and db.small_size:
+        if not on_disk and db.small_download:
+            return db.small_download
         return db.small_size
     return db.on_disk if on_disk else db.download
 
@@ -1428,8 +1550,12 @@ def _human_gb(size_gb: float) -> str:
 
 
 def _held_archive_size(db: Database, small: bool) -> float:
-    """GB of archive still on disk while *db* is unpacked, or 0 if it is not deleted afterwards."""
-    if not db.archive_removed or (small and db.small_size):
+    """GB of archive still on disk while *db* is unpacked, or 0 if it is not deleted afterwards.
+
+    A ``--small`` install holds its own archive for the same reason the full one does (the capped
+    Kraken2 build is an 8 GB tarball that unpacks to 8 GB), so the capped size counts here too.
+    """
+    if not db.archive_removed:
         return 0.0
     return _planned_size(db, small, on_disk=False)
 
@@ -1447,9 +1573,10 @@ def _space_needed(names: List[str], small: bool) -> Tuple[float, str]:
         return on_disk, ""
     if len(names) == 1:
         db = DATABASES[names[0]]
+        # Read through _planned_text so a --small install is described by its own figures.
         note = "%s download + %s unpacked before the archive is removed" % (
-            db.download.lstrip("~"),
-            db.on_disk.lstrip("~"),
+            _planned_text(db, small, on_disk=False).lstrip("~"),
+            _planned_text(db, small, on_disk=True).lstrip("~"),
         )
     else:
         note = "%s on disk + %s of archives kept until they are unpacked: %s" % (
@@ -1514,7 +1641,9 @@ def _env_step(env: str, argv: List[str]) -> str:
     return "run `%s` in conda env %s" % (" ".join(argv), env)
 
 
-def _plan_steps(name: str, target: str, small: bool, present: bool) -> List[str]:
+def _plan_steps(
+    name: str, target: str, small: bool, present: bool, jobs: int = DEFAULT_PARALLEL_DBS
+) -> List[str]:
     """The steps installing *name* would run, in order."""
     if present:
         # checkm reruns setRoot on every install, because the setting lives in the conda env and
@@ -1542,12 +1671,15 @@ def _plan_steps(name: str, target: str, small: bool, present: bool) -> List[str]
         if small:
             return [
                 _fetch_step(BLAST_SMALL_SOURCE),
+                # `jobs` is `args.threads`, which the caller passes through; naming the constant
+                # here printed 3 under `-t 16`.
                 "download the complete representative prokaryote genomes it lists, %d at a time"
-                % DEFAULT_PARALLEL_DBS,
+                % jobs,
                 "build a BLAST database named nt from them with makeblastdb",
             ]
         return [
             _env_step(MODULE_ENVS["classify_bins"], ["update_blastdb.pl", "--decompress", "nt"])
+            + " (in the install directory, which is where it writes)"
         ]
     if name == "gunc":
         return [
@@ -1595,6 +1727,7 @@ def _print_plan(
     config_path: str,
     update_config: bool,
     limits_config=None,
+    jobs: int = DEFAULT_PARALLEL_DBS,
 ) -> int:
     """Print the plan for *names* and return the exit code. Writes nothing, runs nothing."""
     print("\n[dry-run] Plan only: nothing is downloaded, unpacked, indexed or written.\n")
@@ -1607,13 +1740,17 @@ def _print_plan(
         target = os.path.join(directory, name.upper())
         present = _already_installed(name, target, small)
         print("=== %s (%s) -> %s" % (name, _size_label(db, small), target))
+        blocked = _capped_build_in_the_way(name, target, small)
+        if blocked:
+            print("  would fail: %s" % blocked.replace("\n", "\n  "))
+            continue
         if present:
             print("  already present, would skip")
         else:
             missing.append(name)
             download.append(_planned_text(db, small, on_disk=False))
             on_disk.append(_planned_text(db, small, on_disk=True))
-        for step in _plan_steps(name, target, small, present):
+        for step in _plan_steps(name, target, small, present, jobs):
             print("  would %s" % step)
         if db.key and update_config:
             value = _planned_value(db, target, small)
@@ -1653,6 +1790,16 @@ def _config_path(explicit: Optional[str]) -> str:
     return explicit or find_config() or os.path.expanduser("~/.metawrap2/config.toml")
 
 
+def _toml_string(value: str) -> str:
+    """*value* as a TOML basic string, with the two characters that need escaping escaped.
+
+    A `--dir` holding a quote or a backslash (a Windows-style path, or a directory named after a
+    sample with a quote in it) produced TOML that `load_settings` could not parse afterwards, so
+    the install succeeded and every later command failed on the config it had just written.
+    """
+    return '"%s"' % value.replace("\\", "\\\\").replace('"', '\\"')
+
+
 def _set_config_keys(path: str, values: Dict[str, str]) -> None:
     """Set ``key = "value"`` under [databases] in *path*, creating the file/section if needed.
 
@@ -1678,7 +1825,7 @@ def _set_config_keys(path: str, values: Dict[str, str]) -> None:
             break
 
     for key, value in values.items():
-        entry = '%s = "%s"' % (key, value)
+        entry = "%s = %s" % (key, _toml_string(value))
         for i in range(start + 1, end):
             stripped = lines[i].lstrip()
             if stripped.split("=")[0].strip() == key and not stripped.startswith("#"):
@@ -1888,6 +2035,7 @@ def main(argv: List[str]) -> int:
             config_path,
             not args.no_config_update,
             _limits_config(args.config),
+            args.threads,
         )
 
     installed: Dict[str, str] = {}

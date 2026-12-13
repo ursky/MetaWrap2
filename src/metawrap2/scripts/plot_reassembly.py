@@ -167,7 +167,7 @@ labels = list(data)
 
 
 # start plotting data
-for rank, bin_set in enumerate(labels):
+for bin_set in labels:
     # chose a color!
     c = plot_colors[bin_set]
 
@@ -240,11 +240,9 @@ ax.set_facecolor("white")
 ax.get_xaxis().tick_bottom()
 ax.get_yaxis().tick_left()
 
-# Limit the range of the plot to only where the data is.
+# Limit the range of the plot to only where the data is. max_x was accumulated as the files were
+# read.
 plt.ylim(min_completion, 102)
-max_x = 0
-for k in data:
-    max_x = max(max_x, len(data[k]))
 plt.xlim(0, max_x)
 
 # Make sure your axis ticks are large enough to be easily read.
@@ -275,26 +273,10 @@ plt.tick_params(
 # PLOTTING THE DATA
 
 # prepare labeles
-labels = []
-for k in data:
-    labels.append(k)
-
-# make ranking system for lable distribution
-ranks = {}
-for bin_set in labels:
-    p = len(data[bin_set])
-    ranks[bin_set] = p
-rank_order = {}
-n = 0
-for n, (key, _value) in enumerate(
-    sorted(ranks.items(), key=lambda kv: (kv[1], kv[0]), reverse=True)
-):
-    rank_order[key] = n
-
+labels = list(data)
 
 # start plotting data
-
-for rank, bin_set in enumerate(labels):
+for bin_set in labels:
     # chose a color!
     c = plot_colors[bin_set]
 
@@ -334,10 +316,15 @@ for file_name in sys.argv[4:]:
         if "compl" in line:
             continue
 
-        # skip bins that are too incomplete or way too contaminated
+        # skip bins that are too incomplete or way too contaminated. The 1% completion floor is
+        # the same one the N50 and completion panels apply: with -c 0 this panel plotted bins the
+        # other two had dropped, so the three panels' ranks were over different bin sets and could
+        # not be read across.
         if float(line.split("\t")[1]) < min_completion:
             continue
         if float(line.split("\t")[2]) > max_contamination:
+            continue
+        if float(line.split("\t")[1]) < 1:
             continue
 
         # save the contamination value of each bin into a list
@@ -404,7 +391,7 @@ for k in data:
 
 
 # start plotting data
-for rank, bin_set in enumerate(labels):
+for bin_set in labels:
     # chose a color!
     c = plot_colors[bin_set]
 
@@ -412,7 +399,6 @@ for rank, bin_set in enumerate(labels):
     plt.plot(data[bin_set], lw=2.5, color=c)
 
     # add plot label
-    # x_pos = len(data[bin_set])-1-20*(len(rank_order)-rank_order[bin_set]-1)
     x_pos = len(data[bin_set]) // 3
     y_pos = _label_y(data[bin_set], x_pos)
     if y_pos is None:

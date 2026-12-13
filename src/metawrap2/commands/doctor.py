@@ -29,6 +29,7 @@ from ..command import _run_flags
 from ..config import (
     MODULE_ENVS,
     MODULE_TOOLS,
+    OPTIONAL_ENV_TOOLS,
     OPTIONAL_TOOLS_BY_MODULE,
     active_conda_root,
     conda_env_exists,
@@ -178,13 +179,23 @@ def _tools_for(module: str, env: str) -> List[str]:
     Accepts any name a user can pass to `doctor` and `install-env`:
 
     * a module (``binning``): that module's tools.
+    * a flag or tool with its own env (``mw2norm``, ``semibin2``): that env's tools.
     * an opt-in env's yaml name (``learned``): the tools that env should hold.
     * an env shared by several modules (``bins``): the union of their tools.
 
     A shared env name is not a key of MODULE_TOOLS, so a plain lookup would return no tools and
     report "0/0 tools OK". install-env runs this check after building an env.
+
+    OPTIONAL_ENV_TOOLS is read as well as OPTIONAL_TOOLS_BY_MODULE because the two are keyed
+    differently (by flag and by env base name). ``repair()`` re-checks the names it rebuilt, and
+    those come from the flag, so ``mw2norm``, ``semibin2`` and ``amber`` found nothing to probe
+    and `doctor --fix` reported them OK with "0/0 tools OK" without running anything.
     """
-    direct = MODULE_TOOLS.get(module) or OPTIONAL_TOOLS_BY_MODULE.get(module)
+    direct = (
+        MODULE_TOOLS.get(module)
+        or OPTIONAL_ENV_TOOLS.get(module)
+        or OPTIONAL_TOOLS_BY_MODULE.get(module)
+    )
     if direct:
         return list(direct)
     shared: List[str] = []

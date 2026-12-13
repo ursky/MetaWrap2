@@ -187,6 +187,27 @@ def _run_plot(out, *stats_paths):
     )
 
 
+def test_all_three_panels_filter_the_same_bins(tmp_path):
+    """The contamination panel omitted the 1% completion floor the other two apply.
+
+    With ``-c 0`` it plotted bins the N50 and completion panels had dropped, so the three panels'
+    ranks were over different bin sets and their x axes could not be read across. The script runs
+    its work at import time from ``sys.argv``, so the guard is counted in the source.
+    """
+    script = os.path.join(
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+        "src",
+        "metawrap2",
+        "scripts",
+        "plot_reassembly.py",
+    )
+    with open(script) as fh:
+        source = fh.read()
+    assert source.count('if float(line.split("\\t")[1]) < 1:') == 3
+    done = _run_plot(tmp_path, WINNERS)
+    assert done.returncode == 0, done.stderr
+
+
 @pytest.mark.parametrize(
     "stats",
     [

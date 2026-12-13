@@ -240,7 +240,9 @@ def parse_partitions(outdir: str, group: str, reliable: bool) -> Optional[Pangen
     )
 
 
-#: Columns of the per-group table.
+#: Columns of the per-group table. The three ``*_genes`` columns count gene *families*, read from
+#: ``partitions/*.txt``, while ``mean_genes_per_genome`` counts genes; the two are not comparable
+#: within a row. The names are kept because published tables and the docs use them.
 SUMMARY_COLUMNS: Tuple[str, ...] = (
     "group",
     "genomes",
@@ -294,11 +296,17 @@ SUSPECT_CLUSTER_CAVEAT = (
 
 
 def suspect_groups(summaries: Sequence[PangenomeSummary]) -> List[PangenomeSummary]:
-    """Return groups whose persistent share suggests they are not one species."""
+    """Return groups whose persistent share suggests they are not one species.
+
+    Read through :attr:`PangenomeSummary.openness`, the same figure the table reports, so a group
+    with shell and cloud families and no persistent.txt is flagged. Defaulting the persistent
+    share to 100% here read that group as entirely persistent and let the worst case through
+    unwarned.
+    """
     return [
         summary
         for summary in summaries
-        if (summary.shares.get(PERSISTENT, 100.0) < SUSPECT_PERSISTENT)
+        if summary.openness is not None and summary.openness > 100.0 - SUSPECT_PERSISTENT
     ]
 
 

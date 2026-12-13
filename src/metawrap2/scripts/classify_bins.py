@@ -16,7 +16,7 @@ import os
 import sys
 from typing import Dict, Iterator, List, Tuple
 
-from ..io.seqio import iter_fasta
+from ..io.seqio import contig_id, fasta_files, iter_fasta
 
 
 def add_to_tree(tree: dict, tax_list: List[str], length: int) -> dict:
@@ -45,8 +45,14 @@ def traverse(tree: dict, taxonomy: List[str], weight: int) -> List[str]:
             max_class = k
     if weight != 0:
         total_score = weight
+    # A zero total means every contig at this level had length 0, so no child can hold a
+    # majority. Dividing would raise ZeroDivisionError after the whole MEGABLAST stage.
+    if total_score <= 0:
+        return taxonomy
 
-    if 100 * max_score // total_score > 50:
+    # Compared as a fraction rather than as `100 * max // total > 50`, which floors to 50 for a
+    # 50.5% majority and so needed 51% to descend.
+    if max_score * 2 > total_score:
         taxonomy.append(max_class)
         taxonomy = traverse(tree[max_class][1], taxonomy, tree[max_class][0])
     else:
@@ -55,27 +61,37 @@ def traverse(tree: dict, taxonomy: List[str], weight: int) -> List[str]:
 
 
 def load_contig_taxonomy(path: str) -> Dict[str, str]:
-    """Load contig -> taxonomy-path (semicolon-delimited) from a two-column table."""
+    """Load contig -> taxonomy-path (semicolon-delimited) from a two-column table.
+
+    Keyed on :func:`contig_id`, the same identity the bins are read with, so the two sides of the
+    join cannot disagree about where a header ends.
+    """
     taxonomy = {}
     with open(path) as fh:
         for line in fh:
             cut = line.strip().split("\t")
             if len(cut) < 2:
                 continue
-            taxonomy[cut[0]] = cut[1]
+            taxonomy[contig_id(cut[0])] = cut[1]
     return taxonomy
 
 
 def consensus_taxonomy(contig_taxonomy_tab: str, bin_folder: str) -> Iterator[Tuple[str, str]]:
-    """Yield ``(bin_filename, consensus_lineage)`` for each bin in *bin_folder*."""
+    """Yield ``(bin_filename, consensus_lineage)`` for each bin in *bin_folder*.
+
+    Only FASTA files are read, and only their contig ids are looked up. Keying on the whole
+    header left every metaBAT2 bin unmatched, since metaBAT2 appends depth fields to it, and the
+    bin folder also holds stats tables and tool subdirectories once another module has run.
+    """
     taxonomy = load_contig_taxonomy(contig_taxonomy_tab)
-    for filename in os.listdir(bin_folder):
+    for path in fasta_files(bin_folder):
         tax_tree: dict = {}
-        for header, seq in iter_fasta(os.path.join(bin_folder, filename)):
-            if header in taxonomy:
-                tax_tree = add_to_tree(tax_tree, taxonomy[header].split(";"), len(seq))
+        for header, seq in iter_fasta(path):
+            name = contig_id(header)
+            if name in taxonomy:
+                tax_tree = add_to_tree(tax_tree, taxonomy[name].split(";"), len(seq))
         consensus = traverse(tax_tree, [], 0)
-        yield filename, ";".join(consensus)
+        yield os.path.basename(path), ";".join(consensus)
 
 
 def main(argv: List[str]) -> int:

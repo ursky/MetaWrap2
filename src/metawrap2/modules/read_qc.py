@@ -20,9 +20,11 @@ import re
 import shutil
 from typing import List, NamedTuple, Optional, Tuple
 
+from .. import cleanup as _cleanup
 from ..cliformat import make_parser
 from ..config import MODULE_ENVS, load_settings
 from ..io import reads as _reads
+from ..io.reads import FASTQ_SUFFIXES
 from ..io.seqio import smart_open
 from ..scripts import select_human_reads, skip_human_reads
 from ._common import (
@@ -172,17 +174,38 @@ def _parse_args(argv: List[str]) -> argparse.Namespace:
         help="the input is one file of interleaved paired reads; it is split "
         "into mates first, then processed as paired",
     )
+    _cleanup.add_cleanup_arg(
+        p,
+        "the host reads bmtagger pulled out (host_reads_1/2.fastq, which can be most of a "
+        "contaminated library) and any trimmed or de-interleaved copy left in the output "
+        "directory",
+        kept="The clean reads, both FastQC reports and the trimmer's own report are kept.",
+    )
     p.add_argument("--config", help="path to metawrap2.toml")
     return p.parse_args(argv)
 
 
-def _sample_name(reads_1: str) -> str:
-    """Sample name from a *_1.fastq(.gz) file, matching the original ${tmp%_*} behavior."""
-    base = os.path.basename(reads_1)
-    for token in ("_1.fastq", "_1.fq"):
-        if token in base:
-            return base.split(token)[0]
-    return os.path.splitext(base)[0]
+def cleanup_targets(out_dir: str, sample: str, mates: int = 2) -> List[str]:
+    """What ``--cleanup`` removes from a read_qc run.
+
+    The host reads are the large one: bmtagger writes every read it matched to its own file, which
+    on a host-contaminated library is most of the input. Nothing in MetaWrap2 reads them, and the
+    study driver declares only ``final_pure_reads_*`` as this step's outputs.
+
+    The rest are the copies this module makes to hand a tool a file it can read: the trimmed pair
+    (removed already when bmtagger ran), the mates of an interleaved input, and bmtagger's own
+    list and scratch directory. The clean reads, the FastQC reports, ``fastp.json`` and Trim
+    Galore's trimming reports are not targets.
+    """
+    targets = [
+        os.path.join(out_dir, "bmtagger_tmp"),
+        os.path.join(out_dir, "%s.bmtagger.list" % sample),
+    ]
+    for mate in range(1, mates + 1):
+        targets.append(os.path.join(out_dir, "host_reads_%d.fastq" % mate))
+        targets.append(os.path.join(out_dir, "trimmed_%d.fastq" % mate))
+        targets.append(os.path.join(out_dir, "%s_deinterleaved_%d.fastq" % (sample, mate)))
+    return targets
 
 
 def _trim_stem(path: str) -> str:
@@ -192,7 +215,7 @@ def _trim_stem(path: str) -> str:
     was given (which may be a decompressed or de-interleaved intermediate).
     """
     base = os.path.basename(path)
-    for suffix in (".fastq.gz", ".fq.gz", ".fastq", ".fq"):
+    for suffix in FASTQ_SUFFIXES:
         if base.endswith(suffix):
             return base[: -len(suffix)]
     return os.path.splitext(base)[0]
@@ -204,14 +227,22 @@ def _is_ours(path: str, out_dir: str) -> bool:
     return os.path.abspath(path).startswith(out_abs)
 
 
+#: Compression extensions this module unpacks before handing a file to a trimmer. Both are
+#: accepted by the module's own input check (`check_fastq` reads through `smart_open`) and
+#: advertised in its help, and neither fastp nor Trim Galore reads bzip2. Only ``.gz`` used to be
+#: unpacked, so a ``.bz2`` input reached the trimmer untouched and failed inside it.
+COMPRESSED_SUFFIXES = (".gz", ".bz2")
+
+
 def _decompress(path: str, out_dir: str) -> str:
-    """If *path* is gzipped, decompress it into *out_dir* and return the plain path.
+    """If *path* is compressed, decompress it into *out_dir* and return the plain path.
 
     Under --dry-run nothing is written; the path the copy would have is returned.
     """
-    if not path.endswith(".gz"):
+    suffix = next((s for s in COMPRESSED_SUFFIXES if path.endswith(s)), None)
+    if suffix is None:
         return path
-    dest = os.path.join(out_dir, os.path.basename(path)[:-3])
+    dest = os.path.join(out_dir, os.path.basename(path)[: -len(suffix)])
     if dry_run():
         comm("(dry run) would decompress %s to %s" % (path, dest))
         return dest
@@ -534,7 +565,10 @@ def main(argv: List[str]) -> int:
             warning("%s already exists." % args.output)
         ensure_dir(args.output)
 
-        sample = _sample_name(args.reads_1)
+        # io.reads.sample_name, as every other module uses, so one sample has one name across a
+        # run. A private helper here derived "s_R1.fastq" from s_R1.fastq.gz and "x.fastq" from a
+        # single-end x.fastq.gz, and the module's own help advertises _R1/_R2.
+        sample = _reads.sample_name(args.reads_1)
 
         # Interleaved input is split into mates and then handled as paired: Trim Galore has no
         # interleaved mode, and single-end handling would lose the pairing.
@@ -687,6 +721,15 @@ def main(argv: List[str]) -> int:
             }:
                 comm("removing intermediate file %s" % path)
                 os.remove(path)
+
+        # Last, with the clean reads written. `final` is never a target, so the user's own reads
+        # are safe even where --skip-trimming --skip-bmtagger made them a straight copy.
+        if args.cleanup:
+            announcement("REMOVING THE QC INTERMEDIATE FILES")
+            _cleanup.Cleaner(args.output, keep=[args.reads_1, args.reads_2]).remove(
+                cleanup_targets(args.output, sample, mates=len(final)),
+                "the QC intermediates and the host reads",
+            )
 
         announcement("READ QC PIPELINE COMPLETE!!!")
     finally:

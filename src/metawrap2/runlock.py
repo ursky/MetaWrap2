@@ -23,11 +23,16 @@ import os
 import socket
 import sys
 import time
+import uuid
 from types import TracebackType
 from typing import Any, Dict, Optional, Type
 
 #: Lock filename inside the output directory.
 LOCK_NAME = ".metawrap2.lock"
+
+#: How many times to retry the atomic create after taking over a stale or forced lock, before
+#: reporting that something keeps re-creating the file.
+TAKEOVER_ATTEMPTS = 20
 
 
 class LockHeld(Exception):
@@ -53,6 +58,9 @@ def _identity() -> Dict[str, Any]:
         "user": user,
         "command": list(sys.argv),
         "started": time.strftime("%Y-%m-%dT%H:%M:%S"),
+        # Identifies the file on disk as this object's. pid and host do not: a forced second run
+        # replaces the file, and the first run's release() then removed the second run's lock.
+        "token": uuid.uuid4().hex,
     }
 
 
@@ -96,6 +104,16 @@ def is_stale(record: Dict[str, Any]) -> bool:
     return not _process_alive(pid)
 
 
+def _held_message(output_dir: str, record: Dict[str, Any], path: str) -> str:
+    return (
+        "%s is already in use by another MetaWrap2 run (%s).\n"
+        "Two runs writing one output directory overwrite each other's intermediates, so this run "
+        "is stopping.\n"
+        "If that run is no longer running, delete %s, or re-run with --force."
+        % (output_dir, describe(record), path)
+    )
+
+
 def describe(record: Dict[str, Any]) -> str:
     return "pid %s on %s as %s, started %s" % (
         record.get("pid", "?"),
@@ -119,15 +137,18 @@ class RunLock:
         self.enabled = enabled
         self.path = lock_path(output_dir)
         self.acquired = False
+        #: The token of the record this object wrote, so release() can recognise its own file.
+        self.token: Optional[str] = None
 
     def acquire(self) -> Optional[str]:
         """Take the lock. Returns a note to log, or None. Raises LockHeld if it is held."""
         if not self.enabled:
             return None
         os.makedirs(self.output_dir, exist_ok=True)
-        payload = json.dumps(_identity(), indent=2, sort_keys=True) + "\n"
+        identity = _identity()
+        payload = json.dumps(identity, indent=2, sort_keys=True) + "\n"
         note = None
-        while True:
+        for _attempt in range(TAKEOVER_ATTEMPTS):
             try:
                 fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
             except FileExistsError:
@@ -140,29 +161,49 @@ class RunLock:
                 elif self.force:
                     note = "--force: taking the lock from %s" % describe(record)
                 else:
-                    raise LockHeld(
-                        "%s is already in use by another MetaWrap2 run (%s).\n"
-                        "Two runs writing one output directory overwrite each other's "
-                        "intermediates, so this run is stopping.\n"
-                        "If that run is no longer running, delete %s, or re-run with --force."
-                        % (self.output_dir, describe(record), self.path)
-                    )
-                try:
-                    os.remove(self.path)
-                except OSError as exc:
-                    if exc.errno != errno.ENOENT:
-                        raise
+                    raise LockHeld(_held_message(self.output_dir, record, self.path))
+                self._remove_if_still(record)
                 continue
             with os.fdopen(fd, "w") as fh:
                 fh.write(payload)
             self.acquired = True
+            self.token = identity["token"]
             return note
+        # Another process keeps re-creating the file as fast as this one removes it. Reported
+        # rather than spun on forever.
+        raise LockHeld(
+            "%s could not be locked after %d attempts: another process keeps re-creating %s. "
+            "Check for a loop of MetaWrap2 runs on this directory."
+            % (self.output_dir, TAKEOVER_ATTEMPTS, self.path)
+        )
+
+    def _remove_if_still(self, record: Optional[Dict[str, Any]]) -> None:
+        """Remove the lock file only while it still holds *record*.
+
+        Two runs that both read one stale record both decided to take it over; the loser then
+        removed the winner's fresh lock and created its own, so both ran. Re-reading the record
+        before the remove closes that: the loser now sees a different token, leaves the file
+        alone, and the next ``O_EXCL`` attempt reports the winner as the holder.
+        """
+        current = read(self.output_dir)
+        if current is not None and current.get("token") != (record or {}).get("token"):
+            return
+        try:
+            os.remove(self.path)
+        except OSError as exc:
+            if exc.errno != errno.ENOENT:
+                raise
 
     def release(self) -> None:
-        """Remove the lock, but only if this object took it."""
+        """Remove the lock, but only if this object's record is still the one on disk."""
         if not self.acquired:
             return
         self.acquired = False
+        record = read(self.output_dir)
+        if record is not None and record.get("token") != self.token:
+            # A --force run took the lock from under this one; removing the file now would leave
+            # that run unprotected.
+            return
         try:
             os.remove(self.path)
         except OSError:

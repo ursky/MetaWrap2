@@ -108,3 +108,42 @@ def test_a_bin_the_quantifier_left_out_is_scored_as_zero_not_dropped(tmp_path):
     full = abundance.score(str(complete), truth)
     assert "abundance_missing_bins" not in full
     assert full["abundance_spearman"] == 1.0
+
+
+def test_samples_the_truth_does_not_name_are_reported_and_counted(tmp_path):
+    """A one-sample correlation is not reported as the mean over ten samples.
+
+    The unmatched columns were skipped silently, so a renamed extraction directory or a quantifier
+    that spells a column ``sample_0.fastq`` left ``abundance_spearman`` covering one sample while
+    reading like the ten-sample mean.
+    """
+    table = write_table(
+        tmp_path / "bin_abundance_table.tsv",
+        ["sample_0", "sample_1", "sample_2"],
+        [("bin.1", [0.1, 0.1, 0.1]), ("bin.2", [0.2, 0.2, 0.2]), ("bin.3", [0.7, 0.7, 0.7])],
+    )
+    truth = {"sample_0": {"bin.1": 0.1, "bin.2": 0.2, "bin.3": 0.7}}
+    said = []
+    scored = abundance.score(table, truth, say=said.append)
+    assert scored["abundance_samples_scored"] == 1.0
+    report = "\n".join(said)
+    assert "2 of 3 sample column(s) are not in the truth" in report, report
+    assert "sample_1" in report and "sample_2" in report
+
+
+def test_a_sample_with_one_truth_bin_is_counted_out_rather_than_passed_over(tmp_path):
+    """A sample the correlations cannot use is named, and is not in the sample count."""
+    table = write_table(
+        tmp_path / "bin_abundance_table.tsv",
+        ["sample_0", "sample_1"],
+        [("bin.1", [0.3, 0.3]), ("bin.2", [0.7, 0.7])],
+    )
+    truth = {
+        "sample_0": {"bin.1": 0.3, "bin.2": 0.7},
+        "sample_1": {"bin.1": 1.0},
+    }
+    said = []
+    scored = abundance.score(table, truth, say=said.append)
+    assert scored["abundance_samples_scored"] == 1.0
+    assert "fewer than two bins in the truth" in "\n".join(said)
+    assert "sample_1" in "\n".join(said)

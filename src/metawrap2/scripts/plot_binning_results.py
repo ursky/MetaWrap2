@@ -33,6 +33,20 @@ def _bin_set_label(path):
     return os.path.splitext(base)[0]
 
 
+def _label_step(span: float, count: int) -> float:
+    """How far apart the bin-set labels sit down (or up) a panel's y axis.
+
+    Float division, and 0 when there are no bin sets. Two integer floor divisions put every label
+    on one line at the common thresholds: a run with six bin sets and -x 10 gave 10 // 6 // 2 == 0,
+    so the whole legend stacked at the bottom of the contamination panel, and -c 90 did the same at
+    the top of the completion panel. With no .stats.tsv files at all the first division raised
+    ZeroDivisionError after the binning had already succeeded.
+    """
+    if count <= 0:
+        return 0.0
+    return span / float(count) / 2.0
+
+
 data = {}
 max_x = 0
 # loop over all bin .stats files
@@ -113,11 +127,9 @@ ax.set_facecolor("white")
 ax.get_xaxis().tick_bottom()
 ax.get_yaxis().tick_left()
 
-# Limit the range of the plot to only where the data is.
+# Limit the range of the plot to only where the data is. max_x was accumulated as the files were
+# read.
 plt.ylim(min_completion, 105)
-max_x = 0
-for values in data.values():
-    max_x = max(max_x, len(values))
 plt.xlim(0, max_x)
 
 # Tick label size.
@@ -153,11 +165,10 @@ plt.tick_params(
 labels = list(data)
 
 # plot the data and labels
-N = len(labels)
-y_increment = (100 - min_completion) // N // 2
+y_increment = _label_step(100 - min_completion, len(labels))
 y_pos = 100 - y_increment
 
-for rank, bin_set in enumerate(labels):
+for bin_set in labels:
     # bin set colour
     c = plot_colors[bin_set]
 
@@ -263,16 +274,13 @@ plt.tick_params(
 
 # PLOTTING THE DATA
 # prepare labels
-labels = []
-for k in data:
-    labels.append(k)
+labels = list(data)
 
 # plot the data and labels
-N = len(labels)
-y_increment = max_contamination // N // 2
+y_increment = _label_step(max_contamination, len(labels))
 y_pos = y_increment
 
-for rank, bin_set in enumerate(labels):
+for bin_set in labels:
     # bin set colour
     c = plot_colors[bin_set]
 
@@ -291,11 +299,13 @@ for rank, bin_set in enumerate(labels):
 # add plot and axis titles and adjust the edges
 plt.title("Bin contamination ranking", fontsize=26)
 plt.xlabel("Ascending contamination rank", fontsize=16)
-plt.ylabel("Estimated bin contamination (log scale)", fontsize=16)
+# The axis is linear: the set_yscale("log") call above is commented out, and the label used to say
+# "log scale", so contamination read off the figure was wrong by a power of ten.
+plt.ylabel("Estimated bin contamination", fontsize=16)
 plt.gcf().subplots_adjust(right=0.9)
 
 # save figure
-print("Saving figures binning_results.eps and binning_results.png ...")
+print("Saving figure binning_results.png ...")
 plt.tight_layout(w_pad=10)
 plt.subplots_adjust(top=0.92, right=0.90, left=0.08)
 plt.savefig("binning_results.png", format="png", dpi=300)

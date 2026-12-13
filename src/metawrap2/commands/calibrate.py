@@ -109,7 +109,10 @@ def summarise(found: Dict[str, List[Dict[str, Any]]]) -> List[Dict[str, Any]]:
     for module in sorted(found):
         entries = found[module]
         ratios = [_ratio(e) for e in entries]
-        memories = [e["peak_rss_bytes"] for e in entries if e["peak_rss_bytes"]]
+        # Keep the whole entry, not just the number: a peak RSS is only meaningful beside the input
+        # size of the step it came from, and not every step records one.
+        measured = [e for e in entries if e["peak_rss_bytes"]]
+        memories = [e["peak_rss_bytes"] for e in measured]
         # Only steps with both a grant and a measured peak are compared. Older runs have no grant.
         against_grant = [
             e for e in entries if e.get("granted_memory_gb") and e.get("peak_rss_bytes")
@@ -129,8 +132,8 @@ def summarise(found: Dict[str, List[Dict[str, Any]]]) -> List[Dict[str, Any]]:
                 "mean_output_ratio": sum(ratios) / len(ratios) if ratios else None,
                 "max_peak_rss_bytes": max(memories) if memories else None,
                 "max_rss_per_input_gb": (
-                    max(m / (e["input_bytes"] / 1024**3) for m, e in zip(memories, entries))
-                    if memories
+                    max(e["peak_rss_bytes"] / (e["input_bytes"] / 1024**3) for e in measured)
+                    if measured
                     else None
                 ),
                 "runs_with_grant": len(against_grant),

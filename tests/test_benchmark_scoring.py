@@ -282,3 +282,67 @@ def test_a_cohort_assembly_is_fed_one_concatenated_pair_not_a_comma_list(tmp_pat
             8,
             64,
         )
+
+
+def test_a_summed_metric_shows_how_many_samples_each_variant_covers():
+    """The table prints the sample count, and says so loudly when the counts differ.
+
+    The results TSV is appended to and shared by every run of a dataset, so one variant can be
+    re-run with --max-samples while the others were run on more. A summed count metric then ranks
+    on the sample count: two rows of 10 bins beat one row of 12 with nothing in the table saying
+    one total covers two samples.
+    """
+    rows = [
+        row("v1", "bins_high_quality", 10, sample="sample_0"),
+        row("v1", "bins_high_quality", 10, sample="sample_1"),
+        row("v1", "cpu_hours", 2.0, sample="sample_0"),
+        row("v2", "bins_high_quality", 12, sample="sample_0"),
+        row("v2", "cpu_hours", 2.0, sample="sample_0"),
+    ]
+    ranked = scoring.value_against_cost(rows, "bins_high_quality")
+    assert [(r.variant, r.value, r.samples) for r in ranked] == [("v1", 20.0, 2), ("v2", 12.0, 1)]
+
+    table = scoring.format_scores(ranked)
+    assert "samples" in table.splitlines()[2]
+    (winner,) = [ln for ln in table.splitlines() if ln.split()[:2] == ["v1", "bins_high_quality"]]
+    assert winner.split()[4] == "2"
+    assert "NOT COMPARABLE" in table and "v1 over 2, v2 over 1" in table
+
+
+def test_an_equal_sample_count_is_reported_without_the_warning():
+    """Variants measured on the same samples rank normally, with no comparability warning."""
+    rows = [
+        row("v1", "bins_high_quality", 10, sample="sample_0"),
+        row("v2", "bins_high_quality", 12, sample="sample_0"),
+        row("v1", "cpu_hours", 2.0, sample="sample_0"),
+        row("v2", "cpu_hours", 2.0, sample="sample_0"),
+    ]
+    table = scoring.format_scores(scoring.value_against_cost(rows, "bins_high_quality"))
+    assert "NOT COMPARABLE" not in table
+
+
+def test_every_metric_a_comparison_can_declare_has_a_pooling_rule():
+    """A correlation is averaged over samples, not summed, because its unit says so.
+
+    An abundance correlation with no declared unit would be summed the moment a quantifier
+    comparison recorded per-sample rows, giving values above 1 and a ranking on the sample count.
+    """
+    for metric in ("abundance_spearman", "abundance_pearson", "abundance_l1_similarity"):
+        assert scoring.UNITS[metric] in scoring._AVERAGED_UNITS, metric
+    rows = [
+        row("v", "abundance_spearman", 0.9, sample="sample_0"),
+        row("v", "abundance_spearman", 0.7, sample="sample_1"),
+    ]
+    (ranked,) = scoring.value_against_cost(rows, "abundance_spearman")
+    assert ranked.value == pytest.approx(0.8)
+    # Every metric the shipped comparisons rank on is one the registry accepts.
+    for comparison in registry.load_configurations().values():
+        assert set(comparison.metrics) <= scoring.KNOWN_METRICS, comparison.name
+
+
+def test_a_metric_ranked_against_itself_reports_it_as_the_cost_too():
+    """`--metric cpu_hours --cost-metric cpu_hours` shows the cost, not "unmeasured"."""
+    rows = [row("v", "cpu_hours", 4.0, sample="sample_0")]
+    (ranked,) = scoring.value_against_cost(rows, "cpu_hours", cost_metric="cpu_hours")
+    assert ranked.value == 4.0 and ranked.cost == 4.0
+    assert "unmeasured" not in ranked.describe()

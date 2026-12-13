@@ -101,8 +101,9 @@ class GenomeProfile:
     snvs: Optional[int]
     #: Positions whose major allele differs from the reference.
     consensus_snvs: Optional[int]
-    #: Divergent sites per kb of compared sequence, as inStrain reports it.
-    divergent_site_density: Optional[float]
+    #: Positions that differ from the reference, as inStrain's ``divergent_site_count``. A count,
+    #: not a density. Parsed for callers that want it; no output column carries it.
+    divergent_sites: Optional[int]
 
     @property
     def breadth_ratio(self) -> Optional[float]:
@@ -156,7 +157,11 @@ class GenomeComparison:
 
     @property
     def population_snv_distance(self) -> Optional[float]:
-        """Population SNVs per megabase of compared sequence, or None without the breadth.
+        """Population SNVs per genome equivalent of compared sequence, or None without breadth.
+
+        ``percent_compared`` is a share of the genome, so the denominator is one whole-genome
+        equivalent, which is what the output column ``population_snvs_per_genome_fraction`` says.
+        Reading it as a per-megabase rate overstates the figure by the genome size in Mb.
 
         A rate, so comparisons over different breadths can be compared. Not an absolute SNP
         distance; see the module docstring.
@@ -213,7 +218,7 @@ PROFILE_COLUMNS = {
     "diversity": "nucl_diversity",
     "snvs": "SNV_count",
     "consensus_snvs": "SNS_count",
-    "density": "divergent_site_count",
+    "divergent_sites": "divergent_site_count",
 }
 
 #: inStrain's compare table stores these as fractions, while its documentation quotes popANI as a
@@ -258,7 +263,7 @@ def parse_profile(path: str, sample: str) -> List[GenomeProfile]:
                     nucleotide_diversity=_as_float(row.get(PROFILE_COLUMNS["diversity"])),
                     snvs=_as_int(row.get(PROFILE_COLUMNS["snvs"])),
                     consensus_snvs=_as_int(row.get(PROFILE_COLUMNS["consensus_snvs"])),
-                    divergent_site_density=_as_float(row.get(PROFILE_COLUMNS["density"])),
+                    divergent_sites=_as_int(row.get(PROFILE_COLUMNS["divergent_sites"])),
                 )
             )
     return out

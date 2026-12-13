@@ -8,6 +8,7 @@ grouping that maximises the union of assemblable k-mers is the one that puts eac
 
 from __future__ import annotations
 
+import argparse
 import csv
 import json
 import os
@@ -16,7 +17,7 @@ import shlex
 import pytest
 from test_grouping import _sketch_zip
 
-from metawrap2 import command, utils
+from metawrap2 import checkpoint, command, utils
 from metawrap2.modules import _common, group_samples
 
 #: Two organisms. Samples A and B hold the first at half the pooling threshold, C and D the second.
@@ -215,6 +216,63 @@ def test_a_user_supplied_partition_is_used_as_written(tmp_path, reads, config, m
     assert groups["A"] != groups["B"]
 
 
+def test_a_user_supplied_partition_keeps_the_group_names_it_came_with(
+    tmp_path, reads, config, monkeypatch
+):
+    """The names reached groups.tsv as G00/G01, so every later step was named after the renaming.
+
+    Feeding the output back in produced a third naming, and the mapping back to the user's names
+    survived only in the stats table's members column.
+    """
+    table = tmp_path / "mine.tsv"
+    table.write_text("sample\tgroup\nA\tsite1\nB\tsite2\nC\tsite1\nD\tsite2\n")
+    out, _recorded = _run_module(
+        tmp_path,
+        reads,
+        config,
+        monkeypatch,
+        extra=["--grouper", "none", "--groups-from", str(table)],
+    )
+    assert _groups(out) == {"A": "site1", "B": "site2", "C": "site1", "D": "site2"}
+    with open(os.path.join(out, group_samples.STATS_TABLE)) as fh:
+        rows = [line.split("\t") for line in fh.read().splitlines()[1:]]
+    assert sorted(row[0] for row in rows) == ["site1", "site2"]
+
+
+def test_two_read_sets_of_one_sample_name_are_refused(tmp_path, config, capsys):
+    """Names come from file names, so two cohorts sharing accession basenames collide.
+
+    A collision put both read sets under one group name, and the per-sample count check compares
+    only counts, so nothing failed.
+    """
+    for run_name in ("runA", "runB"):
+        directory = tmp_path / run_name
+        directory.mkdir()
+        for mate in (1, 2):
+            (directory / ("S1_%d.fastq" % mate)).write_text("@r1\nACGTACGTAC\n+\nIIIIIIIIII\n")
+    argv = ["-o", str(tmp_path / "out"), "--config", config] + [
+        str(tmp_path / run_name / ("S1_%d.fastq" % mate))
+        for run_name in ("runA", "runB")
+        for mate in (1, 2)
+    ]
+    with pytest.raises(SystemExit):
+        group_samples.main(argv)
+    printed = capsys.readouterr().out
+    assert "both called 'S1'" in printed and "rename" in printed
+
+
+def test_a_read_path_holding_a_comma_survives_the_sketch_manifest(tmp_path):
+    """manysketch reads the manifest as CSV, and hand-interpolated rows made extra fields."""
+    path = tmp_path / "manysketch.csv"
+    group_samples.write_sketch_manifest(
+        [("S1", "/data/run,2/S1_1.fastq", "/data/run,2/S1_2.fastq")], str(path)
+    )
+    with open(str(path), newline="") as fh:
+        rows = list(csv.reader(fh))
+    assert rows[0] == ["name", "read1", "read2"]
+    assert rows[1] == ["S1", "/data/run,2/S1_1.fastq", "/data/run,2/S1_2.fastq"]
+
+
 def test_the_memory_ceiling_limits_the_largest_group(tmp_path, reads, config, monkeypatch):
     """With a ceiling of one hash no group may hold two organisms' worth of k-mers."""
     out, _recorded = _run_module(
@@ -310,6 +368,111 @@ def test_a_resume_skips_the_stages_that_finished(tmp_path, reads, config, monkey
     # Neither sourmash command runs again, and the groups are left as they were.
     assert again == []
     assert _groups(out)["A"] == _groups(out)["B"]
+
+
+def test_a_resume_does_not_reuse_a_partition_chosen_under_other_parameters(
+    tmp_path, reads, config, monkeypatch, capsys
+):
+    """The marker recorded only that the stage had finished once, so a re-run at another -k kept
+    the first partition while grouping.json and every later step claimed the new one.
+
+    The sketches and the comparison are still reused: they do not depend on how the groups are
+    chosen, which is the cheap part of the step and the only part redone.
+    """
+    out, _recorded = _run_module(tmp_path, reads, config, monkeypatch, extra=["-k", "2"])
+    assert _groups(out)["A"] != _groups(out)["C"]
+    command.runner.configure(resume=True)
+    again: list = []
+    monkeypatch.setattr(group_samples, "run", _fake_sourmash(again, tmp_path))
+    assert group_samples.main(["-o", out, "-t", "2", "--config", config, "-k", "1", *reads]) == 0
+    assert again == []
+    assert len(set(_groups(out).values())) == 1
+    assert _record(out)["parameters"]["requested_groups"] == 1
+    assert "settings that decide the partition changed" in capsys.readouterr().out
+
+
+def test_a_resume_reads_a_supplied_partition_again_when_its_table_was_edited(
+    tmp_path, reads, config, monkeypatch
+):
+    """The fingerprint holds the table rather than its path, so an edit is a change of parameters."""
+    table = tmp_path / "mine.tsv"
+    table.write_text("sample\tgroup\nA\tleft\nB\tright\nC\tleft\nD\tright\n")
+    extra = ["--grouper", "none", "--groups-from", str(table)]
+    out, _recorded = _run_module(tmp_path, reads, config, monkeypatch, extra=extra)
+    assert _groups(out) == {"A": "left", "B": "right", "C": "left", "D": "right"}
+    table.write_text("sample\tgroup\nA\tleft\nB\tleft\nC\tright\nD\tright\n")
+    command.runner.configure(resume=True)
+    monkeypatch.setattr(group_samples, "run", _fake_sourmash([], tmp_path))
+    assert group_samples.main(["-o", out, "-t", "2", "--config", config, *extra, *reads]) == 0
+    assert _groups(out) == {"A": "left", "B": "left", "C": "right", "D": "right"}
+
+
+def test_a_resume_with_the_same_parameters_keeps_the_partition_it_chose(
+    tmp_path, reads, config, monkeypatch
+):
+    """The same settings leave a finished grouping alone, so a resume costs nothing."""
+    out, _recorded = _run_module(tmp_path, reads, config, monkeypatch, extra=["-k", "2"])
+    before = _groups(out)
+    chosen = os.path.getmtime(os.path.join(out, group_samples.GROUPS_TABLE))
+    command.runner.configure(resume=True)
+    monkeypatch.setattr(group_samples, "run", _fake_sourmash([], tmp_path))
+    assert group_samples.main(["-o", out, "-t", "2", "--config", config, "-k", "2", *reads]) == 0
+    assert _groups(out) == before
+    assert os.path.getmtime(os.path.join(out, group_samples.GROUPS_TABLE)) == chosen
+
+
+def test_a_resume_given_a_different_cohort_of_the_same_size_is_refused(
+    tmp_path, reads, config, monkeypatch, capsys
+):
+    """The sketches are reused on a resume, and a count check cannot tell one cohort from another.
+
+    The partition would have been chosen over the sketched cohort and written under its names, so
+    the groups table would describe samples this run was never given.
+    """
+    out, _recorded = _run_module(tmp_path, reads, config, monkeypatch, extra=["-k", "2"])
+    other = tmp_path / "other"
+    other.mkdir()
+    swapped = []
+    for sample in "EFGH":
+        for mate in (1, 2):
+            path = other / ("%s_%d.fastq" % (sample, mate))
+            path.write_text("@r1\nACGTACGTAC\n+\nIIIIIIIIII\n")
+            swapped.append(str(path))
+    command.runner.configure(resume=True)
+    monkeypatch.setattr(group_samples, "run", _fake_sourmash([], tmp_path))
+    with pytest.raises(SystemExit):
+        group_samples.main(["-o", out, "-t", "2", "--config", config, "-k", "2", *swapped])
+    printed = capsys.readouterr().out
+    assert "A, B, C, D" in printed and "E, F, G, H" in printed
+    assert "--force" in printed
+
+
+def test_every_setting_that_decides_the_partition_is_in_the_stage_fingerprint():
+    """A setting left out of it is a partition reused under parameters that no longer hold."""
+    args = group_samples._parse_args(["-o", "out", "A_1.fastq", "A_2.fastq"])
+
+    def digest(samples=("A", "B"), budget_kmers=7e8, given=None, **changed):
+        namespace = argparse.Namespace(**{**vars(args), **changed})
+        return checkpoint.params_fingerprint(
+            group_samples.stage_parameters(
+                namespace, list(samples), budget_kmers=budget_kmers, given=given
+            )
+        )
+
+    base = digest()
+    assert digest(grouper="linkage") != base
+    assert digest(ksize=31) != base
+    assert digest(t_low=3.0) != base
+    assert digest(t_pool=20.0) != base
+    assert digest(seed=1) != base
+    assert digest(groups=2) != base
+    assert digest(budget_kmers=5e8) != base
+    assert digest(budget_kmers=None) != base
+    assert digest(samples=("A", "C")) != base
+    assert digest(given={"A": "left", "B": "right"}) != base
+    # A resource grant is not one of them: only the ceiling the memory grant converts to is, and
+    # that arrives as budget_kmers. Otherwise a resume with a different -t would re-group.
+    assert digest(threads=64) == base
 
 
 def test_a_partition_missing_a_sample_is_refused_with_the_names(

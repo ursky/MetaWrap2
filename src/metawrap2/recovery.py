@@ -21,7 +21,7 @@ import os
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Sequence, Set, Tuple
 
-from .io.seqio import contig_id, iter_fasta
+from .io.seqio import contig_id, fasta_files, iter_fasta
 
 #: Printed with every binned-fraction figure.
 UNBINNED_CAVEAT = (
@@ -86,23 +86,45 @@ def contig_lengths(path: str) -> Dict[str, int]:
     return {contig_id(header): len(seq) for header, seq in iter_fasta(path)}
 
 
-def binned_contigs(
-    bins_dir: str, extensions: Sequence[str] = (".fa", ".fasta", ".fna")
-) -> Set[str]:
+def binned_contigs(bins_dir: str) -> Set[str]:
     """Every contig name appearing in any bin in *bins_dir*.
 
     Returned as a set because a contig can appear in more than one bin, for example in overlapping
     bin sets from different binners.
+
+    The bins are enumerated through :func:`metawrap2.io.seqio.fasta_files`, as everywhere else a
+    directory of bins is read: it takes all of ``constants.FASTA_EXTENSIONS`` and the gzipped
+    forms, and leaves out ``unbinned.fasta``. The local scan this replaced dropped ``.fas`` and
+    the gzipped forms and counted the unbinned catch-all as a bin, which would have reported
+    almost all of an assembly as binned for a ``concoct_bins`` directory.
     """
     found: Set[str] = set()
     if not os.path.isdir(bins_dir):
         return found
-    for name in sorted(os.listdir(bins_dir)):
-        if not name.endswith(tuple(extensions)):
-            continue
-        for header, _seq in iter_fasta(os.path.join(bins_dir, name)):
+    for path in fasta_files(bins_dir):
+        for header, _seq in iter_fasta(path):
             found.add(contig_id(header))
     return found
+
+
+def matched_contigs(found: Set[str], lengths: Dict[str, int]) -> Set[str]:
+    """The assembly contigs *found* names, by assembly name.
+
+    bin_refinement rewrites bin headers with '=' replaced by '_' (`_fix_contig_naming`) and hands
+    the recovery measurement the assembly as the user gave it, so an assembly whose headers hold
+    '=' matched nothing and the table reported 0% of the assembly binned. Names are matched
+    verbatim first, then under the same substitution.
+    """
+    normalized: Dict[str, str] = {}
+    for name in sorted(lengths):
+        normalized.setdefault(name.replace("=", "_"), name)
+    matched = set()
+    for name in found:
+        if name in lengths:
+            matched.add(name)
+        elif name in normalized:
+            matched.add(normalized[name])
+    return matched
 
 
 def measure(
@@ -116,8 +138,10 @@ def measure(
     Bin contigs that are not in the assembly are ignored.
     """
     lengths = contig_lengths(assembly)
-    binned = binned_contigs(bins_dir) & set(lengths)
-    clean: Set[str] = (binned_contigs(clean_bins_dir) & set(lengths)) if clean_bins_dir else set()
+    binned = matched_contigs(binned_contigs(bins_dir), lengths)
+    clean: Set[str] = (
+        matched_contigs(binned_contigs(clean_bins_dir), lengths) if clean_bins_dir else set()
+    )
     return Recovery(
         assembly_contigs=len(lengths),
         assembly_bp=sum(lengths.values()),

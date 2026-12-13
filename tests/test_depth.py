@@ -55,6 +55,10 @@ def test_a_chatty_samtools_does_not_deadlock_the_depth_stream(tmp_path, monkeypa
         "sys.stderr.flush()\n"
     )
     monkeypatch.setattr(depth, "_samtools", lambda env: [sys.executable, str(noisy)])
+    # Pinned to the pandas consumer so this covers the same two pipes on every host, whether or
+    # not `mw2depth` happens to be built here. The three-stage version of this deadlock is in
+    # tests/test_depth_consumer.py.
+    monkeypatch.setattr(depth, "fast_consumer", lambda env=None: None)
 
     total = np.zeros((1, 1))
     total_sq = np.zeros((1, 1))
@@ -73,3 +77,24 @@ def test_a_chatty_samtools_does_not_deadlock_the_depth_stream(tmp_path, monkeypa
     )
     # It returned, and read every row past the point where the buffer would have filled.
     assert total[0, 0] == 300.0
+
+
+def test_a_sample_that_contributed_no_read_is_named_rather_than_written_as_zeros(capsys):
+    """An all-zero column reads to every binner as "this sample has no reads".
+
+    The identity filter is a samtools expression over the NM aux tag, so a BAM whose aligner wrote
+    no NM has no tag for it to compare, and a BAM aligned against another assembly shares no
+    contig name with the header the table is built from. Both used to give a table of zeros and
+    exit status 0.
+    """
+    total = np.array([[3.0, 0.0], [5.0, 0.0]])
+    depth.warn_if_no_depth(total, ["has_reads", "all_zero"], 90.0)
+    out = capsys.readouterr().out
+    assert "1 of 2 sample(s)" in out
+    assert "all_zero" in out and "has_reads" not in out
+    assert "NM" in out and "--percent-identity 0" in out
+
+
+def test_a_table_with_depth_in_every_column_says_nothing(capsys):
+    depth.warn_if_no_depth(np.array([[1.0, 2.0]]), ["a", "b"], 90.0)
+    assert capsys.readouterr().out == ""

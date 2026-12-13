@@ -50,7 +50,7 @@ from __future__ import annotations
 import argparse
 import os
 import shutil
-from typing import List, TextIO
+from typing import Dict, List, TextIO
 
 from ..cliformat import make_parser, percent
 from ..config import MODULE_ENVS, load_settings
@@ -338,13 +338,29 @@ def _concat_bins_into_assembly(bin_folder: str, assembly: str) -> None:
             out.writelines(">%s\n%s\n" % (contig_id(header), seq) for header, seq in iter_fasta(f))
 
 
+def _table_rows(table: str) -> int:
+    """Bins in *table*, or 2 when it cannot be read so the heatmap is still attempted."""
+    try:
+        with open(table) as fh:
+            return sum(1 for line in fh if line.strip()) - 1
+    except OSError:
+        return 2
+
+
 def _heatmap(table: str, output: str, samples: int) -> None:
     """Draw the clustered abundance heatmap from *table*, or say why there is none.
 
     Shared by all quantifiers, since the table has the same shape whichever tool filled it in.
+
+    Clustering needs two of each: Seaborn's clustermap raises "Linkage must be computed on at
+    least two observations" on a one-row table, which would end the module after it had already
+    written the abundances.
     """
     if samples < 2:
         warning("Cannot make a clustered heatmap from one sample. Skipping the heatmap")
+        return
+    if _table_rows(table) < 2:
+        warning("Cannot make a clustered heatmap from one bin. Skipping the heatmap")
         return
     announcement("MAKING GENOME ABUNDANCE HEATMAP WITH SEABORN")
     comm("making heatmap with Seaborn")
@@ -631,7 +647,15 @@ def _quantify_depth(args: argparse.Namespace, pairs: list, table: str, env, ckpt
 
     The length-weighted mean (total bases over total length) is used because it measures how much
     of the genome was in the sample; an unweighted median describes contigs, and differs for a bin
-    of one long contig and twenty short ones. The median over contigs is written as a second column.
+    of one long contig and twenty short ones.
+
+    ``bin_abundance_table.tsv`` holds nothing but the bins x samples matrix every other quantifier
+    writes, because every reader of it takes the header's remaining cells as the sample list. This
+    quantifier used to write bin length and contig count as the first two columns and a
+    ``<sample>-median`` column after each sample, so `magtable`, `quantify_function`, `pathways`
+    and the abundance scorer read a genome length in base pairs as a sample's abundance and said
+    nothing. The length, the contig count and the per-contig median go to
+    ``bin_depth_details.tsv`` beside it instead.
     """
     announcement("AGGREGATING THE CONTIG DEPTH TABLE INTO PER-BIN ABUNDANCE")
     if not args.depth:
@@ -665,9 +689,11 @@ def _quantify_depth(args: argparse.Namespace, pairs: list, table: str, env, ckpt
     comm("%d contigs, %d sample column(s): %s" % (len(frame), len(samples), ", ".join(samples)))
     frame = frame.set_index("contigName")
 
-    rows = []
+    rows: List[Dict[str, object]] = []
+    details: List[Dict[str, object]] = []
     for bin_path in fasta_files(args.bins):
-        name = os.path.splitext(os.path.basename(bin_path))[0]
+        # bin_label, as in the salmon and CoverM paths, so a gzipped bin keys the same way here.
+        name = bin_label(os.path.basename(bin_path))
         contigs = [contig_id(h) for h, _seq in iter_fasta(bin_path)]
         present = frame.index.intersection(contigs)
         if len(present) == 0:
@@ -681,18 +707,30 @@ def _quantify_depth(args: argparse.Namespace, pairs: list, table: str, env, ckpt
             comm("%s: %d of %d contigs found in the table" % (name, len(present), len(contigs)))
         sub = frame.loc[present]
         lengths = sub["contigLen"].to_numpy(dtype=float)
-        row = {"bin": name, "length": int(lengths.sum()), "contigs": len(present)}
+        # Annotated because both dicts hold a name beside numbers, and the first key inserted
+        # would otherwise fix the value type.
+        row: Dict[str, object] = {"Genomic bins": name}
+        detail: Dict[str, object] = {
+            "Genomic bins": name,
+            "length": int(lengths.sum()),
+            "contigs": len(present),
+        }
         for sample in samples:
             depths = sub[sample].to_numpy(dtype=float)
             row[sample] = round(float((depths * lengths).sum() / lengths.sum()), 6)
-            row["%s-median" % sample] = round(float(pd.Series(depths).median()), 6)
+            detail["%s-median" % sample] = round(float(pd.Series(depths).median()), 6)
         rows.append(row)
+        details.append(detail)
     if not rows:
         error("No bin had any contig in the depth table; nothing to write.")
 
-    out = pd.DataFrame(rows).set_index("bin")
+    out = pd.DataFrame(rows).set_index("Genomic bins")
     out.to_csv(table, sep="\t")
     comm("wrote %s: %d bins x %d samples" % (table, len(out), len(samples)))
+    detail_path = os.path.join(args.output, "bin_depth_details" + TSV_SUFFIX)
+    pd.DataFrame(details).set_index("Genomic bins").to_csv(detail_path, sep="\t")
+    comm("bin length, contig count and per-contig median depth are in %s" % detail_path)
+    _heatmap(table, args.output, len(samples))
 
 
 QUANTIFIERS = {

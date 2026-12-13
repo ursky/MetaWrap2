@@ -67,3 +67,34 @@ def test_a_host_dominated_sample_is_not_misread_as_eighty_percent(tmp_path):
 
 
 # ── contributor counts ───────────────────────────────────────────────────────────────────────
+
+
+def test_every_declared_unit_is_one_that_gets_written():
+    """A unit in the enum is a file a reader can look for.
+
+    A ``length_normalised`` member was declared with no writer and no source of per-feature
+    lengths, so the docstring promised a table that is never produced. Both lists are the same
+    here, and `quantify_function._write_units` iterates them.
+    """
+    from metawrap2.modules import quantify_function
+
+    assert [unit.value for unit in fa.Unit] == ["relative", "per_genome_equivalent"]
+    assert set(fa.UNIT_COMPARABLE) == {unit.value for unit in fa.Unit}
+    assert quantify_function.WRITTEN_UNITS == tuple(fa.Unit)
+
+
+def test_a_genome_that_does_not_carry_a_feature_is_not_a_contributor():
+    """A copy number of 0 is not a contribution, as it is not in the abundance sum.
+
+    Counting it inflated every contributor count with genomes that do not carry the feature, so a
+    feature carried by one genome read as carried by many.
+    """
+    per_genome = {
+        "bin.1": {"K00001": 2.0, "K00002": 0.0},
+        "bin.2": {"K00001": 0.0, "K00002": 1.0},
+    }
+    abundances = [
+        fa.GenomeAbundance("bin.1", "s1", 5.0, fa.AbundanceKind.COVERAGE),
+        fa.GenomeAbundance("bin.2", "s1", 3.0, fa.AbundanceKind.COVERAGE),
+    ]
+    assert fa.contributors_per_feature(per_genome, abundances, "s1") == {"K00001": 1, "K00002": 1}

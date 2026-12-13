@@ -7,6 +7,8 @@ architectures, and coverage beside KEGG's. A real run on one CAMI2 bin (in the r
 
 from __future__ import annotations
 
+import pytest
+
 from metawrap2 import pfam
 
 # ── cutoffs ──────────────────────────────────────────────────────────────────────────────────
@@ -75,3 +77,31 @@ def test_tophits_are_read_through_the_query_object():
     # A profile without an accession uses its name.
     assert hits[1].accession == "HTH"
     assert [h.start for h in hits[1:]] == [5, 120]
+
+
+def test_a_profile_without_a_gathering_threshold_falls_back_to_the_evalue_cutoff():
+    """A GA-less profile is searched under FALLBACK_MAX_EVALUE instead of killing the search.
+
+    pyhmmer raises MissingCutoffs when `bit_cutoffs="gathering"` meets a profile with no GA, and
+    the cutoff applies to the whole set, so one such profile in a custom HMM file failed the
+    entire genome's Pfam search. Hits from the fallback are flagged curated_cutoff=False, which
+    the row writer renders as cutoff=evalue_fallback.
+    """
+    pyhmmer = pytest.importorskip("pyhmmer")
+    import tempfile
+
+    alphabet = pyhmmer.easel.Alphabet.amino()
+    protein = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVKALPDAQFEVVHSLAKWKR"
+    sequence = pyhmmer.easel.TextSequence(name=b"gene_1", sequence=protein).digitize(alphabet)
+    builder = pyhmmer.plan7.Builder(alphabet)
+    hmm, _profile, _optimised = builder.build(sequence, pyhmmer.plan7.Background(alphabet))
+    assert not hmm.cutoffs.gathering_available(), "a built profile carries no GA threshold"
+
+    with tempfile.NamedTemporaryFile(suffix=".hmm") as handle:
+        hmm.write(handle)
+        handle.flush()
+        hits = pfam.search([("gene_1", protein)], handle.name)
+
+    assert hits, "the fallback found the domain instead of raising"
+    assert all(not hit.curated_cutoff for hit in hits)
+    assert pfam.domain_row(hits[0], "genome")["cutoff"] == "evalue_fallback"

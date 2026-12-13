@@ -202,21 +202,32 @@ def _genomad_summary(outdir: str, name: str, kind: str) -> Optional[str]:
     return candidate if os.path.isfile(candidate) else None
 
 
-def _write_plasmids(path: str, rows: Dict[str, Dict[str, str]], genome: str, append: bool) -> int:
-    # No taxonomy column: geNomad's plasmid summary does not have one, unlike its virus summary.
-    columns = (
-        "genome",
-        "seq_name",
-        "length",
-        "topology",
-        "plasmid_score",
-        "n_genes",
-        "n_hallmarks",
-    )
-    mode = "a" if append else "w"
-    with open(path, mode, newline="") as fh:
+#: Columns of the plasmid table. No taxonomy column: geNomad's plasmid summary does not have one,
+#: unlike its virus summary.
+PLASMID_COLUMNS = (
+    "genome",
+    "seq_name",
+    "length",
+    "topology",
+    "plasmid_score",
+    "n_genes",
+    "n_hallmarks",
+)
+
+
+def _write_plasmids(path: str, rows: Dict[str, Dict[str, str]], genome: str) -> int:
+    """Append one input's plasmid calls, writing the header if the file is still empty.
+
+    Whether to write the header is decided from the file, not from the input's position in the
+    loop. The first input often has no plasmid summary, and appending to a file that did not exist
+    yet created it without a header; `amr.read_contig_calls` then read the first plasmid row as the
+    column names and dropped every plasmid mobility call with no warning.
+    """
+    columns = PLASMID_COLUMNS
+    write_header = not (os.path.isfile(path) and os.path.getsize(path))
+    with open(path, "a", newline="") as fh:
         writer = csv.DictWriter(fh, fieldnames=columns, delimiter="\t", lineterminator="\n")
-        if not append:
+        if write_header:
             writer.writeheader()
         for seq_name, row in rows.items():
             writer.writerow(
@@ -483,6 +494,7 @@ def main(argv: List[str]) -> int:
 
         score = "--min-score %g" % args.min_virus_score if args.min_virus_score is not None else ""
         if ckpt.todo("genomad"):
+            failed = 0
             for name, path in bar(todo, desc="genomad", unit=" input", total=len(todo)):
                 rc = run(
                     fill_command(
@@ -498,7 +510,16 @@ def main(argv: List[str]) -> int:
                     check=False,
                 )
                 if rc != 0:
+                    failed += 1
                     warning("geNomad failed on %s. Proceeding with the rest." % name)
+            # One failing input is skipped; all of them failing has a common cause (usually the
+            # database) and leaves no output, so the run stops instead of announcing success and
+            # recording the step as done for a later --resume.
+            if failed and failed >= len(todo):
+                error(
+                    "geNomad failed on all %d input(s); no viral calls were produced. Check the "
+                    "database at %s" % (len(todo), genomad_db)
+                )
             ckpt.done("genomad")
         else:
             comm("skipping geNomad (already done; --resume)")
@@ -511,8 +532,12 @@ def main(argv: List[str]) -> int:
         plasmid_table = os.path.join(args.output, PLASMID_TABLE)
         per_input: Dict[str, Dict[str, Dict[str, str]]] = {}
         n_plasmids = 0
+        # Truncated before the loop, like the viral fasta, so a rerun replaces the table rather
+        # than appending this run's rows to the last one's.
+        if os.path.isfile(plasmid_table):
+            os.remove(plasmid_table)
         with open(viral_fasta, "w") as out:
-            for index, (name, _path) in enumerate(todo):
+            for name, _path in todo:
                 outdir = os.path.join(genomad_root, name)
                 summary = _genomad_summary(outdir, name, "virus")
                 if not summary:
@@ -532,8 +557,17 @@ def main(argv: List[str]) -> int:
                 plasmids = _genomad_summary(outdir, name, "plasmid")
                 if plasmids:
                     n_plasmids += _write_plasmids(
-                        plasmid_table, _viruses.parse_genomad(plasmids), name, index > 0
+                        plasmid_table,
+                        _viruses.parse_genomad(plasmids, _viruses.GENOMAD_PLASMID_COLUMNS),
+                        name,
                     )
+
+        if not per_input:
+            error(
+                "no geNomad virus summary was found for any of the %d input(s) under %s; there is "
+                "nothing to score. Check that geNomad ran and that its database is complete."
+                % (len(todo), genomad_root)
+            )
 
         total_viral = sum(len(rows) for rows in per_input.values())
         comm(

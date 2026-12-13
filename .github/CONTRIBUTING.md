@@ -15,9 +15,9 @@ pre-commit install --hook-type pre-push  # run the full test gate before each pu
 ## Running the tests
 
 ```
-python tests/run_on_small_machine.py -q   # the whole suite, as the pre-push hook and CI run it
-python -m pytest -q tests/test_x.py       # one file, while you work
-metawrap2 doctor                          # check conda envs, tools and databases
+python tests/run_on_small_machine.py -q -n auto   # the whole suite, as the pre-push hook and CI run it
+python -m pytest -q tests/test_x.py               # one file, while you work
+metawrap2 doctor                                  # check conda envs, tools and databases
 ```
 
 The suite needs no bioinformatics tools and gives the same result on every machine:
@@ -27,7 +27,8 @@ The suite needs no bioinformatics tools and gives the same result on every machi
   monkeypatch `limits.machine_cores`, `limits.machine_memory_bytes` or `shutil.disk_usage` in that
   test. Mark a test that measures the real host with `@pytest.mark.real_machine`.
 - `tests/run_on_small_machine.py` runs the suite as a 2-core, 4 GB machine with a 95%-full disk. A
-  test that passes only on a large machine fails here, before the push.
+  test that passes only on a large machine fails here, before the push. `-n auto` splits the suite
+  over the real cores of the machine it is running on, which the limits above do not hide from it.
 
 Two kinds of test compare outputs with recorded results:
 

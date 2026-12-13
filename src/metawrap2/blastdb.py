@@ -35,6 +35,15 @@ def db_path(settings) -> str:
     return os.path.join(settings.db("BLASTDB"), db_name(settings))
 
 
+def _volume_exists(base: str, ext: str) -> bool:
+    """Is there a ``<base><ext>`` file, under any volume numbering?
+
+    Single-volume databases have no suffix (``nt.nsq``); multi-volume ones number with two or
+    three digits (``nt.00.nsq``, ``nt.000.nsq``).
+    """
+    return os.path.isfile(base + ext) or bool(glob.glob(base + ".*" + ext))
+
+
 def find(settings) -> Tuple[bool, Optional[str]]:
     """Return ``(present, problem)`` for the configured BLAST database.
 
@@ -54,10 +63,12 @@ def find(settings) -> Tuple[bool, Optional[str]]:
     for ext in _ALIAS_EXTS:
         if os.path.isfile(base + ext):
             return True, None
-    for ext in _REQUIRED_EXTS:
-        # single-volume (nt.nsq) or multi-volume, 2- or 3-digit (nt.00.nsq / nt.000.nsq)
-        if os.path.isfile(base + ext) or glob.glob(base + ".*" + ext):
-            return True, None
+    # Every required extension has to be there, not just one of them. The loop used to return on
+    # the first match, so an `update_blastdb.pl` run interrupted between volume files left a
+    # directory with nt.nin and no nt.nsq that install-db skipped as present and doctor reported
+    # OK, and blastn then failed with "Could not open input file nt.nsq" after the assembly.
+    if all(_volume_exists(base, ext) for ext in _REQUIRED_EXTS):
+        return True, None
 
     present = sorted(os.path.basename(p) for p in glob.glob(os.path.join(directory, "*")))[:8]
     return False, (

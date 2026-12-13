@@ -21,6 +21,7 @@ from typing import IO, Dict, List, Optional, Sequence, Tuple
 
 from .. import binsplit as _binsplit
 from .. import checkm as _checkm
+from .. import cleanup as _cleanup
 from .. import depth as _depth
 from .. import limits as _limits
 from .. import longreads as _long
@@ -174,6 +175,10 @@ SEMIBIN2_MUST_LINK_LEN = 4000
 #: (reclustering on, ``--write-pre-reclustering-bins`` off). The device default for SemiBin2 and the
 #: other learned binners is DEFAULT_LEARNED_DEVICE.
 SEMIBIN2_BIN_DIR = "output_bins"
+#: ``multi_easy_bin`` (``--binsplit``) bins each sample separately and writes
+#: ``<out>/samples/<sample>/output_bins`` rather than the single directory above. See
+#: `_semibin2_multi_bins`.
+SEMIBIN2_SAMPLES_DIR = "samples"
 #: Smallest bin VAMB writes, in bases. 200 kb matches SemiBin2's minimum and roughly metaBAT2's,
 #: so the binners use the same size cutoff. VAMB has no default; see VAMB.
 VAMB_MIN_FASTA = 200000
@@ -476,6 +481,13 @@ def _parse_args(argv: List[str]) -> argparse.Namespace:
         "(roughly the size of that sample's compressed reads, and as much again in sort "
         "temporaries while it is written; discarded by default)",
     )
+    _cleanup.add_cleanup_arg(
+        p,
+        "everything else in work_files/ as well (the assembly copy and its aligner index, "
+        "CONCOCT's 10 kb fragments and coverage table, MaxBin2's abundance files, and SemiBin2's, "
+        "VAMB's and COMEBin's own output trees)",
+        kept="The depth table is kept; the BAMs go by default, and --keep-bams still keeps them.",
+    )
     p.add_argument(
         "--bams",
         metavar="DIR",
@@ -584,6 +596,9 @@ def _align_reads(args, env, work, assembly_copy) -> None:
         single_end=args.single_end,
         interleaved=args.interleaved,
         long_read_type=args.long_read_type,
+        # Without this the sort keeps samtools' own 768 MB per thread, which eight sort threads
+        # turn into about 6 GB whatever this run was given. `coverage` has always passed it.
+        memory_gb=args.memory,
     )
 
 
@@ -654,6 +669,45 @@ def _discard_alignments(work: str, ckpt) -> None:
         )
 
 
+def cleanup_targets(work: str, keep_bams: bool = False) -> List[str]:
+    """What ``--cleanup`` removes from ``work_files``: the working data, keeping the depth table.
+
+    Every binner's bins are moved out of ``work_files`` into ``<output>/<binner>_bins`` as it
+    finishes (`_adopt_bins`, `_run_maxbin2` and `_split_concoct_bins`), so by the time this runs
+    what is left is working data. The largest of it is the alignments, the assembly copy and its
+    aligner index, CONCOCT's 10 kb fragments with their coverage table, and the learned binners'
+    own output trees: COMEBin's holds the augmented assemblies and alignments its contrastive
+    training needs, which are several times the assembly.
+
+    Nothing outside ``work_files`` is a target, so every bin set, report and plot this run
+    delivered is untouched, and no step in the study driver's plan declares anything under
+    ``work_files`` as an input or an output.
+
+    With *keep_bams* the alignments stay, which is what the narrower ``--keep-bams`` asks for, and
+    the rest still goes. Supplied ``--bams`` are symlinked in, and the cleaner leaves symlinks
+    alone, so a run that borrowed another run's BAMs cannot delete them.
+    """
+    keep = {DEPTH_TABLE}
+    names = sorted(listdir(work))
+    if keep_bams:
+        keep.update(name for name in names if name.endswith(SPENT_SUFFIXES))
+    return [os.path.join(work, name) for name in names if name not in keep]
+
+
+def _cleanup_work_files(args, work: str) -> None:
+    """Remove the binners' working data once every bin set is written (``--cleanup``)."""
+    announcement("REMOVING THE BINNERS' INTERMEDIATE FILES")
+    if args.keep_bams:
+        comm(
+            "--keep-bams was given with --cleanup: the BAMs, their indexes and the aligner index "
+            "stay, and the rest of %s goes" % work
+        )
+    cleaner = _cleanup.Cleaner(
+        args.output, keep=[args.assembly, args.depth, args.bams] + list(args.reads)
+    )
+    cleaner.remove(cleanup_targets(work, keep_bams=args.keep_bams), "the binners' working data")
+
+
 def _bam_paths(work: str) -> List[str]:
     """The BAMs in *work*, sorted, as a list."""
     return sorted(os.path.join(work, f) for f in listdir(work) if f.endswith(".bam"))
@@ -713,6 +767,7 @@ def _depth_table(args, env, work) -> str:
         env=env,
         threads=args.threads,
         percent_identity=args.min_identity,
+        memory_gb=args.memory,
     )
     return depth
 
@@ -725,6 +780,33 @@ def depth_means(header: List[str]) -> List[int]:
     tables without variance columns also work.
     """
     return [i for i in range(3, len(header)) if not header[i].endswith("-var")]
+
+
+def maxbin2_abundance_stems(header: List[str], columns: Sequence[int]) -> List[str]:
+    """One distinct filename stem per sample column, for MaxBin2's per-sample abundance files.
+
+    Only a ``.bam`` suffix is removed, because jgi names its columns after the BAM file.
+    ``os.path.splitext`` took off whatever followed the last dot, so columns differing only
+    after a dot (``SRR1.sorted`` and ``SRR1.dedup``) wrote to one file: the second overwrote the
+    first, the abundance list named it twice, and MaxBin2 was given one sample's depths for two
+    samples with nothing to show that a sample's coverage had been lost.
+
+    A stem repeated even so (a table with two columns under one name) gets a numeric suffix, so
+    the files and the list stay one per column.
+    """
+    stems: List[str] = []
+    seen: Dict[str, int] = {}
+    for i in columns:
+        stem = header[i]
+        if stem.lower().endswith(".bam"):
+            stem = stem[: -len(".bam")]
+        stem = stem.replace(os.sep, "_") or "sample_%d" % i
+        if stem in seen:
+            seen[stem] += 1
+            stem = "%s_%d" % (stem, seen[stem])
+        seen.setdefault(stem, 1)
+        stems.append(stem)
+    return stems
 
 
 def depth_table_contigs(path: str) -> List[str]:
@@ -974,15 +1056,25 @@ def _run_maxbin2(args, env, work, assembly_copy, depth):
         return
     with open(depth) as fh:
         header = fh.readline().rstrip("\n").split("\t")
+    means = depth_means(header)
     with open(abund_list, "w") as listing:
-        for i in depth_means(header):
-            sample = header[i]
-            per = os.path.join(work, "mb2_%s.txt" % os.path.splitext(sample)[0])
+        for i, stem in zip(means, maxbin2_abundance_stems(header, means)):
+            per = os.path.join(work, "mb2_%s.txt" % stem)
             with open(depth) as fh, open(per, "w") as out:
+                # The first line is the header read above. It used to be recognised by
+                # "totalAvgDepth" appearing anywhere in the line, which dropped any contig
+                # named with that string in it.
+                next(fh, None)
                 for line in fh:
-                    if "totalAvgDepth" in line:
+                    if not line.strip():
                         continue
                     cols = line.rstrip("\n").split("\t")
+                    if len(cols) <= i:
+                        error(
+                            "%s has a row with %d column(s) where the header has %d: %s\n"
+                            "Every row of a depth table needs one value per sample column."
+                            % (depth, len(cols), len(header), cols[0] if cols else "")
+                        )
                     out.write("%s\t%s\n" % (cols[0], cols[i]))
             listing.write(os.path.abspath(per) + "\n")
 
@@ -1154,6 +1246,45 @@ def _semibin2_has_must_link_contig(assembly: str) -> bool:
     return any(len(seq) >= SEMIBIN2_MUST_LINK_LEN for _, seq in iter_fasta(assembly))
 
 
+def _semibin2_multi_bins(out: str) -> str:
+    """The directory holding multi_easy_bin's bins, gathering a per-sample layout if that is what
+    SemiBin2 wrote.
+
+    ``multi_easy_bin`` bins each sample on its own and writes
+    ``<out>/samples/<sample>/output_bins``, so looking only in ``<out>/output_bins`` ended every
+    ``--binsplit --semibin2`` run at `_adopt_bins`' error after the training had been paid for.
+    The sample name goes on the front of each bin so two samples' bin names stay apart;
+    `_adopt_bins` renumbers them afterwards, as it does for the single-sample layout.
+
+    A flat ``<out>/output_bins`` is used as it stands, so a SemiBin2 version that writes one
+    directory needs no change here.
+    """
+    flat = os.path.join(out, SEMIBIN2_BIN_DIR)
+    samples_root = os.path.join(out, SEMIBIN2_SAMPLES_DIR)
+    if os.path.isdir(flat) or not os.path.isdir(samples_root):
+        return flat
+    per_sample = [
+        (sample, os.path.join(samples_root, sample, SEMIBIN2_BIN_DIR))
+        for sample in sorted(listdir(samples_root))
+    ]
+    per_sample = [(sample, path) for sample, path in per_sample if os.path.isdir(path)]
+    if not per_sample:
+        return flat  # _adopt_bins reports the missing directory
+    ensure_dir(flat)
+    moved = 0
+    for sample, path in per_sample:
+        for name in sorted(listdir(path)):
+            if not name.endswith(FASTA_EXTENSIONS):
+                continue
+            os.replace(os.path.join(path, name), os.path.join(flat, "%s_%s" % (sample, name)))
+            moved += 1
+    comm(
+        "SemiBin2 binned each sample separately: %d bin(s) from %d sample(s)"
+        % (moved, len(per_sample))
+    )
+    return flat
+
+
 def _run_semibin2(args, env, work, assembly_copy):
     """Bin with SemiBin2, which reads the BAMs itself rather than a depth table.
 
@@ -1209,9 +1340,10 @@ def _run_semibin2(args, env, work, assembly_copy):
         comm("SemiBin2 in long-read mode")
     run(command, env=env, tool="SemiBin2", extra_env=gpu_pin(device))
 
-    _adopt_bins(
-        os.path.join(out, SEMIBIN2_BIN_DIR), os.path.join(args.output, "semibin2_bins"), "SemiBin2"
-    )
+    produced = os.path.join(out, SEMIBIN2_BIN_DIR)
+    if separator and not dry_run():
+        produced = _semibin2_multi_bins(out)
+    _adopt_bins(produced, os.path.join(args.output, "semibin2_bins"), "SemiBin2")
 
 
 #: Binners that split bins per sample themselves when given a separator (SemiBin2 via
@@ -1677,6 +1809,11 @@ def main(argv: List[str]) -> int:
                             env=env,
                             tool="samtools index",
                         )
+            # After the branch above, so --keep-bams still decides what happens to the
+            # alignments; this takes the rest of work_files. Nothing after binning reads it, and
+            # --run-checkm below scores the bin sets, which are outside work_files.
+            if args.cleanup:
+                _cleanup_work_files(args, work)
         except ValueError as e:  # read-collection / validation errors
             error(str(e))
 

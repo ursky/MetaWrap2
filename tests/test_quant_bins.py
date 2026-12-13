@@ -71,3 +71,23 @@ def test_a_bins_abundance_in_one_sample_does_not_leak_into_the_next(tmp_path):
     table = _read_table(out)
     assert table["bin_1"] == {"sampX": 10.0, "sampY": 30.0}
     assert table["bin_2"]["sampX"] == 20.0 and math.isnan(table["bin_2"]["sampY"])
+
+
+def test_a_contig_named_after_a_transcript_is_still_counted(tmp_path):
+    """Only the "transcript\\tcount" header is skipped, matched at the start of the line.
+
+    A substring test over the whole line also dropped any contig whose name holds the word, such
+    as NODE_12_transcript_3, so its coverage was silently missing from its bin.
+    """
+    bins = tmp_path / "bins"
+    bins.mkdir()
+    (bins / "bin_1.fasta").write_text(">NODE_12_transcript_3\n%s\n" % ("A" * 200_000))
+    assembly = tmp_path / "assembly.fa"
+    assembly.write_text(">NODE_12_transcript_3\n%s\n" % ("A" * 200_000))
+    quant = tmp_path / "quant_files"
+    quant.mkdir()
+    (quant / "sampX.quant.counts").write_text("transcript\tcount\n" "NODE_12_transcript_3\t42.0\n")
+    out = tmp_path / "table.tsv"
+    with open(out, "w") as fh:
+        split_salmon_out_into_bins.build_table(str(quant), str(bins), str(assembly), fh)
+    assert _read_table(out) == {"bin_1": {"sampX": 42.0}}
