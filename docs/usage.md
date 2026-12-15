@@ -57,13 +57,13 @@ metawrap2 cohort samples.toml -o study/ -t 32 -j 4   # assemble and bin each sam
   each `[[samples]]` entry a `group = "G1"` key, and the module does not run. See
   [Modules](modules.md#group_samples) and
   [Benchmarks](benchmarks.md#4-co-assembly-grouping-for-cohorts).
-- Grouping runs before `read_qc` on a first pass, because the groups decide the assembly steps'
-  arguments and the planner builds them all at once; it sketches the raw reads then and says so.
-  For the arrangement the numbers above were measured in, run `--steps read_qc` first and then the
-  full command with `--resume`, which sketches `CLEAN_READS`. `--executor slurm` does not submit
-  the grouping step: run `metawrap2 group_samples` as its own job first, or group in the sheet. A
-  cohort whose samples are not all paired, all single-end or all interleaved is not grouped either,
-  since the samples are sketched in one call; that run warns and assembles one sample at a time.
+- Grouping runs before `read_qc` on a first pass because the groups determine
+  the assembly steps' arguments. The driver sketches the raw reads when cleaned
+  reads are unavailable. To group using cleaned reads, run `--steps read_qc`
+  first and then the full command with `--resume`, which sketches `CLEAN_READS`.
+  With `--executor slurm`, grouping runs as a separate batch job.
+  If the cohort mixes read layouts, the driver warns and assembles each sample
+  separately unless you provide groups.
 - `coverage` maps each sample's reads once against all samples' contigs and splits the depth table
   per assembly (N alignments instead of N² per study). `--coverage fairy` estimates the table from
   k-mer sketches in minutes, resolving nothing below ~95% ANI; alignment is the default (see
@@ -201,10 +201,15 @@ time = "72:00:00"
 - A binning step on `--device cuda` (the default under `--preset deep`) requests `gres=gpu:1`
   unless `gres` or `gpus` is set for it. Slurm picks the card, so name no card (`cuda:N`) in the
   sheet.
-- `group_samples` is not submitted, because the driver runs the grouping before it plans and
-  sketching a cohort on a login node is not acceptable. A `cohort` run says so and assembles one
-  sample at a time. Run `metawrap2 group_samples -o <study>/SAMPLE_GROUPS <reads>` as its own job
-  first, which the driver then adopts, or give each `[[samples]]` entry a `group = ` key.
+- For `cohort` and `run --no-coassembly`, Slurm submits one `group_samples` job
+  and waits for its grouping table before planning assemblies. Configure its
+  resources under `[slurm.modules.group_samples]`. Its memory allocation determines
+  the default grouping ceiling. A failed grouping job stops the workflow.
+  Use `--resume` to reconnect to a running job or reuse a completed result with
+  matching inputs and options. Groups specified in the sample sheet take precedence.
+  A standalone `SAMPLE_GROUPS/groups.tsv` without a grouping record in the study
+  manifest is also reused. To run individual assemblies, use `--no-grouping`
+  in a fresh output directory without predefined groups.
 - Each job's output goes to `LOGS/<step>.log`, after the step's command and its sbatch command. The
   batch scripts are in `.metawrap2/run_steps/slurm/`. The job runs with the driver's environment
   (`--export=ALL`) in the directory the driver was started from, and each step is given the

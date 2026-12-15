@@ -1,3 +1,10 @@
+MetaWrap2 unreleased
+	Enable automatic sample grouping with --executor slurm for cohort and
+		run --no-coassembly. The driver submits group_samples as a Slurm job
+		and waits for completion before planning assemblies.
+		Support per-module resource overrides, checkpointing, reconnection
+		and dry runs. Preserve standalone grouping tables and sample sheet
+		group assignments.
 MetaWrap2 v=2.1.11
 	assembly --filter-reads has never worked, and three separate defects each stopped it: the command
 		built for mw2norm held a flag and its value in one shell word, the vendored Rust source was in no

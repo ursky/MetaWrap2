@@ -333,8 +333,8 @@ def test_no_grouping_drops_the_step_and_the_grouper_never_runs(tmp_path, monkeyp
     assert seen["names"][3:6] == ["assembly:A", "assembly:B", "assembly:C"]
 
 
-def _slurm_cohort(tmp_path, monkeypatch, *extra):
-    """`cohort --executor slurm` as far as the plan, submitting nothing."""
+def _slurm_cohort(tmp_path, monkeypatch, *extra, body=SHEET):
+    """Run the Slurm driver up to execution of the downstream plan."""
     from metawrap2 import slurm as _slurm
 
     seen: dict = {}
@@ -350,18 +350,9 @@ def _slurm_cohort(tmp_path, monkeypatch, *extra):
     monkeypatch.setattr(driver, "warning", said.append)
     monkeypatch.setattr(driver, "run_step", lambda *a, **k: pytest.fail("the grouper must not run"))
     monkeypatch.setattr(_slurm, "missing_commands", list)
-    argv = [_sheet(tmp_path), "-o", str(tmp_path / "study"), "--executor", "slurm", *extra]
+    argv = [_sheet(tmp_path, body), "-o", str(tmp_path / "study"), "--executor", "slurm", *extra]
     assert cohort_cmd.main(argv) == 0
     return seen, said
-
-
-def test_the_slurm_executor_says_it_does_not_submit_the_grouping_step(tmp_path, monkeypatch):
-    """Not submitted, and not run on the submitting host either, so the user is told once."""
-    seen, said = _slurm_cohort(tmp_path, monkeypatch)
-    assert any("does not submit the grouping step" in message for message in said)
-    assert any("group_samples -o" in message for message in said)
-    assert seen["study"].groups == {}
-    assert seen["names"][3:6] == ["assembly:A", "assembly:B", "assembly:C"]
 
 
 def test_the_slurm_executor_uses_a_grouping_table_that_is_already_there(tmp_path, monkeypatch):
@@ -376,12 +367,129 @@ def test_the_slurm_executor_uses_a_grouping_table_that_is_already_there(tmp_path
     assert seen["names"][3:5] == ["assembly:G00", "assembly:G01"]
 
 
+@pytest.fixture
+def grouping_jobs(tmp_path, monkeypatch):
+    """Fake the scheduler boundary only. Exercise the script, manifest and group adoption."""
+    from metawrap2 import slurm
+
+    monkeypatch.chdir(tmp_path)
+    raw = tmp_path / "raw"
+    raw.mkdir()
+
+    for sample in "ABC":
+        for mate in (1, 2):
+            (raw / f"{sample}_{mate}.fastq.gz").write_bytes(b"input")
+
+    jobs = []
+    table = tmp_path / "study" / "SAMPLE_GROUPS" / "groups.tsv"
+
+    def submit(command):
+        jobs.append(command)
+        return str(len(jobs))
+
+    def wait(job_id, *args, **kwargs):
+        table.parent.mkdir(exist_ok=True)
+        table.write_text("sample\tgroup\nA\tG00\nB\tG00\nC\tG01\n")
+        return slurm.SlurmResult(job_id, "COMPLETED", 0)
+
+    monkeypatch.setattr(slurm, "submit_job", submit)
+    monkeypatch.setattr(slurm, "wait_for_job", wait)
+
+    return jobs, table, wait
+
+
+def test_slurm_grouping_before_planning_and_resume(tmp_path, monkeypatch, grouping_jobs):
+    jobs, table, _ = grouping_jobs
+
+    config = tmp_path / "config.toml"
+    config.write_text("[slurm.modules.group_samples]\nthreads = 3\nmemory_gb = 47\n")
+
+    flags = ("--config", str(config), "--grouper", "budget", "--resume")
+
+    seen, _ = _slurm_cohort(tmp_path, monkeypatch, *flags)
+
+    assert len(jobs) == 1 and table.is_file()
+    assert seen["names"][3:5] == ["assembly:G00", "assembly:G01"]
+
+    with open(jobs[0][-1]) as fh:
+        script = fh.read()
+
+    assert "--grouper budget" in script and "-m 47" in script and "-t 3" in script
+
+    # An unchanged resume should reuse the completed grouping.
+    _slurm_cohort(tmp_path, monkeypatch, *flags)
+    assert len(jobs) == 1
+
+    # A different memory ceiling should invalidate the grouping checkpoint.
+    _slurm_cohort(tmp_path, monkeypatch, *flags, "-m", "64")
+    assert len(jobs) == 2
+
+
+def test_slurm_grouping_reconnects_even_with_partial_table(tmp_path, monkeypatch, grouping_jobs):
+    from metawrap2 import slurm
+
+    jobs, table, wait = grouping_jobs
+
+    def disconnect(*args, **kwargs):
+        table.parent.mkdir(exist_ok=True)
+        table.write_text("sample\tgroup\nA\tG00\n")
+        raise slurm.SlurmError("scheduler unavailable")
+
+    monkeypatch.setattr(slurm, "wait_for_job", disconnect)
+
+    with pytest.raises(SystemExit) as exc:
+        _slurm_cohort(tmp_path, monkeypatch)
+
+    assert exc.value.code == 1
+
+    monkeypatch.setattr(slurm, "wait_for_job", wait)
+
+    seen, _ = _slurm_cohort(tmp_path, monkeypatch, "--resume")
+
+    assert len(jobs) == 1
+    assert seen["names"][3:5] == ["assembly:G00", "assembly:G01"]
+
+
+@pytest.mark.parametrize("status", ["FAILED", "COMPLETED"])
+def test_slurm_requires_success_and_table(tmp_path, monkeypatch, grouping_jobs, status):
+    from metawrap2 import slurm
+
+    def wait(job_id, *args, **kwargs):
+        return slurm.SlurmResult(job_id, status, int(status == "FAILED"))
+
+    monkeypatch.setattr(slurm, "wait_for_job", wait)
+    monkeypatch.setattr(driver, "plan_steps", lambda *a: pytest.fail("premature plan"))
+
+    with pytest.raises(SystemExit):
+        _slurm_cohort(tmp_path, monkeypatch)
+
+    assert len(grouping_jobs[0]) == 1
+
+
 def test_grouping_is_in_the_cohort_defaults_and_not_in_the_coassembly_defaults(tmp_path):
     cohort = driver.load_sheet(_sheet(tmp_path))
     assert "group_samples" in cohort.steps
     assert "group_samples" in driver.COHORT_STEPS
     assert "group_samples" not in driver.DEFAULT_STEPS
     assert "group_samples" in driver.COHORT_ONLY_STEPS
+
+
+def test_slurm_grouping_preview(tmp_path, monkeypatch, grouping_jobs, capsys):
+    seen, _ = _slurm_cohort(tmp_path, monkeypatch, "--dry-run")
+
+    assert not grouping_jobs[0] and not (tmp_path / "study").exists()
+    assert "group_samples" in capsys.readouterr().out
+    assert seen["study"].groups == {}
+
+
+def test_slurm_bypasses_grouping(tmp_path, monkeypatch, grouping_jobs):
+    seen, _ = _slurm_cohort(tmp_path, monkeypatch, "--no-grouping")
+    assert seen["study"].groups == {}
+
+    seen, _ = _slurm_cohort(tmp_path, monkeypatch, body=GROUPED_SHEET)
+    assert seen["names"][3:5] == ["assembly:G00", "assembly:G01"]
+
+    assert not grouping_jobs[0]
 
 
 def test_a_run_that_assembles_each_sample_separately_groups_them_too(tmp_path):

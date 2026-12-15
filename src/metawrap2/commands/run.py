@@ -2802,6 +2802,7 @@ def compute_groups(
     dry_run: bool,
     grouper: Optional[str] = None,
     state: Optional[StepState] = None,
+    slurm: Optional[SlurmRun] = None,
 ) -> None:
     """Decide which samples share an assembly, before :func:`plan_steps` is called.
 
@@ -2823,6 +2824,20 @@ def compute_groups(
     """
     if study.coassemble:
         return
+
+    # Preserve standalone Slurm tables. A driver-owned table may still be in
+    # progress, so let the manifest decide whether to reuse it or reconnect.
+    if slurm is not None and not study.groups and os.path.isfile(layout.groups_table):
+        assert state is not None
+        record = state.manifest.step("group_samples")
+
+        if record is None:
+            adopt_groups(study, layout)
+            return
+
+        if "group_samples" not in study.steps and record.status != COMPLETED:
+            error("Incomplete grouping table. Resume with group_samples enabled before reuse.")
+
     if "group_samples" not in study.steps:
         if not study.groups and os.path.isfile(layout.groups_table):
             comm(
@@ -2890,27 +2905,40 @@ def compute_groups(
             adopt_groups(study, layout)
             return
     announcement("CHOOSING WHICH SAMPLES ARE CO-ASSEMBLED TOGETHER")
-    _step, status, log_path = run_step(
-        step,
-        layout,
-        threads,
-        config,
-        global_flags if state is None else step_flags(global_flags, state.redo_from_scratch(step)),
-        dry_run,
-        state=state,
-        memory_gb=memory_gb,
-    )
+
+    if slurm is not None:
+        assert state is not None
+        code = _execute_slurm_group([step], layout, config, global_flags, state, dry_run, 1, slurm)
+        if code:
+            raise SystemExit(code)
+    else:
+        _step, status, log_path = run_step(
+            step,
+            layout,
+            threads,
+            config,
+            (
+                global_flags
+                if state is None
+                else step_flags(global_flags, state.redo_from_scratch(step))
+            ),
+            dry_run,
+            state=state,
+            memory_gb=memory_gb,
+        )
+        if not dry_run and status != COMPLETED:
+            error(
+                "group_samples %s; its log is %s.\nFix the cause and re-run with --resume, or pass "
+                "--no-grouping to assemble each sample on its own." % (status, log_path)
+            )
+
     if dry_run:
         comm(
             "(dry run) the groups are chosen when this runs for real, so the plan below shows "
             "one assembly per sample. The real plan has one assembly per group."
         )
         return
-    if status != COMPLETED:
-        error(
-            "group_samples %s; its log is %s.\nFix the cause and re-run with --resume, or pass "
-            "--no-grouping to assemble each sample on its own." % (status, log_path)
-        )
+
     adopt_groups(study, layout)
 
 
@@ -3118,8 +3146,8 @@ def main(argv: List[str], prog: str = "metawrap2 run", cohort: bool = False) -> 
         default=None,
         help="how `group_samples` chooses the co-assembly groups (default %s; see `metawrap2 "
         "group_samples -h`). Pass group_samples' other flags, such as --max-group-kmers, under "
-        "[modules] in the sheet. Not submitted by --executor slurm: run `metawrap2 group_samples` "
-        "as its own job first, or group in the sheet" % _group_samples.DEFAULT_GROUPER,
+        "[modules] in the sheet. Slurm submits grouping before planning assemblies."
+        % _group_samples.DEFAULT_GROUPER,
     )
     ap.add_argument(
         "--no-grouping",
@@ -3505,27 +3533,32 @@ def _main_slurm(
     config = os.path.abspath(config) if config else None
     global_flags = study_global_flags(force, resume, dry_run)
     with study_lock(layout, force=force, dry_run=dry_run), study_log(layout, dry_run):
-        # Grouping is not submitted as a job: it is the one stage the driver runs itself, and
-        # sketching a cohort on a login node is not acceptable. An existing table is honoured
-        # whether or not group_samples is in this run's steps, so the two-command form works.
-        if not study.coassemble and not study.groups:
-            if os.path.isfile(layout.groups_table):
-                adopt_groups(study, layout)
-            elif "group_samples" in study.steps:
-                warning(
-                    "--executor slurm does not submit the grouping step. Either run `metawrap2 "
-                    "group_samples -o %s <reads>` as its own job first, or give each "
-                    "`[[samples]]` entry a `group = ` key. Assembling one sample at a time for "
-                    "now." % layout.grouping_dir
-                )
+        state = StepState(layout, resume=resume, strict_fingerprints=args.strict_fingerprints)
+        warn_if_bins_come_from_an_earlier_set(state, study)
+
+        # The grouping memory ceiling affects the partition and belongs in the resume key.
+        threads, memory_gb, _ = slurm.resources(Step("group_samples", "group_samples", []))
+
+        compute_groups(
+            study,
+            layout,
+            threads,
+            memory_gb,
+            config,
+            global_flags,
+            dry_run,
+            grouper=args.grouper,
+            state=state,
+            slurm=slurm,
+        )
+
         steps = plan_steps(study, layout)
         if args.cleanup:
             steps = with_cleanup(steps)
+
         announce_study(
             study, layout, steps, "Slurm executor, up to %d job(s) at a time" % args.jobs
         )
-        state = StepState(layout, resume=resume, strict_fingerprints=args.strict_fingerprints)
-        warn_if_bins_come_from_an_earlier_set(state, study)
         return run_study(
             study,
             layout,

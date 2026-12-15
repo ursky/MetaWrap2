@@ -600,16 +600,17 @@ so at k=2 it produced one group holding 1,124 M distinct k-mers against the full
 1,148 M, and where its groups stayed small, at k=10, it recovered 42 dereplicated clean
 high-quality MAGs against a random partition's 37 and Ward's 67.
 
-Three limitations, each of which the module or the driver reports when it applies:
+With `--executor slurm`, the driver submits `group_samples` as a separate batch job
+and waits for completion before planning the cohort. See [Slurm usage](usage.md)
+for resource settings and grouping table reuse.
+
+Two limitations apply to both executors.
 
 - Under `run`/`cohort` on a first pass the raw reads are sketched, not the QC'd ones, because the
   groups decide the assembly steps' arguments and the planner builds them before `read_qc` runs:
   *read_qc has not run in this directory yet, so the raw reads are sketched. The measured arms
   sketched QC'd reads: to do the same, run `--steps read_qc` first and then the full command with
   --resume, which sketches CLEAN_READS.*
-- `--executor slurm` does not submit the grouping step: *--executor slurm does not submit the
-  grouping step. Either run `metawrap2 group_samples -o <dir> <reads>` as its own job first, or
-  give each `[[samples]]` entry a `group = ` key. Assembling one sample at a time for now.*
 - A cohort whose samples are not all of one layout is not grouped: *this cohort mixes paired,
   single-end and/or interleaved samples, and group_samples sketches them all in one call, so it
   cannot run. Assembling one sample at a time. Give each `[[samples]]` entry a `group = ` key to
