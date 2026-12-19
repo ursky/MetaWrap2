@@ -37,11 +37,11 @@ Binning
   which
   gates that list on `-c`/`-x`, the same bin sets gave 267 clean HQ MAGs against 230 for MetaWrap1
   1.3.0 on a Hadza gut sample and between one fewer and seven more on CAMI, for fewer CPU-hours on
-  CAMI2 ([Benchmarks](benchmarks.md#consolidators)). The refiner selects from that same list without
+  CAMI2 ([Benchmarks](benchmarks.md#consolidators-given-identical-bin-sets)). The refiner selects from that same list without
   a completeness gate, which recovers more distinct genomes against the CAMI gold standards and
   delivers bins below `-c`; filter the stats table or use `--consolidator strict-refiner` if every
   delivered bin has to meet the thresholds
-  ([Benchmarks](benchmarks.md#the-refiner)).
+  ([Benchmarks](benchmarks.md#consolidators-given-identical-bin-sets)).
 - Six binners, three of them learned (SemiBin2, VAMB, COMEBin), selected by `--preset` tiers, each
   benchmarked end to end. `--preset deep` refines three complementary bin sets.
 - GUNC chimera filtering is on by default. A chimeric bin can score as complete and clean in CheckM;

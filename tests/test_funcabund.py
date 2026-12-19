@@ -98,3 +98,55 @@ def test_a_genome_that_does_not_carry_a_feature_is_not_a_contributor():
         fa.GenomeAbundance("bin.2", "s1", 3.0, fa.AbundanceKind.COVERAGE),
     ]
     assert fa.contributors_per_feature(per_genome, abundances, "s1") == {"K00001": 1, "K00002": 1}
+
+
+def test_a_sequence_fraction_is_divided_by_genome_length_once():
+    """sylph's Sequence_abundance grows with cells times genome length; coverage does not."""
+    big = fa.GenomeAbundance("g", "s1", 75.0, fa.AbundanceKind.SEQUENCE_FRACTION, 6_000_000)
+    small = fa.GenomeAbundance("h", "s1", 25.0, fa.AbundanceKind.SEQUENCE_FRACTION, 2_000_000)
+    assert big.cell_proportional == pytest.approx(small.cell_proportional)
+    assert fa.QUANTIFIER_KIND["sylph"] is fa.AbundanceKind.SEQUENCE_FRACTION
+    assert {fa.QUANTIFIER_KIND[q] for q in ("coverm", "salmon", "depth")} == {
+        fa.AbundanceKind.COVERAGE
+    }
+
+
+def test_a_per_cell_table_keeps_the_input_magnitude():
+    values = {"s1": {"g": 75.0, "h": 25.0}}
+    lengths = {"g": 6_000_000, "h": 2_000_000}
+    table = fa.per_cell_table(values, fa.AbundanceKind.SEQUENCE_FRACTION, lengths)
+    assert table["s1"]["g"] == pytest.approx(table["s1"]["h"])
+    assert table["s1"]["g"] == pytest.approx(50.0)
+    assert fa.per_cell_table(values, fa.AbundanceKind.COVERAGE, None) == values
+
+
+def test_genome_equivalents_cancel_the_abundance_unit():
+    """A percentage table and a fraction table give the same copies per genome equivalent."""
+    per_genome = {"g": {"K1": 1.0, "K2": 2.0}, "h": {"K1": 1.0}}
+    for scale in (1.0, 100.0):
+        entries = [
+            fa.GenomeAbundance("g", "s1", 0.3 * scale, fa.AbundanceKind.COVERAGE),
+            fa.GenomeAbundance("h", "s1", 0.7 * scale, fa.AbundanceKind.COVERAGE),
+        ]
+        features = fa.feature_abundance(per_genome, entries)["s1"]
+        total = fa.genome_equivalents(entries, per_genome)["s1"]
+        values = fa.to_genome_equivalents(features, total)
+        assert values["K1"] == pytest.approx(1.0)
+        assert values["K2"] == pytest.approx(0.6)
+
+
+def test_auto_kind_needs_a_record_of_the_quantifier(tmp_path):
+    table = tmp_path / "bin_abundance_table.tsv"
+    table.write_text("Genomic bins\ts1\nbin.1\t1.0\n")
+    with pytest.raises(ValueError, match="--abundance-kind"):
+        fa.resolve_kind(str(table), fa.AUTO_KIND)
+    (tmp_path / "run_config.json").write_text(
+        '{"module": "quant_bins", "parameters": {"quantifier": "sylph", "bins": "/gone"}}'
+    )
+    with pytest.raises(ValueError, match="/gone"):
+        fa.resolve_kind(str(table), fa.AUTO_KIND)
+    lengths = tmp_path / "lengths.tsv"
+    lengths.write_text("bin.1.fa\t2000000\n")
+    resolved = fa.resolve_kind(str(table), fa.AUTO_KIND, str(lengths))
+    assert resolved.kind is fa.AbundanceKind.SEQUENCE_FRACTION
+    assert resolved.lengths == {"bin.1": 2_000_000}

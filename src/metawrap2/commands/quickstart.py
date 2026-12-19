@@ -51,26 +51,6 @@ BINNING_DATABASES: Tuple[str, ...] = ("checkm2", "gunc", "host")
 DEFAULT_DB_JOBS = 3
 
 
-def _default_tier_envs() -> List[str]:
-    """Opt-in env names the default binning tier needs, so an install covers a plain run.
-
-    The default tier is metaBAT2 + SemiBin2; SemiBin2 is in metawrap2-learned with the other
-    pytorch binners. Derived from binning.DEFAULT_PRESET, so a tier of classical binners returns
-    an empty list.
-    """
-    from ..config import OPTIONAL_ENVS
-    from ..modules.binning import DEFAULT_PRESET, PRESETS
-
-    names = []
-    for binner in PRESETS[DEFAULT_PRESET]:
-        env = OPTIONAL_ENVS.get(binner)
-        if env:
-            name = env.removeprefix("metawrap2-")
-            if name not in names:
-                names.append(name)
-    return names
-
-
 def _databases_for(modules: Sequence[str]) -> List[str]:
     """The `install-db` names a default run of *modules* reads, in registry order.
 
@@ -101,18 +81,12 @@ def _databases_for(modules: Sequence[str]) -> List[str]:
 def _default_run_envs(modules: Sequence[str]) -> List[str]:
     """The envs outside MODULE_ENVS that a default run of *modules* uses, as install-env names.
 
-    *modules* empty means a full install. bin_refinement scores with CheckM2, which has its own
-    env (config.DEFAULT_OPTIONAL_ENVS); the default binning tier needs metawrap2-learned.
+    *modules* empty means a full install. The list comes from install_env.default_run_envs, which
+    `install-env <module>` also uses.
     """
-    from ..config import DEFAULT_OPTIONAL_ENVS
+    from .install_env import default_run_envs
 
-    names: List[str] = []
-    for key, users in DEFAULT_OPTIONAL_ENVS.items():
-        if not modules or any(module in modules for module in users):
-            names.append(key)
-    if not modules or "binning" in modules:
-        names += [n for n in _default_tier_envs() if n not in names]
-    return names
+    return default_run_envs(list(modules) or sorted(MODULE_ENVS))
 
 
 def _package_manager() -> Optional[str]:
@@ -296,7 +270,8 @@ def _print_next_steps(threads: int, small: bool) -> None:
     if small:
         comm(
             "These are the capped databases, for testing the pipeline and not for published "
-            "results. Use `metawrap2 install-db --all` to install the full ones."
+            "results. Run quickstart again with `--databases full --skip-envs` to install the full "
+            "ones."
         )
 
 
@@ -418,9 +393,10 @@ def main(argv: List[str]) -> int:
         # conda env.
         modules = []
 
-    # A named set of modules gets the databases those modules read; a full install needs all of
-    # them.
-    db_names = _databases_for(modules) if modules else ["--all"]
+    # The databases a default run of the modules reads; a full install means every module env
+    # quickstart builds. `install-db --all` is not used: it includes GTDB-Tk, whose downloader env
+    # quickstart does not build, and the databases only an opt-in flag reads (eggNOG, dbCAN).
+    db_names = _databases_for(modules or sorted(MODULE_ENVS))
 
     if not _package_manager():
         warning(

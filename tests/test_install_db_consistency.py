@@ -21,7 +21,7 @@ import pytest
 
 from metawrap2 import dbcheck
 from metawrap2.commands import install_db
-from metawrap2.config import Settings, check_databases
+from metawrap2.config import FILE_DB_KEYS, Settings, check_databases
 
 #: Databases a test can populate from the marker files the registry names. The rest are installed
 #: by their own tool and the names inside them are only known after a download.
@@ -48,14 +48,15 @@ def _marker_patterns(name: str, small: bool) -> tuple:
     return (key_file,) if key_file else ()
 
 
-def _write(path: str) -> None:
+def _write(path: str, is_file: bool = False) -> None:
     """Create *path* as a file, or as a non-empty directory when it has no extension.
 
     `install-db` configures a file for some databases (GUNC's .dmnd, card.json) and a directory
     for others (geNomad's genomad_db/, Bakta's db/), and the two have to be told apart here for
-    the same reason `dbcheck` has to tell them apart.
+    the same reason `dbcheck` has to tell them apart. *is_file* is for a file named without an
+    extension (an MMseqs2 database's main file, METAEUK_DB).
     """
-    if path.endswith("/") or not os.path.splitext(os.path.basename(path))[1]:
+    if not is_file and (path.endswith("/") or not os.path.splitext(os.path.basename(path))[1]):
         os.makedirs(path.rstrip("/"), exist_ok=True)
         open(os.path.join(path.rstrip("/"), "contents"), "w").close()
         return
@@ -72,10 +73,11 @@ def _install_markers(name: str, target: str, small: bool = False) -> None:
     comparison further down checks on its own).
     """
     os.makedirs(target, exist_ok=True)
-    for pattern in _marker_patterns(name, small):
-        _write(os.path.join(target, pattern))
-
     db = install_db.DATABASES[name]
+    for pattern in _marker_patterns(name, small):
+        is_file = db.key in FILE_DB_KEYS and pattern == db.key_file
+        _write(os.path.join(target, pattern), is_file=is_file)
+
     spec = dbcheck.DB_CONTENTS.get(db.key or "")
     if not spec:
         return

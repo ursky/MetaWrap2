@@ -104,6 +104,48 @@ def _env_for(name: str) -> Optional[str]:
     return resolve_env_name(name)
 
 
+def default_run_envs(modules: List[str]) -> List[str]:
+    """The separate envs a default run of *modules* uses, as install-env names.
+
+    These are the OPTIONAL_ENVS that config.DEFAULT_OPTIONAL_ENVS assigns to a module (CheckM2
+    for bin_refinement and reassemble_bins, the norm env for assembly, filter_reads, coverage and
+    binning), and the learned-binner env when the default binning tier includes SemiBin2. Only
+    module names count: an env's own name (``reads``, ``bins``) builds that env alone.
+    """
+    from ..config import DEFAULT_OPTIONAL_ENVS
+    from ..modules.binning import DEFAULT_PRESET, PRESETS
+
+    names: List[str] = []
+    for key, users in DEFAULT_OPTIONAL_ENVS.items():
+        if any(module in modules for module in users):
+            names.append(key)
+    if "binning" in modules:
+        for binner in PRESETS[DEFAULT_PRESET]:
+            env = OPTIONAL_ENVS.get(binner)
+            name = env.removeprefix("metawrap2-") if env else None
+            if name and name not in names:
+                names.append(name)
+    return names
+
+
+def _with_default_run_envs(names: List[str]) -> List[str]:
+    """*names* followed by the separate envs their default run uses and *names* does not cover."""
+    covered = {resolve_env_name(name) for name in names}
+    extra = []
+    for name in default_run_envs(names):
+        env = resolve_env_name(name)
+        if env not in covered:
+            covered.add(env)
+            extra.append(name)
+    if extra:
+        print(
+            "Also installing %s, which the default run of these modules uses. Name an env "
+            "(for example `install-env reads`) to build only that env."
+            % ", ".join(str(resolve_env_name(name)) for name in extra)
+        )
+    return list(names) + extra
+
+
 def _resolve_or_explain(name: str) -> Optional[str]:
     """Like _env_for, but prints suggestions when the name is unknown."""
     env = _env_for(name)
@@ -235,11 +277,12 @@ def _build_crate(tool: str, source: str, env: str, fh) -> int:
     Returns the exit status of the first step that failed, or 0.
     """
     target = os.path.join(source, "target", "release", tool)
+    # Selected as the runner selects envs, so a norm env outside the active conda root is found.
+    select = runner.env_selector(env)
     build = [
         "mamba",
         "run",
-        "-n",
-        env,
+        *select,
         "cargo",
         "build",
         "--release",
@@ -256,8 +299,7 @@ def _build_crate(tool: str, source: str, env: str, fh) -> int:
         [
             "mamba",
             "run",
-            "-n",
-            env,
+            *select,
             "python",
             "-c",
             "import sys, os; print(os.path.dirname(sys.executable))",
@@ -339,7 +381,7 @@ def main(argv: List[str]) -> int:
         "--all",
         action="store_true",
         help="create every environment, including the opt-in ones (gtdbtk, eggnog, rgi, tracs, "
-        "the benchmark's amber). Several of these are large",
+        "longasm, tiara, eukcc, the benchmark's amber). Several of these are large",
     )
     ap.add_argument("--no-test", action="store_true", help="don't verify envs after creating")
     ap.add_argument(
@@ -386,6 +428,13 @@ def main(argv: List[str]) -> int:
         modules = args.modules
     if not modules:
         ap.error("specify one or more modules, or --all")
+    #: The names as typed, which the post-build check verifies. `doctor <module>` already probes
+    #: the separate envs a module's default run uses.
+    typed = list(modules)
+    if not args.all and not args.lock:
+        # A module's default run needs these, and `doctor` counts a missing one as a failure, so
+        # `install-env assembly` without the norm env exited 1 after building the reads env.
+        modules = _with_default_run_envs(modules)
 
     if args.lock:
         # Locking reads existing environments; it does not need mamba bootstrapped.
@@ -577,7 +626,7 @@ def main(argv: List[str]) -> int:
         # like "bin_refinement-checkm2", which doctor does not know) is passed as the resolved
         # env's base name.
         verifiable = []
-        for name in modules:
+        for name in typed:
             env = _env_for(name)
             if not env:
                 continue

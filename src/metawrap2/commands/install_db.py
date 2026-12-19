@@ -99,6 +99,10 @@ class Database(NamedTuple):
         return self.download
 
 
+#: The MMseqs2 database inside MetaEuk's reference tarball (METAEUK_URL). It is the path METAEUK_DB
+#: records, because `metaeuk easy-predict` takes the database's main file.
+METAEUK_DB_NAME = "MMETSP_zenodo_3247846_uniclust90_2018_08_seed_valid_taxids"
+
 # Sizes are measurements where available; otherwise the download size is reused for on-disk.
 # Sources: gunc's ~13 GB is a reported on-disk measurement, checkm2's ~3 GB and pfam's 1.6 GB come
 # from their release notes, singlem's 9.7 GB is the unpacked metapackage, and the tool-managed
@@ -251,6 +255,31 @@ DATABASES: Dict[str, Database] = {
         describe="CheckV reference database, installed by `checkv download_database`; the "
         "versioned checkv-db-vX directory it creates is configured",
         key_glob="checkv-db-*",
+    ),
+    # On disk is not measured, so the download size is reused.
+    "eukcc": Database(
+        key="EUKCC_DB",
+        used_by="eukaryotes",
+        download="6.2 GB",
+        on_disk="~6.2 GB",
+        small_size=None,
+        describe="EukCC 2 marker database (release 2026-11, the one EukCC 2.3.1's download_db "
+        "fetches); the versioned eukcc2_db_ver_* directory it unpacks to is configured",
+        key_glob="eukcc2_db_ver_*",
+        archive_removed=True,
+    ),
+    # On disk is an estimate: the tarball's first member, the sequence data, is 27.5 GB unpacked,
+    # and its index and header files come after it.
+    "metaeuk": Database(
+        key="METAEUK_DB",
+        used_by="eukaryotes --gene-calls",
+        download="20 GB",
+        on_disk="~30 GB",
+        small_size=None,
+        describe="MetaEuk's MMETSP + Uniclust90 reference proteins (2020, MMseqs2 format, 88 "
+        "million sequences); METAEUK_DB is the database's main file",
+        key_file=METAEUK_DB_NAME,
+        archive_removed=True,
     ),
     "singlem": Database(
         key="SINGLEM_METAPACKAGE",
@@ -443,9 +472,15 @@ def _install_capturing(name: str, target: str, small: bool, jobs: int) -> Tuple[
         return False, list(sink)
     _CAPTURED.lines = sink
     try:
+        if not _already_installed(name, target, small):
+            # Before anything is fetched or unpacked, so an interruption at any point leaves it.
+            _mark_started(target)
         ok = INSTALLERS[name](target, small, jobs)
         if ok and small and DATABASES[name].small_size:
             _mark_small(target)
+        if ok:
+            # Also written over a database an earlier release installed, which adopts it.
+            _mark_complete(name, target)
     except Exception as exc:  # noqa: BLE001 - one bad database must not stop the others
         sink.append("%s: %s" % (type(exc).__name__, exc))
         _say("  ERROR installing %s: %s" % (name, exc))
@@ -684,10 +719,12 @@ def _escapes(member: tarfile.TarInfo) -> bool:
 
 def _mamba_run(env: str, cmd: List[str], **kw) -> int:
     """Run *cmd* inside conda env *env*. Extra keywords go to :func:`_run`, `cwd` among them."""
-    # Flags come from _run_flags: --no-capture-output is conda-only and mamba 2.x chokes on it.
-    from ..command import _run_flags
+    # The runner's own prefix: its env manager, its `run` flags (--no-capture-output is conda-only
+    # and mamba 2.x rejects it) and its env selection, so an env built with `--prefix` outside the
+    # active conda root is entered with `-p <prefix>`. `-n` only finds envs under that root.
+    from ..command import runner
 
-    return _run(["mamba", "run"] + _run_flags("mamba") + ["-n", env] + cmd, **kw)
+    return _run(runner.env_prefix(env) + cmd, **kw)
 
 
 def dry_run() -> bool:
@@ -737,6 +774,11 @@ EGGNOG_FILES: Tuple[str, ...] = (
     "eggnog.taxa.tar.gz",
     "eggnog_proteins.dmnd.gz",
 )
+#: The release EukCC 2.3.1's `eukcc download_db` fetches. Fetched here instead, for the resumable
+#: download and retries that `_fetch` gives a 6.2 GB file.
+EUKCC_URL = "https://ftp.ebi.ac.uk/pub/databases/metagenomics/eukcc/eukcc2_db_ver_2026-11.tar.gz"
+#: The reference the MetaEuk authors publish for eukaryotic gene discovery.
+METAEUK_URL = "https://wwwuser.gwdg.de/~compbiol/metaeuk/2020_TAX_DB/%s.tar.gz" % METAEUK_DB_NAME
 HOST_URL = "https://hgdownload.soe.ucsc.edu/goldenPath/hg38/bigZips/hg38.fa.gz"
 #: One human chromosome, enough to test host removal.
 HOST_SMALL_URL = "https://hgdownload.soe.ucsc.edu/goldenPath/hg38/chromosomes/chr21.fa.gz"
@@ -829,6 +871,10 @@ PRESENT_WHEN: Dict[str, Tuple[str, ...]] = {
     #: Both files emapper needs, so a download interrupted between them is not complete.
     #: EGGNOG_DB is the directory, because emapper takes --data_dir.
     "eggnog": ("eggnog.db", "eggnog_proteins.dmnd"),
+    #: The base database EukCC always loads; its clade databases sit beside it.
+    "eukcc": ("eukcc2_db_ver_*/db_base",),
+    #: The main file and its index, which MMseqs2 opens together.
+    "metaeuk": (METAEUK_DB_NAME, METAEUK_DB_NAME + ".index"),
 }
 
 
@@ -880,8 +926,85 @@ def _capped_build_in_the_way(name: str, target: str, small: bool) -> str:
     )
 
 
-def _already_installed(name: str, target: str, small: bool) -> bool:
-    """Is *name* complete in *target*? Never writes, so it is safe under a dry run."""
+#: Written into a database's install directory when its installer starts, and removed when the
+#: install completes. A directory holding it was being written by an install that did not finish.
+INSTALL_STARTED = ".metawrap2_install_started"
+#: Written into a database's install directory after its installer succeeded and its files were
+#: checked. Before these markers, "installed" meant "the key files exist and are not empty", so a
+#: re-run after an interrupted unpack (KOfam's profiles/ with part of its 28,000 files) accepted the
+#: partial database.
+INSTALL_COMPLETE = ".metawrap2_install_complete"
+
+#: install_state values.
+COMPLETE, UNFINISHED, UNMARKED = "complete", "unfinished", "unmarked"
+
+#: Per database, the archives its installer removes once they are unpacked. One still in the
+#: install directory means the unpack did not finish (`_untar` and `_gunzip` delete the archive
+#: only on success). eggNOG's taxonomy tarball is not listed: installs before 2.1.12 kept it.
+UNPACKED_ARCHIVES: Dict[str, Tuple[str, ...]] = {
+    "checkm": ("checkm_data.tar.gz",),
+    "taxdump": ("taxdump.tar.gz",),
+    "kraken2": ("k2_standard.tar.gz", "k2_standard_08gb.tar.gz"),
+    "gunc": ("*.dmnd.gz",),
+    "pfam": PFAM_FILES,
+    "eggnog": ("eggnog.db.gz", "eggnog_proteins.dmnd.gz"),
+    "card": ("card_data.tar.bz2",),
+    "eukcc": (os.path.basename(EUKCC_URL),),
+    "metaeuk": (os.path.basename(METAEUK_URL),),
+    "kofam": ("profiles.tar.gz",),
+    "kegg": ("ko00001.keg",),
+    "host": ("hg38.fa.gz", "chr21.fa.gz"),
+}
+
+
+def leftovers(name: str, target: str) -> List[str]:
+    """Files in *target* that an unfinished install of *name* leaves: archives and ``.part`` files."""
+    # `_fetch` downloads into `<file>.part` (fetch.PARTIAL_SUFFIX), and `_gunzip` writes one too.
+    patterns = UNPACKED_ARCHIVES.get(name, ()) + ("*.part",)
+    found: Set[str] = set()
+    for pattern in patterns:
+        found.update(glob.glob(os.path.join(target, pattern)))
+    return sorted(os.path.basename(path) for path in found)
+
+
+def install_state(name: str, target: str) -> str:
+    """COMPLETE, UNFINISHED or UNMARKED (installed before the markers, or not by install-db).
+
+    An UNMARKED directory counts as unfinished when it holds a leftover archive or partial file,
+    and is accepted otherwise, so databases installed by earlier releases are not reinstalled.
+    The next `install-db` run over such a database writes its completion marker.
+    """
+    if os.path.isfile(os.path.join(target, INSTALL_COMPLETE)):
+        return COMPLETE
+    if os.path.isfile(os.path.join(target, INSTALL_STARTED)):
+        return UNFINISHED
+    return UNFINISHED if leftovers(name, target) else UNMARKED
+
+
+def _mark_started(target: str) -> None:
+    os.makedirs(target, exist_ok=True)
+    complete = os.path.join(target, INSTALL_COMPLETE)
+    if os.path.exists(complete):
+        os.remove(complete)
+    with open(os.path.join(target, INSTALL_STARTED), "w") as fh:
+        fh.write("install-db started writing this database and has not finished.\n")
+
+
+def _mark_complete(name: str, target: str) -> None:
+    from .. import __version__
+
+    with open(os.path.join(target, INSTALL_COMPLETE), "w") as fh:
+        fh.write(
+            "%s installed completely by MetaWrap2 %s on %s.\n"
+            % (name, __version__, time.strftime("%Y-%m-%d"))
+        )
+    started = os.path.join(target, INSTALL_STARTED)
+    if os.path.exists(started):
+        os.remove(started)
+
+
+def _content_present(name: str, target: str, small: bool) -> bool:
+    """Are *name*'s defining files in *target*? Never writes, so it is safe under a dry run."""
     if name == "blast":
         # BLAST's files are named by the configurable BLASTDB_NAME; blastdb.find handles that.
         from .. import blastdb
@@ -900,6 +1023,27 @@ def _already_installed(name: str, target: str, small: bool) -> bool:
         key_file = db.small_key_file if (small and db.small_key_file) else db.key_file
         patterns = (db.key_glob or key_file or "",)
     return all(_exists_nonempty(os.path.join(target, pattern)) for pattern in patterns)
+
+
+def _install_finished(name: str, target: str, small: bool) -> bool:
+    """The check an installer ends with: the files are there and nothing is left half-done.
+
+    Unlike :func:`_already_installed` this ignores the started marker, which the install in
+    progress has itself written.
+    """
+    return _content_present(name, target, small) and not leftovers(name, target)
+
+
+def _already_installed(name: str, target: str, small: bool) -> bool:
+    """Is *name* complete in *target*? Never writes, so it is safe under a dry run.
+
+    The defining files must be present, and the completion marker decides the rest (see
+    INSTALL_COMPLETE). A database with neither marker was installed before the markers existed;
+    it counts as installed unless the installer left an archive or a partial file in it.
+    """
+    if not _content_present(name, target, small):
+        return False
+    return install_state(name, target) != UNFINISHED
 
 
 def _exists_nonempty(pattern: str) -> bool:
@@ -941,7 +1085,7 @@ def _install_checkm(target: str, small: bool, jobs: int = 8) -> bool:
             "        CHECKM_DATA_PATH is passed on each call. To use `checkm` directly, run:\n"
             "        mamba run -n %s checkm data setRoot %s" % (checkm_env, target)
         )
-    return os.path.isfile(os.path.join(target, "taxon_marker_sets.tsv"))
+    return _install_finished("checkm", target, small)
 
 
 def _install_taxdump(target: str, small: bool, jobs: int = 8) -> bool:
@@ -953,7 +1097,7 @@ def _install_taxdump(target: str, small: bool, jobs: int = 8) -> bool:
     if not _fetch(TAXDUMP_URL, archive):
         return False
     _untar(archive, target)
-    return _already_installed("taxdump", target, small)
+    return _install_finished("taxdump", target, small)
 
 
 def _install_kraken2(target: str, small: bool, jobs: int = 8) -> bool:
@@ -965,7 +1109,7 @@ def _install_kraken2(target: str, small: bool, jobs: int = 8) -> bool:
     if not _fetch(KRAKEN2_SMALL_URL if small else KRAKEN2_URL, archive):
         return False
     _untar(archive, target)
-    return _already_installed("kraken2", target, small)
+    return _install_finished("kraken2", target, small)
 
 
 def _install_blast(target: str, small: bool, jobs: int = 8) -> bool:
@@ -1007,7 +1151,7 @@ def _install_blast(target: str, small: bool, jobs: int = 8) -> bool:
     # Checked rather than assumed: `update_blastdb.pl` exits 0 when it downloads nothing, and a
     # bare `return True` had install-db report success and write a key pointing at an empty
     # directory, which `check classify_bins` then reported as missing.
-    return _already_installed("blast", target, small)
+    return _install_finished("blast", target, small)
 
 
 _SMALL_BLAST_SCRIPT = r"""#!/bin/bash
@@ -1060,7 +1204,7 @@ def _install_checkm2(target: str, small: bool, jobs: int = 8) -> bool:
     os.makedirs(target, exist_ok=True)
     if _run_downloader("checkm2", target, small) != 0:
         return False
-    return _already_installed("checkm2", target, small)
+    return _install_finished("checkm2", target, small)
 
 
 def _install_gunc(target: str, small: bool, jobs: int = 8) -> bool:
@@ -1095,7 +1239,7 @@ def _install_dbcan(target: str, small: bool, jobs: int = 8) -> bool:
     os.makedirs(target, exist_ok=True)
     if _run_downloader("dbcan", target, small) != 0:
         return False
-    return _already_installed("dbcan", target, small)
+    return _install_finished("dbcan", target, small)
 
 
 def _install_eggnog(target: str, small: bool, jobs: int = 8) -> bool:
@@ -1123,7 +1267,7 @@ def _install_eggnog(target: str, small: bool, jobs: int = 8) -> bool:
         if not _gunzip(archive, archive[: -len(".gz")]):
             return False
     print("  eggNOG database %s installed." % EGGNOG_DB_VERSION)
-    return _already_installed("eggnog", target, small)
+    return _install_finished("eggnog", target, small)
 
 
 def _flatten_into(target: str, subdir: str) -> None:
@@ -1165,7 +1309,7 @@ def _install_pfam(target: str, small: bool, jobs: int = 8) -> bool:
     for name in PFAM_FILES:
         if _run(["gunzip", "-f", os.path.join(target, name)]) != 0:
             return False
-    if not _already_installed("pfam", target, small):
+    if not _install_finished("pfam", target, small):
         return False
     print("  Pfam release %s" % _pfam_release(target))
     return True
@@ -1243,7 +1387,7 @@ def _install_amrfinder(target: str, small: bool, jobs: int = 8) -> bool:
     `--small` is ignored.
     """
     versions = _amrfinder_versions(target)
-    if versions:
+    if versions and _already_installed("amrfinder", target, small):
         print("  AMRFinderPlus database already present: %s" % os.path.basename(versions[-1]))
         return True
     os.makedirs(target, exist_ok=True)
@@ -1276,7 +1420,7 @@ def _install_genomad(target: str, small: bool, jobs: int = 8) -> bool:
     os.makedirs(target, exist_ok=True)
     if _run_downloader("genomad", target, small) != 0:
         return False
-    return _already_installed("genomad", target, small)
+    return _install_finished("genomad", target, small)
 
 
 def _install_checkv(target: str, small: bool, jobs: int = 8) -> bool:
@@ -1287,7 +1431,7 @@ def _install_checkv(target: str, small: bool, jobs: int = 8) -> bool:
     reference would make complete genomes look fragmentary.
     """
     existing = sorted(glob.glob(os.path.join(target, DATABASES["checkv"].key_glob or "")))
-    if existing:
+    if existing and _already_installed("checkv", target, small):
         print("  CheckV database already present: %s" % os.path.basename(existing[-1]))
         return True
     os.makedirs(target, exist_ok=True)
@@ -1315,7 +1459,7 @@ def _install_bakta(target: str, small: bool, jobs: int = 8) -> bool:
     os.makedirs(target, exist_ok=True)
     if _run_downloader("bakta", target, small) != 0:
         return False
-    return _already_installed("bakta", target, small)
+    return _install_finished("bakta", target, small)
 
 
 def _install_gtdbtk(target: str, small: bool, jobs: int = 8) -> bool:
@@ -1338,7 +1482,36 @@ def _install_gtdbtk(target: str, small: bool, jobs: int = 8) -> bool:
     os.makedirs(target, exist_ok=True)
     if _run_downloader("gtdbtk", target, small) != 0:
         return False
-    return _already_installed("gtdbtk", target, small)
+    return _install_finished("gtdbtk", target, small)
+
+
+def _install_eukcc(target: str, small: bool, jobs: int = 8) -> bool:
+    """EukCC's marker database. EUKCC_DB names the versioned directory it unpacks to.
+
+    `--small` is ignored.
+    """
+    if _already_installed("eukcc", target, small):
+        print("  EukCC database already present.")
+        return True
+    os.makedirs(target, exist_ok=True)
+    archive = os.path.join(target, os.path.basename(EUKCC_URL))
+    if not _fetch(EUKCC_URL, archive):
+        return False
+    _untar(archive, target)
+    return _install_finished("eukcc", target, small)
+
+
+def _install_metaeuk(target: str, small: bool, jobs: int = 8) -> bool:
+    """MetaEuk's reference proteins, unpacked as an MMseqs2 database. `--small` is ignored."""
+    if _already_installed("metaeuk", target, small):
+        print("  MetaEuk reference already present.")
+        return True
+    os.makedirs(target, exist_ok=True)
+    archive = os.path.join(target, os.path.basename(METAEUK_URL))
+    if not _fetch(METAEUK_URL, archive):
+        return False
+    _untar(archive, target)
+    return _install_finished("metaeuk", target, small)
 
 
 def _install_singlem(target: str, small: bool, jobs: int = 8) -> bool:
@@ -1350,13 +1523,13 @@ def _install_singlem(target: str, small: bool, jobs: int = 8) -> bool:
     ``--small`` is ignored: appraise figures are relative to the full reference.
     """
     existing = glob.glob(os.path.join(target, DATABASES["singlem"].key_glob or ""))
-    if existing:
+    if existing and _already_installed("singlem", target, small):
         print("  SingleM metapackage already present: %s" % os.path.basename(existing[0]))
         return True
     os.makedirs(target, exist_ok=True)
     if _run_downloader("singlem", target, small) != 0:
         return False
-    return _already_installed("singlem", target, small)
+    return _install_finished("singlem", target, small)
 
 
 def _install_host(target: str, small: bool, jobs: int = 8) -> bool:
@@ -1375,8 +1548,10 @@ def _install_host(target: str, small: bool, jobs: int = 8) -> bool:
         if not _fetch(HOST_SMALL_URL if small else HOST_URL, gz):
             return False
         print("  decompressing to hg38.fa")
-        with gzip.open(gz, "rb") as fin, open(fasta, "wb") as fout:
+        # Through a .part file, so an interrupted decompression is not indexed as the genome.
+        with gzip.open(gz, "rb") as fin, open(fasta + ".part", "wb") as fout:
             shutil.copyfileobj(fin, fout, length=8 << 20)
+        os.replace(fasta + ".part", fasta)
         os.remove(gz)
 
     bitmask = os.path.join(target, "hg38.bitmask")
@@ -1401,7 +1576,7 @@ def _install_host(target: str, small: bool, jobs: int = 8) -> bool:
             != 0
         ):
             return False
-    return _already_installed("host", target, small)
+    return _install_finished("host", target, small)
 
 
 def _install_kofam(target: str, small: bool, jobs: int = 8) -> bool:
@@ -1425,7 +1600,9 @@ def _install_kofam(target: str, small: bool, jobs: int = 8) -> bool:
     if not _fetch(KOFAM_URL + "profiles.tar.gz", archive):
         return False
     _untar(archive, target)
-    return os.path.isdir(os.path.join(target, "profiles"))
+    # A failed unpack keeps the archive, which _install_finished counts as unfinished. Checking
+    # for profiles/ alone reported a full disk mid-unpack as a successful install.
+    return _install_finished("kofam", target, small)
 
 
 def _install_kegg(target: str, small: bool, jobs: int = 8) -> bool:
@@ -1469,6 +1646,8 @@ INSTALLERS: Dict[str, Callable[..., bool]] = {
     "pfam": _install_pfam,
     "eggnog": _install_eggnog,
     "dbcan": _install_dbcan,
+    "eukcc": _install_eukcc,
+    "metaeuk": _install_metaeuk,
     "singlem": _install_singlem,
     "kofam": _install_kofam,
     "kegg": _install_kegg,
@@ -1693,6 +1872,11 @@ def _plan_steps(
         ]
     if name == "card":
         return [_fetch_step(CARD_URL), "unpack it into the install directory"]
+    if name in ("eukcc", "metaeuk"):
+        return [
+            _fetch_step(EUKCC_URL if name == "eukcc" else METAEUK_URL),
+            "unpack it into the install directory",
+        ]
     if name == "eggnog":
         return [_fetch_step("%s/%s" % (EGGNOG_BASE_URL, what)) for what in EGGNOG_FILES] + [
             "gunzip the SQLite and the DIAMOND database, unpack the taxonomy beside them",
@@ -1990,6 +2174,9 @@ def main(argv: List[str]) -> int:
         help="don't write the resulting paths into the config file",
     )
     args = ap.parse_args(argv)
+    # The paths go into a config that is read from other working directories, so they are
+    # written absolute. `--dir dbs` used to record `KEGG_BRITE = "dbs/KEGG"`.
+    args.dir = os.path.abspath(os.path.expanduser(args.dir))
 
     targeted = bool(args.for_modules or args.for_sheet)
     if args.list or (not args.names and not args.all and not targeted):

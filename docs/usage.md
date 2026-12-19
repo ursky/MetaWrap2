@@ -56,7 +56,7 @@ metawrap2 cohort samples.toml -o study/ -t 32 -j 4   # assemble and bin each sam
   keyed by group, including one `dereplicate -b` per group. To group the samples yourself, give
   each `[[samples]]` entry a `group = "G1"` key, and the module does not run. See
   [Modules](modules.md#group_samples) and
-  [Benchmarks](benchmarks.md#4-co-assembly-grouping-for-cohorts).
+  [Benchmarks](benchmarks.md#choosing-which-samples-to-co-assemble).
 - Grouping runs before `read_qc` on a first pass, because the groups decide the assembly steps'
   arguments and the planner builds them all at once; it sketches the raw reads then and says so.
   For the arrangement the numbers above were measured in, run `--steps read_qc` first and then the
@@ -64,10 +64,15 @@ metawrap2 cohort samples.toml -o study/ -t 32 -j 4   # assemble and bin each sam
   the grouping step: run `metawrap2 group_samples` as its own job first, or group in the sheet. A
   cohort whose samples are not all paired, all single-end or all interleaved is not grouped either,
   since the samples are sketched in one call; that run warns and assembles one sample at a time.
+- `assembly` and `reassemble_bins` need paired reads. A sheet with a single-end sample, or an
+  interleaved sample without `read_qc` in the steps, is refused before anything runs.
+- With `[settings] scratch_dir` or `$METAWRAP2_SCRATCH`, each step uses its own subdirectory,
+  `mw2-<output>-<hash>-<pid>`, and removes only that when it ends.
+- A failed or interrupted step re-run with other options or inputs is restarted with `--force`.
 - `coverage` maps each sample's reads once against all samples' contigs and splits the depth table
   per assembly (N alignments instead of N² per study). `--coverage fairy` estimates the table from
   k-mer sketches in minutes, resolving nothing below ~95% ANI; alignment is the default (see
-  [Modules](modules.md#coverage) and [Benchmarks](benchmarks.md#1-cohort-support)).
+  [Modules](modules.md#coverage) and [Benchmarks](benchmarks.md#where-the-data-is)).
 - `dereplicate` collapses the per-group bin sets into one genome per organism, so each organism is
   counted once and `quant_bins` does not split its reads between copies. In a cohort,
   `quant_bins` runs on the catalogue with no `-a`.
@@ -239,7 +244,7 @@ metawrap2 pathways -o PATHWAYS -k ANNOTATION/kos.tsv -a QUANT_BINS/bin_abundance
 # how much of each function is in each sample, not just which genome has it
 metawrap2 quantify_function -o FUNCTION_ABUNDANCE \
     -k ANNOTATION/kos.tsv -a QUANT_BINS/bin_abundance_table.tsv -m PATHWAYS/modules.tsv \
-    --microbial-fraction SINGLEM/microbial_fraction.tsv --biom
+    --biom
 
 # resistance and virulence, with genomic context and an evidence level
 metawrap2 amr -o AMR -b BIN_REFINEMENT/metawrap_70_10_bins -t 32 --db $AMRFINDER_DB
@@ -436,8 +441,8 @@ Per-run global flags: `--max-threads`, `--max-thread-fraction`, `--max-memory-gb
 ## Editing the commands
 
 In `src/metawrap2/modules/<module>.py`, the `COMMANDS` block holds the tool command templates and
-`CONSTANTS` the tunable numbers. Edit them, or override any surfaced value in
-`~/.metawrap2/config.toml`.
+`CONSTANTS` the tunable numbers. To change one, edit the file. The config does not set module
+constants: a `[modules.<module>]` table in it is ignored, with a note saying so.
 
 ## Utilities
 
@@ -654,7 +659,7 @@ mistake that has been made in practice. Glob `*.fasta`, or count the rows of the
 * `binning --device {cpu,cuda,cuda:N,auto}` sets where SemiBin2, VAMB and COMEBin train. The default
   `cpu` gives the same result on any host; `auto` uses a GPU if torch sees one; `--preset deep`
   defaults to `cuda`. VAMB costs 4.9 CPU-hours on a GPU against 66.9 on the CPU, and COMEBin trains
-  about 33x faster per epoch on a GPU ([Benchmarks](benchmarks.md#3-end-to-end-pipelines)).
+  about 33x faster per epoch on a GPU ([Benchmarks](benchmarks.md#which-preset-to-run)).
 * Before each GPU step the card is checked and described in one line:
 
   ```

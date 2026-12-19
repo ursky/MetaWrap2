@@ -1,13 +1,13 @@
 package:
   name: metawrap2
-  version: "2.1.11"
+  version: "2.1.12"
 
 # git_rev pins the checkout to the release tag. Without it conda-build takes the remote HEAD, so
 # rebuilding this recipe after the release produced a package labelled 2.1.11 holding whatever
 # main had moved on to. Bump it with the version above; tests/test_packaging.py checks they agree.
 source:
   git_url: https://github.com/ursky/MetaWrap2.git
-  git_rev: v2.1.11
+  git_rev: v2.1.12
 
 build:
   noarch: python

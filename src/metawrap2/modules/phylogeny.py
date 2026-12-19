@@ -117,7 +117,9 @@ def _parse_args(argv: List[str]) -> argparse.Namespace:
         "--fast",
         action="store_true",
         help="use FastTree instead of IQ-TREE. Orders of magnitude faster, and suited to a few "
-        "hundred genomes. Its SH-like values are not bootstrap support; the table labels them",
+        "hundred genomes. Its SH-like local support values (0 to 1) are multiplied by 100 before "
+        "--support-threshold is applied; they are not bootstrap support, and the support_measure "
+        "column of the table says which measure each tree has",
     )
     p.add_argument(
         "--replicates",
@@ -131,8 +133,9 @@ def _parse_args(argv: List[str]) -> argparse.Namespace:
         type=float,
         default=_phylo.SUPPORTED_BRANCH,
         metavar="PERCENT",
-        help="support at or above which a branch is counted as resolved (default: %(default)s). "
-        "For UFBoot this is about as strict as 70 for a standard bootstrap",
+        help="support at or above which a branch is counted as resolved, in percent "
+        "(default: %(default)s). For UFBoot this is about as strict as 70 for a standard "
+        "bootstrap. With --fast it applies to SH-like support x100, so 95 means 0.95",
     )
     threads_arg(p)
     p.add_argument("--config", help="path to metawrap2.toml")
@@ -155,17 +158,52 @@ def _alignments(args) -> List[str]:
     return found
 
 
-def _tree_name(path: str) -> str:
-    """A short, unique-enough name for a tree, from the alignment's own path.
+def _stem(path: str) -> str:
+    base = os.path.basename(path)
+    for extension in (".gz", ".fasta", ".fa", ".aln", ".faa", ".fna"):
+        base = base.removesuffix(extension)
+    return base
+
+
+def _tree_name(path: str, depth: int = 1) -> str:
+    """A name for a tree from the alignment's path: its stem and *depth* parent directories.
 
     The parent directory is included because every group's core-gene alignment has the same
     filename.
     """
-    base = os.path.basename(path)
-    for extension in (".gz", ".fasta", ".fa", ".aln", ".faa", ".fna"):
-        base = base.removesuffix(extension)
-    parent = os.path.basename(os.path.dirname(os.path.abspath(path)))
-    return "%s__%s" % (parent, base) if parent else base
+    parents = os.path.dirname(os.path.abspath(path)).split(os.sep)
+    kept = [part for part in parents[len(parents) - depth :] if part] if depth else []
+    return "__".join(kept + [_stem(path)])
+
+
+def _tree_names(paths: List[str]) -> List[str]:
+    """One distinct name per alignment, each as short as it can be while still distinct.
+
+    `pangenome --msa` writes every group to ``groups/<cluster>/msa/core_genome_alignment.aln``, so
+    the parent directory alone named every tree ``msa__core_genome_alignment`` and each tree's
+    files overwrote the last one's. A name that collides takes in more parent directories
+    (``cluster_0001__msa__core_genome_alignment``) until it is distinct. The same file given twice
+    is refused.
+    """
+    absolute = [os.path.abspath(path) for path in paths]
+    seen = set()
+    for path in absolute:
+        if path in seen:
+            error("%s is given twice; each alignment is built once" % path)
+        seen.add(path)
+    depths = [1] * len(paths)
+    while True:
+        names = [_tree_name(path, depth) for path, depth in zip(absolute, depths)]
+        clashing = {name for name in names if names.count(name) > 1}
+        if not clashing:
+            return names
+        grown = False
+        for i, name in enumerate(names):
+            if name in clashing and depths[i] < len(absolute[i].split(os.sep)):
+                depths[i] += 1
+                grown = True
+        if not grown:
+            error("alignments %s cannot be given distinct tree names" % ", ".join(sorted(clashing)))
 
 
 def _plain_alignment(path: str, name: str, output: str) -> str:
@@ -208,8 +246,12 @@ def main(argv: List[str]) -> int:
             return 0
 
         rows: List[Tuple[str, dict]] = []
-        for path in bar(paths, desc="trees", unit=" alignment", total=len(paths)):
-            name = _tree_name(path)
+        names = _tree_names(paths)
+        scale = _phylo.FASTTREE_SUPPORT_SCALE if args.fast else 1.0
+        measure = _phylo.SUPPORT_SH_LIKE if args.fast else _phylo.SUPPORT_UFBOOT
+        for path, name in bar(
+            list(zip(paths, names)), desc="trees", unit=" alignment", total=len(paths)
+        ):
             try:
                 alignment = _phylo.read_alignment(path)
             except (OSError, ValueError) as problem:
@@ -284,7 +326,7 @@ def main(argv: List[str]) -> int:
             if rc != 0 or not os.path.isfile(newick):
                 warning("tree building failed for %s" % name)
                 continue
-            support = _phylo.support_summary(newick, threshold=args.support_threshold)
+            support = _phylo.support_summary(newick, threshold=args.support_threshold, scale=scale)
             rows.append(
                 (
                     name,
@@ -294,18 +336,20 @@ def main(argv: List[str]) -> int:
                         model,
                         support,
                         replicates=0 if args.fast else args.replicates,
+                        measure=measure,
                     ),
                 )
             )
             fraction = support.fraction_supported
             comm(
-                "  %s: %s, %d of %d internal branches at or above %g%s"
+                "  %s: %s, %d of %d internal branches at or above %g (%s)%s"
                 % (
                     name,
                     model or "model not recorded",
                     support.supported,
                     support.branches,
                     args.support_threshold,
+                    measure,
                     "" if fraction is None else " (%.0f%%)" % (100.0 * fraction),
                 )
             )

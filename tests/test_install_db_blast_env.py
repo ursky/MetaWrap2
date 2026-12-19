@@ -12,6 +12,20 @@ from metawrap2.commands import install_db
 from metawrap2.config import MODULE_ENVS
 
 
+@pytest.fixture(autouse=True)
+def an_env_manager(monkeypatch):
+    """Resolve envs as if mamba were installed, which a clean CI runner does not have.
+
+    `_mamba_run` builds its prefix through the runner, which refuses with EnvManagerMissing when no
+    mamba or conda is found. That refusal is right for a user, and it is not what these tests are
+    about: they check where the build runs and what it is passed. They passed on any machine with
+    mamba on PATH and failed on CI, which has none.
+    """
+    from metawrap2 import command
+
+    monkeypatch.setattr(command.runner, "env_prefix", lambda env: ["mamba", "run", "-n", env])
+
+
 @pytest.fixture
 def no_real_work(tmp_path, monkeypatch):
     """Capture what would have been run instead of running it."""

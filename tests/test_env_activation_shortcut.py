@@ -79,6 +79,8 @@ def test_an_env_inside_the_active_root_is_still_entered_by_name(runner, tmp_path
     prefix = _fake_env(tmp_path, "metawrap2-binning", "metabat2")
     monkeypatch.setattr("metawrap2.config.env_prefix", lambda env: str(prefix))
     monkeypatch.setattr("metawrap2.config.prefix_in_active_root", lambda p: True)
+    # An active root to compare with; without one the env is entered by prefix (see below).
+    monkeypatch.setattr("metawrap2.config.active_conda_root", lambda: str(tmp_path))
     monkeypatch.setattr(command.shutil, "which", lambda name: "/usr/bin/" + name)
     argv, _extra = runner.in_env("metawrap2-binning", ["semibin2", "single_easy_bin"])
     assert argv[-4:] == ["-n", "metawrap2-binning", "semibin2", "single_easy_bin"]

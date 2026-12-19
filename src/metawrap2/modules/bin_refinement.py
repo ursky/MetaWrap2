@@ -39,11 +39,13 @@ import shutil
 from typing import Dict, List, Optional, Sequence, Tuple
 
 from .. import checkm as _checkm
+from .. import circular as _circular
 from .. import consolidation as _consolidation
 from .. import gunc as _gunc
 from .. import mimag as _mimag
 from .. import recovery as _recovery
 from .. import refinement as _refinement
+from ..checkpoint import stage_options
 from ..cliformat import bounded_float, make_parser, percent
 from ..config import MODULE_ENVS, load_settings
 from ..constants import (
@@ -426,7 +428,9 @@ def _parse_args(argv: List[str]) -> argparse.Namespace:
         "-a",
         "--assembly",
         help="assembly the bins came from (required by --consolidator dastool, which reads the "
-        "contigs itself; the refiner and --mw1-refinement do not need it)",
+        "contigs itself; the refiner and --mw1-refinement do not need it). Also used for the "
+        "binned fraction and, for a long-read assembly, the complete circular column, read "
+        "from the contig_circularity.tsv `assembly` wrote beside it",
     )
     p.add_argument(
         "--dastool-score",
@@ -1814,6 +1818,75 @@ def _bin_set_dirs(out: str) -> List[str]:
     return dirs
 
 
+#: The stages that decide which candidate bins exist and how they are scored. A ``--resume`` whose
+#: options for one of them changed starts the refinement again, as ``--force`` does, since the
+#: candidate sets on disk were built or scored under the old ones.
+EARLY_STAGES = ("candidate_pool", "refine", "checkm")
+
+
+def stage_parameters(args, bin_sets: Sequence[str], gunc_db: str = "") -> Dict[str, Dict]:
+    """The options each checkpointed stage's output depends on, for ``Checkpoint.todo``.
+
+    Each stage includes the options of the stages before it, so a change re-runs everything
+    downstream. The consolidator and the scorer are not here: a ``--resume`` that changes either
+    is refused outright (`_check_resumed_consolidator`, `_check_resumed_scorer`).
+    """
+    inputs = {"bin_sets": [os.path.abspath(path) for path in bin_sets]}
+    inputs.update(stage_options(args, "assembly"))
+    pool = dict(inputs, **stage_options(args, "refine", "refine_combinations"))
+    checkm = dict(pool, **stage_options(args, "checkm2_ttable", "score_everything"))
+    selection = dict(
+        checkm,
+        **stage_options(
+            args,
+            "completeness",
+            "contamination",
+            "contamination_weight",
+            "near_threshold_margins",
+            "max_covered",
+            "max_recall",
+            "min_bin_length",
+            "dereplicate",
+            "consolidate",
+            "dastool_score",
+            "run_checkm",
+        ),
+    )
+    return {
+        "candidate_pool": pool,
+        "refine": pool,
+        "checkm": checkm,
+        "consolidate": selection,
+        "finalize": selection,
+        "gunc": dict(selection, gunc_db=gunc_db),
+    }
+
+
+def reopen_finished_layout(out: str) -> List[str]:
+    """Undo the end-of-run layout so the selection and finalize stages can run again.
+
+    `finalize` moves the working bin sets and their scores into ``work_files`` and writes the final
+    set under a name holding -c/-x. A ``--resume`` with new selection options re-runs those stages,
+    which read the working sets from *out*, so they are moved back, and every final set is removed
+    (one under the old thresholds would sit beside the new one, and the layout step refuses an
+    existing one). Returns the names of the removed final sets.
+    """
+    work = os.path.join(out, "work_files")
+    for name in listdir(work):
+        if name.startswith("bins"):
+            fs_replace_dir(os.path.join(work, name), os.path.join(out, name))
+    removed = []
+    for name in listdir(out):
+        path = os.path.join(out, name)
+        if is_refined_bins_dirname(name) and os.path.isdir(path):
+            shutil.rmtree(path, ignore_errors=True)
+            for suffix in (STATS_SUFFIX, CONTIGS_SUFFIX):
+                if os.path.isfile(path + suffix):
+                    os.remove(path + suffix)
+            removed.append(name)
+    return removed
+
+
 def main(argv: List[str]) -> int:
     args = _parse_args(argv)
     resolve_consolidator(args)
@@ -1903,13 +1976,28 @@ def main(argv: List[str]) -> int:
         for _label, src in folders:
             if not os.path.isdir(src):
                 error("%s is not a valid directory. Exiting." % src)
+        params = stage_parameters(args, bin_sets, gunc_db)
+        restart = (
+            ckpt.resume
+            and not dry_run()
+            and any(ckpt.changed(stage, params[stage]) for stage in EARLY_STAGES)
+        )
+        if restart:
+            warning(
+                "the options that decide the candidate bins or their scores differ from the ones "
+                "%s was started with, so the refinement starts again (as with --force). CheckM "
+                "scores already computed are reused from the score cache." % args.output
+            )
+            for stage in EARLY_STAGES + ("consolidate", "finalize", "gunc"):
+                ckpt.clear(stage)
 
         announcement("BEGIN PIPELINE!")
         out = args.output
         comm("setting up output folder and copying over bins...")
-        # Only under --force. --resume reuses the existing output to skip completed steps; cleaning
-        # unconditionally deleted out/bins* on every resume between "refine" and "finalize".
-        if os.path.isdir(out) and force():
+        # Only under --force, or a resume whose candidate options changed. --resume otherwise
+        # reuses the existing output to skip completed steps; cleaning unconditionally deleted
+        # out/bins* on every resume between "refine" and "finalize".
+        if os.path.isdir(out) and (force() or restart):
             warning("%s already exists; removing the old bin sets from it." % out)
             # Remove every bins* working directory and sidecar file (including binsM and binsO), in
             # the output root and in work_files, where a finished run leaves them. Otherwise a rerun
@@ -1955,14 +2043,30 @@ def main(argv: List[str]) -> int:
         ensure_dir(out)
 
         n_binnings = 0
+        too_small: List[str] = []
         for dest, src in folders:
             if not os.path.isdir(src):
                 error("%s is not a valid directory. Exiting." % src)
             kept = _copy_bins(src, os.path.join(out, dest))
             comm("there are %d bins in %s" % (kept, dest))
             if kept == 0 and not dry_run():
-                error("No valid bin sets were given.")
+                # Every bin of this set is outside the sizes refinement accepts. That is a result
+                # about the sample, as an empty set is, so the set is left out and the others are
+                # refined; a small sample's MaxBin2 or CONCOCT set stopped the whole run here.
+                warning(
+                    "%s has no bin between %d kb and %d Mb, the sizes refinement accepts; refining "
+                    "without it." % (src, MIN_SIZE // 1000, MAX_SIZE // 1000000)
+                )
+                too_small.append(dest)
+                shutil.rmtree(os.path.join(out, dest), ignore_errors=True)
+                continue
             n_binnings += 1
+        if folders and len(too_small) == len(folders) and not dry_run():
+            error(
+                "No bin of any set is between %d kb and %d Mb, so there is nothing to refine."
+                % (MIN_SIZE // 1000, MAX_SIZE // 1000000)
+            )
+        folders = [(dest, src) for dest, src in folders if dest not in too_small]
         comm("There are %d bin sets!" % n_binnings)
 
         # One CheckM score cache for the whole refinement: the hybrid sets overlap (32% identical
@@ -1988,6 +2092,25 @@ def main(argv: List[str]) -> int:
             _check_resumed_scorer(out, args, ckpt.resume)
         _check_resumed_consolidator(out, args, ckpt)
 
+        # A resume after the final layout was written, with selection options (-c/-x,
+        # --max-covered, --max-recall, --min-bin-length and the like) other than the ones it was
+        # written with, or with no final set under this run's -c/-x: put the working sets back and
+        # select again. The second case covers a run recorded before stages kept their options.
+        final_set = os.path.join(out, refined_bins_dirname(comp, cont))
+        if (
+            ckpt.resume
+            and not dry_run()
+            and ckpt.finished("finalize")
+            and (ckpt.changed("finalize", params["finalize"]) or not os.path.isdir(final_set))
+        ):
+            removed = reopen_finished_layout(out)
+            comm(
+                "selecting the final bins again: the selection options differ from the finished "
+                "run's%s" % (" (removed %s)" % ", ".join(removed) if removed else "")
+            )
+            for stage in ("consolidate", "finalize", "gunc"):
+                ckpt.clear(stage)
+
         comm("Removing special characters from contig names...")
         rewritten = 0
         for dest, _src in folders:
@@ -2004,14 +2127,14 @@ def main(argv: List[str]) -> int:
         elif candidates and n_binnings >= 2:
             if dry_run():
                 comm("(dry run) would build the candidate pool from the %d bin sets" % n_binnings)
-            elif ckpt.todo("candidate_pool"):
+            elif ckpt.todo("candidate_pool", params=params["candidate_pool"]):
                 announcement("BUILDING CANDIDATE BINS")
                 _build_candidate_pool(out, [label for label, _src in folders])
                 ckpt.done("candidate_pool")
             else:
                 comm("skipping the candidate pool (already built; --resume)")
         elif args.refine and n_binnings >= 2:
-            if ckpt.todo("refine"):
+            if ckpt.todo("refine", params=params["refine"]):
                 announcement("BEGIN BIN REFINEMENT")
                 plan = refinement_plan(
                     [label for label, _src in folders], combinations=args.refine_combinations
@@ -2060,7 +2183,7 @@ def main(argv: List[str]) -> int:
                 % args.consolidator
             )
         elif args.run_checkm:
-            if ckpt.todo("checkm"):
+            if ckpt.todo("checkm", params=params["checkm"]):
                 announcement("RUNNING CHECKM ON ALL SETS OF BINS")
                 # CheckM on each of up to 7 independent bin sets, several at once when memory allows.
                 sets = _bin_set_dirs(out) or ([d for d, _ in folders] if dry_run() else [])
@@ -2093,7 +2216,7 @@ def main(argv: List[str]) -> int:
         # ── consolidate ─────────────────────────────────────────────────────────────────────
         best_bin_set: Optional[str] = None
         if external:
-            if ckpt.todo("consolidate"):
+            if ckpt.todo("consolidate", params=params["consolidate"]):
                 announcement("CONSOLIDATING ALL BIN SETS WITH " + args.consolidator.upper())
                 _run_dastool(args, external_env, out, [label for label, _src in folders])
                 ckpt.done("consolidate")
@@ -2116,7 +2239,7 @@ def main(argv: List[str]) -> int:
                     "(dry run) would select non-overlapping candidates into binsO by completeness "
                     "- %g * contamination" % args.contamination_weight
                 )
-            elif ckpt.todo("consolidate"):
+            elif ckpt.todo("consolidate", params=params["consolidate"]):
                 binsO = os.path.join(out, "binsO")
                 # A crashed attempt leaves a partial binsO.
                 shutil.rmtree(binsO, ignore_errors=True)
@@ -2141,7 +2264,7 @@ def main(argv: List[str]) -> int:
                 comm("There is only one original bin folder, so there is nothing to consolidate.")
                 best_bin_set = "binsA"
             else:
-                if ckpt.todo("consolidate") and not dry_run():
+                if ckpt.todo("consolidate", params=params["consolidate"]) and not dry_run():
                     comm("Consolidating %d original bin folders and the refined bins." % n_binnings)
                     binsM = os.path.join(out, "binsM")
                     # Clear binsM (and binsO below) left by a crashed consolidation on --resume.
@@ -2221,7 +2344,7 @@ def main(argv: List[str]) -> int:
         comm("The best non-reassembled versions of the bins are in %s" % best_bin_set)
 
         # ── finalize: re-QC the consolidated set and lay out the final outputs ───────────────
-        if ckpt.todo("finalize") and not dry_run():
+        if ckpt.todo("finalize", params=params["finalize"]) and not dry_run():
             # With the built-in consolidation, --keep-ambiguous skips the re-score because binsO is
             # binsM unchanged and already scored. An external consolidator's output has not been
             # scored, so it is always re-scored. The default's bins are scored candidates, so its
@@ -2417,7 +2540,7 @@ def main(argv: List[str]) -> int:
         # A separate checkpoint from "finalize", so a resumed run can add GUNC without redoing the
         # layout. Chimeric bins are annotated and reported, not removed.
         final_bins = os.path.join(out, refined_bins_dirname(comp, cont))
-        if args.run_gunc and ckpt.todo("gunc"):
+        if args.run_gunc and ckpt.todo("gunc", params=params["gunc"]):
             announcement("ASSESSING THE FINAL BINS FOR CHIMERISM WITH GUNC")
             if dry_run():
                 # A placeholder so the printed command shows where the database goes.
@@ -2440,7 +2563,7 @@ def main(argv: List[str]) -> int:
                     out_dir=os.path.join(out, "work_files", "gunc"),
                 )
                 verdicts = _gunc.parse_report(str(report))
-                chimeric = sorted(name for name, v in verdicts.items() if not v.passed)
+                chimeric = _gunc.chimeric(verdicts)
                 n = _gunc.annotate_stats(final_bins + STATS_SUFFIX, verdicts)
                 comm(
                     "GUNC scored %d bins; %d annotated in %s"
@@ -2474,6 +2597,25 @@ def main(argv: List[str]) -> int:
                 counts = _mimag.tally(assessments)
                 if counts[_mimag.MimagTag.HIGH_UNVERIFIED]:
                     comm(_mimag.NO_EVIDENCE_HINT)
+
+        # ── complete circular: one circular contig that passes 90/5 (and GUNC) ──────────────
+        # Only for a long-read assembly, whose `assembly` run wrote the circularity table beside
+        # the assembly given with -a. After GUNC, whose verdict the tier reads.
+        table = _circular.table_beside(args.assembly)
+        if not dry_run() and table and os.path.isdir(final_bins):
+            n = _circular.annotate_stats(
+                final_bins + STATS_SUFFIX, final_bins, _circular.read_table(table)
+            )
+            comm(
+                "%d bin(s) are complete circular (one contig the assembler called circular, "
+                "near-complete%s); column %s in %s"
+                % (
+                    n,
+                    " and passing GUNC" if args.run_gunc else "",
+                    _circular.STATS_COLUMNS[1],
+                    os.path.basename(final_bins) + STATS_SUFFIX,
+                )
+            )
 
         # ── which tier each delivered bin came from ─────────────────────────────────────────
         # Only with a margin: a run without one delivers the requested tier and nothing else, and

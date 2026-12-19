@@ -34,6 +34,8 @@ those columns or the finished one. Anything that reads
 a refined bin set's `.stats.tsv` (the benchmark scorer, the MAG table, scripts keyed on column
 positions) reads a rescored one unchanged.
 
+A bin GUNC reported but could not assess (`pass.GUNC` is `nan`) has empty `gunc_css` and `gunc_pass` cells and is counted neither as clean nor as chimeric.
+
 An arbitrary directory of genomes has no annotation output, so a genome passing 90/5 is
 tagged `high_quality_unverified_rrna`: it has not been searched for a 16S. To resolve these, run
 `metawrap2 annotate --bakta` over the genomes and score them again.

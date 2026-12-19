@@ -316,7 +316,7 @@ The loop prints one count per sample. The sum is comparable with 53 if:
 - The run used `--consolidator strict-refiner`, which the committed counts were measured with. The
   default is now `--consolidator refiner`, which emits more bins and does not gate them on
   `-c`/`-x`, so a plain run gives a different count
-  ([Benchmarks](benchmarks.md#the-refiner)).
+  ([Benchmarks](benchmarks.md#consolidators-given-identical-bin-sets)).
 - Bins are scored with CheckM2 (the default), as the committed counts were. CheckM1 (`--checkm1`)
   reports different completeness for the same genome ([Benchmarks](benchmarks.md), Methods).
 - The count is summed over the three samples. The same organism binned in two samples is two bins

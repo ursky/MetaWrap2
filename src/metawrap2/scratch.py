@@ -12,7 +12,9 @@ refuses to start if the filesystem cannot hold it. ``skip_space_check = true`` u
 
 from __future__ import annotations
 
+import hashlib
 import os
+import re
 import shutil
 import threading
 from typing import Any, Dict, Iterable, List, Optional, Tuple
@@ -56,22 +58,51 @@ def scratch_root(settings: object, output_dir: str) -> str:
 
 
 #: Scratch directories :func:`scratch_dir` created in this process, for :func:`cleanup`. Only the
-#: ones this run made, so a shared ``[settings] scratch_dir`` holding another run's work is left
-#: alone.
+#: ones this process made, under its own :func:`process_subdir`, so a shared ``[settings]
+#: scratch_dir`` holding another run's work is left alone.
 _created: List[str] = []
 _created_lock = threading.Lock()
+
+
+def _configured(settings: object) -> bool:
+    return bool(os.environ.get(_SCRATCH_ENV) or getattr(settings, "scratch_dir", "") or "")
+
+
+def process_subdir(output_dir: str) -> str:
+    """This process's own directory name under a shared scratch root.
+
+    Named after the run's output directory and the process ID, so concurrent steps (``cohort -j``,
+    two studies, two bins called ``bin.1`` in different groups) never share a path, and the name
+    still tells a user looking at the scratch disk which run left it.
+    """
+    absolute = os.path.abspath(output_dir)
+    digest = hashlib.sha256(absolute.encode()).hexdigest()[:10]
+    stem = re.sub(r"[^A-Za-z0-9._-]+", "_", os.path.basename(absolute.rstrip(os.sep)))[:40]
+    return "mw2-%s-%s-%d" % (stem or "run", digest, os.getpid())
 
 
 def scratch_dir(settings: object, output_dir: str, name: str) -> str:
     """Create and return a named scratch subdirectory, e.g. ``metaspades``.
 
+    Under a configured root (``[settings] scratch_dir`` or ``$METAWRAP2_SCRATCH``) the directory
+    is ``<root>/<process_subdir>/<name>``. A fixed ``<root>/<name>`` was shared by every step that
+    ran at once, and the first one to finish removed the others' live files. Without a configured
+    root the scratch is inside the run's own output directory, which no other run writes to.
+
     The path is remembered so :func:`cleanup` can remove it however the run ends.
     """
-    path = os.path.join(scratch_root(settings, output_dir), name)
+    root = scratch_root(settings, output_dir)
+    made = []
+    if _configured(settings):
+        root = os.path.join(root, process_subdir(output_dir))
+        made.append(root)
+    path = os.path.join(root, name)
+    made.append(path)
     os.makedirs(path, exist_ok=True)
     with _created_lock:
-        if path not in _created:
-            _created.append(path)
+        for created in made:
+            if created not in _created:
+                _created.append(created)
     return path
 
 

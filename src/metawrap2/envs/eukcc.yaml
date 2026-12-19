@@ -1,0 +1,15 @@
+# EukCC, for `metawrap2 eukaryotes`: completeness and contamination of eukaryotic bins from
+# lineage-specific single-copy marker genes. CheckM2 and GUNC are trained on prokaryotes and do not
+# apply to these bins.
+#
+# EukCC calls genes with MetaEuk, and its package pins MetaEuk 4.a0f584d, so this env also provides
+# the `metaeuk` that `eukaryotes --gene-calls` runs. Bioconda has MetaEuk 7.bba0d80, which does not
+# solve together with EukCC 2.3.1.
+name: metawrap2-eukcc
+channels:
+  - conda-forge
+  - bioconda
+dependencies:
+  # Exact, because the result tables `eukaryotes` parses (eukcc.tsv, bad_quality.tsv) and their
+  # columns are this release's output format.
+  - eukcc =2.3.1

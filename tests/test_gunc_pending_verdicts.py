@@ -114,3 +114,67 @@ def test_a_failed_write_leaves_the_old_table_and_no_litter(tmp_path):
         write_rows_atomic(str(path), rows())
     assert path.read_text() == "a\tb\n1\t2\n"
     assert [p for p in os.listdir(tmp_path) if p.startswith(".tmp-")] == []
+
+
+def _report(tmp_path, rows, with_pass=True):
+    path = tmp_path / "GUNC.progenomes_2.1.maxCSS_level.tsv"
+    header = ["genome", "taxonomic_level", "clade_separation_score"] + (
+        ["pass.GUNC"] if with_pass else []
+    )
+    path.write_text("\n".join("\t".join(row) for row in [header] + rows) + "\n")
+    return str(path)
+
+
+def test_a_bin_gunc_could_not_assess_is_neither_a_pass_nor_a_fail(tmp_path):
+    """``pass.GUNC=nan`` is GUNC saying it could not assess the bin.
+
+    It is None whatever the score: falling back to the CSS cut-off made a low-scoring unassessed
+    bin a pass and a nan-scoring one a chimera.
+    """
+    from metawrap2.gunc import chimeric, parse_report, unassessed
+
+    verdicts = parse_report(
+        _report(
+            tmp_path,
+            [
+                ["bin.1", "species", "0.02", "True"],
+                ["bin.2", "species", "0.91", "False"],
+                ["bin.3", "kingdom", "0.01", "nan"],
+                ["bin.4", "kingdom", "nan", "nan"],
+            ],
+        )
+    )
+    assert {name: v.passed for name, v in verdicts.items()} == {
+        "bin.1": True,
+        "bin.2": False,
+        "bin.3": None,
+        "bin.4": None,
+    }
+    assert verdicts["bin.4"].css is None
+    assert chimeric(verdicts) == ["bin.2"]
+    assert unassessed(verdicts) == ["bin.3", "bin.4"]
+
+    stats = _stats(tmp_path, ["bin.1", "bin.2", "bin.3", "bin.4"])
+    annotate_stats(stats, verdicts)
+    _header, rows = _table(stats)
+    assert [rows[name]["gunc_pass"] for name in ("bin.1", "bin.2", "bin.3", "bin.4")] == [
+        "yes",
+        "no",
+        "",
+        "",
+    ]
+    assert rows["bin.4"]["gunc_css"] == ""
+    assert rows["bin.3"]["gunc_css"] == "0.0100"
+
+
+def test_without_a_verdict_column_the_score_decides_and_nan_is_unassessed(tmp_path):
+    from metawrap2.gunc import parse_report
+
+    verdicts = parse_report(
+        _report(
+            tmp_path,
+            [["bin.1", "species", "0.02"], ["bin.2", "species", "0.91"], ["bin.3", "k", "nan"]],
+            with_pass=False,
+        )
+    )
+    assert [verdicts[name].passed for name in ("bin.1", "bin.2", "bin.3")] == [True, False, None]

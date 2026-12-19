@@ -68,10 +68,6 @@ use_conda_envs = true
 # classify_bins --gtdbtk
 # GTDBTK_DATA_PATH = "/path/to/my/gtdb_release"
 
-# Optional: override any surfaced module constant without editing the source.
-# [modules.binning]
-# MIN_CONTIG_LEN = 2000
-
 # Slurm jobs for `metawrap2 run --executor slurm` and `cohort --executor slurm`. Each step is
 # one job with these options; -t, -m and --slurm-<option> on the command line win over them.
 # Unset options keep the cluster's defaults; unset threads and memory_gb are 8 and 32 GB.

@@ -9,7 +9,7 @@ with their data.
 
 import pytest
 
-from metawrap2.modules._common import sort_memory_per_thread
+from metawrap2.modules._common import SORT_MEMORY_CEILING_MB, sort_memory_per_thread
 from metawrap2.modules.binning import _parse_args as binning_args
 from metawrap2.modules.coverage import _parse_args as coverage_args
 
@@ -67,10 +67,17 @@ def test_coverage_takes_a_memory_budget_like_every_other_module():
     assert args.memory == 40
 
 
-def test_the_sort_buffer_follows_the_budget_and_never_goes_below_the_floor():
+def test_the_sort_buffer_follows_the_budget_between_the_floor_and_the_ceiling():
     # samtools' own default is 768M per thread, which eight sort threads turn into about 6 GB
     # whatever -m said, so an unset budget keeps samtools' default and a set one is honoured.
     assert sort_memory_per_thread(None, 8) == "768M"
-    assert sort_memory_per_thread(160, 8) == "5120M"
+    assert sort_memory_per_thread(40, 8) == "1280M"
     assert sort_memory_per_thread(1, 8) == "256M"
     assert sort_memory_per_thread(40, 0) == "768M"
+
+
+def test_a_large_budget_does_not_make_the_sort_hold_a_whole_sample():
+    # samtools holds records until -m x threads fills, so a quarter of a large server's budget let
+    # one deep sample's sort reach hundreds of GB. The sorted BAM is the same at any buffer size.
+    assert sort_memory_per_thread(160, 8) == "%dM" % SORT_MEMORY_CEILING_MB
+    assert sort_memory_per_thread(1200, 8) == "%dM" % SORT_MEMORY_CEILING_MB

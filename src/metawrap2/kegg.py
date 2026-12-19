@@ -15,7 +15,7 @@ the depth table), and every module gets two scores:
 
 Both are always reported; there is no single "completeness".
 
-Definition grammar, loosest to tightest binding:
+Definition grammar:
 
 ====================  ==========================================================================
 ``K00844 K01810``     a space is AND: sequential steps, both required
@@ -25,6 +25,16 @@ Definition grammar, loosest to tightest binding:
 ``(...)``             grouping
 ``--``                a reaction with no KO assigned to it
 ====================  ==========================================================================
+
+Precedence depends on depth. At the top level a space is the loosest operator: KEGG splits a
+definition into blocks at top-level spaces, and each block is one step, so ``K1 K2,K3`` is "K1,
+then K2 or K3". Inside parentheses a comma is the loosest, and each alternative may itself be a
+space-joined sequence, so ``(K1 K2,K3)`` is "K1 then K2, or K3". KEGG writes bifunctional enzymes
+this way: in M00028, ``((K00930,K22478) K00145,K12659)`` is two steps, or the bifunctional K12659
+(ARG5,6) alone, and in M00051 ``(K13421,K00762 K01591)`` is UMP synthase or its two separate
+enzymes. anvi'o reads definitions the same way: it splits the definition at top-level spaces, then
+splits each parenthesised step at commas and unrolls each alternative again. Plus and minus bind
+tightest at every depth.
 
 A ``--`` step cannot be satisfied by any genome. anvi'o scores it 0, so the module stays below
 100% pathwise; EBI's tool gives it weight 0, so it does not limit the module. This file follows
@@ -39,6 +49,7 @@ import os
 import re
 from dataclasses import dataclass, field
 from typing import (
+    Callable,
     Dict,
     FrozenSet,
     Iterable,
@@ -153,8 +164,9 @@ def _tokenize(definition: str) -> List[str]:
 class _Parser:
     """Recursive descent over the grammar in the module docstring.
 
-    Precedence, loosest first: space (AND), comma (OR), plus/minus (complex). So ``K1 K2,K3``
-    means "K1, then K2 or K3", as in published parsers.
+    At the top level, precedence loosest first is space (steps), comma (OR), plus/minus (complex),
+    so ``K1 K2,K3`` means "K1, then K2 or K3". Inside parentheses it is comma, space, plus/minus,
+    so ``(K1 K2,K3)`` means "K1 and K2, or K3" (:meth:`group`).
     """
 
     def __init__(self, tokens: Sequence[str]) -> None:
@@ -181,11 +193,32 @@ class _Parser:
         return node
 
     def sequence(self) -> Node:
-        """Space-separated steps: the loosest binding."""
-        parts = [self.alternatives()]
+        """Top-level steps, space-separated: the loosest binding outside parentheses."""
+        return self._spaced(self.alternatives)
+
+    def group(self) -> Node:
+        """The inside of a parenthesised group: comma-separated alternatives, each a sequence.
+
+        A comma is looser than a space here, so ``(K13421,K00762 K01591)`` is K13421 or the pair
+        K00762 and K01591. Reading it the top-level way gave "K13421 or K00762, then K01591",
+        which made the bifunctional enzyme alone half a step short.
+        """
+        parts = [self._spaced(self.complex_)]
         while True:
-            # A space only separates steps if something follows it; trailing spaces and the space
-            # before a closing paren are not operators.
+            self.skip_spaces()
+            if self.peek() != ",":
+                break
+            self.take()
+            self.skip_spaces()
+            parts.append(self._spaced(self.complex_))
+        return parts[0] if len(parts) == 1 else Or(tuple(parts))
+
+    def _spaced(self, item: Callable[[], Node]) -> Node:
+        """Space-separated *item*s as a :class:`Seq`, or the single item."""
+        parts = [item()]
+        while True:
+            # A space only separates steps if something follows it; trailing spaces, the space
+            # before a closing paren and the space before a comma are not operators.
             save = self.i
             if self.peek() != " ":
                 break
@@ -193,7 +226,7 @@ class _Parser:
             if self.peek() in (None, ")", ","):
                 self.i = save
                 break
-            parts.append(self.alternatives())
+            parts.append(item())
         return parts[0] if len(parts) == 1 else Seq(tuple(parts))
 
     def alternatives(self) -> Node:
@@ -224,7 +257,7 @@ class _Parser:
         if token == "(":
             self.take()
             self.skip_spaces()
-            inner = self.sequence()
+            inner = self.group()
             self.skip_spaces()
             if self.peek() != ")":
                 raise DefinitionError("expected ) but found %r" % self.peek())

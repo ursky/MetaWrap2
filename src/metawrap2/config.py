@@ -1,7 +1,7 @@
 """MetaWrap2 configuration and environment preflight.
 
 Configuration lives in a small TOML file (``metawrap2.toml``): database paths, a few
-settings, and (optionally) overrides for any surfaced module constant. Resolution order
+settings, the run's resource budget and Slurm options. Resolution order
 for the config file: an explicit ``--config`` path, then ``$METAWRAP2_CONFIG``, then
 ``~/.metawrap2/config.toml``. There is no packaged default and no ``./metawrap2.toml`` in the
 working directory is read; with none of the three present, the in-code module defaults apply.
@@ -20,7 +20,14 @@ import sys
 from dataclasses import dataclass, field
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Set, Tuple
 
-from metawrap2.limits import LIMITS_KEYS, LimitsConfig, LimitsError, config_from_table
+from metawrap2.limits import (
+    _FALSE,
+    _TRUE,
+    LIMITS_KEYS,
+    LimitsConfig,
+    LimitsError,
+    config_from_table,
+)
 
 if sys.version_info >= (3, 11):
     import tomllib as _toml
@@ -113,6 +120,17 @@ OPTIONAL_ENVS: Dict[str, str] = {
     # The read filter of `assembly --filter-reads`. mw2norm is on no conda channel, so this env
     # holds a Rust toolchain and install-env compiles the vendored source into it.
     "mw2norm": "metawrap2-norm",
+    # metaMDBG and myloasm, the two opt-in long-read assemblers (`assembly --long-read-assembler`).
+    # They solve together into a small env of their own. They would also fit the reads env, but
+    # that env has a committed lockfile which a new package would break, and metaFlye stays the
+    # default there.
+    "metamdbg": "metawrap2-longasm",
+    "myloasm": "metawrap2-longasm",
+    # The two tools of `eukaryotes`, an opt-in module. Tiara's only conda release pins Python
+    # <=3.9 and pytorch 1.7; EukCC 2.3.x needs Python 3.10 or 3.11, so they cannot share an env.
+    # MetaEuk (`eukaryotes --gene-calls`) comes with EukCC, which pins its version.
+    "tiara": "metawrap2-tiara",
+    "eukcc": "metawrap2-eukcc",
 }
 
 #: OPTIONAL_ENVS keys that a default run uses, and the modules whose default run uses each:
@@ -151,6 +169,11 @@ OPTIONAL_ENV_TOOLS: Dict[str, List[str]] = {
     # Built by install-env rather than installed by the solver, so doctor probing it is the only
     # check that the compile step actually produced a runnable binary.
     "mw2norm": ["mw2norm"],
+    # One env, so each key probes both, as for the learned binners.
+    "metamdbg": ["metaMDBG", "myloasm"],
+    "myloasm": ["metaMDBG", "myloasm"],
+    "tiara": ["tiara"],
+    "eukcc": ["eukcc", "metaeuk"],
 }
 
 # OPTIONAL_ENVS_BY_MODULE and OPTIONAL_TOOLS_BY_MODULE below re-key the two tables above by env
@@ -170,6 +193,11 @@ OPTIONAL_ENV_OWNERS: Dict[str, Optional[str]] = {
     "tracs": "strains",
     "eggnog": "annotate",
     "mw2norm": "assembly",
+    "metamdbg": "assembly",
+    "myloasm": "assembly",
+    # `eukaryotes` has no env of its own; both of these are always used by it.
+    "tiara": "eukaryotes",
+    "eukcc": "eukaryotes",
 }
 
 OPTIONAL_ENVS_BY_MODULE: Dict[str, str] = {
@@ -262,6 +290,12 @@ DB_KEYS = {
     # geNomad's database includes plasmid markers, so `amr` mobility calls and `viruses` share it.
     "GENOMAD_DB": "viruses (geNomad marker database)",
     "CHECKV_DB": "viruses (CheckV reference database)",
+    # The directory `eukcc --db` takes, holding db_base/ and the clade databases. Name it by
+    # release (eukcc2_db_ver_2026-11), since EukCC's marker sets change between releases.
+    "EUKCC_DB": "eukaryotes (EukCC marker database)",
+    # What `metaeuk easy-predict` takes as its reference: an MMseqs2 database (the path of its
+    # main file) or a protein FASTA.
+    "METAEUK_DB": "eukaryotes (--gene-calls; MetaEuk reference proteins)",
     # CARD's data, for `amr --rgi`. CARD releases every few months (4.0.2 at the time of writing);
     # name the directory by version, not `latest`.
     "CARD_DB": "amr (--rgi; CARD data directory holding card.json)",
@@ -282,6 +316,8 @@ OPTIONAL_DB_KEYS = {
     "AMRFINDER_DB",
     "GENOMAD_DB",
     "CHECKV_DB",
+    "EUKCC_DB",
+    "METAEUK_DB",
     "GTDBTK_DATA_PATH",
     "CHECKM_DB",
     "CHECKM2DB",
@@ -293,9 +329,9 @@ OPTIONAL_DB_KEYS = {
 # Keys whose value is a setting, not a filesystem path, so they are not checked for existence.
 NON_PATH_DB_KEYS = {"BLASTDB_NAME"}
 
-#: Database keys whose values are files, not directories. Both GUNC_DB and CHECKM2DB
-#: point directly to their respective DIAMOND ``.dmnd`` database files.
-FILE_DB_KEYS = {"GUNC_DB", "CHECKM2DB"}
+#: Database keys whose values are files, not directories. GUNC_DB and CHECKM2DB point directly to
+#: their DIAMOND ``.dmnd`` files, METAEUK_DB to a protein FASTA or an MMseqs2 database's main file.
+FILE_DB_KEYS = {"GUNC_DB", "CHECKM2DB", "METAEUK_DB"}
 
 
 @dataclass(frozen=True)
@@ -398,6 +434,10 @@ MODULE_DB_NEEDS: Dict[str, Tuple[DbNeed, ...]] = {
         DbNeed("GENOMAD_DB", path_flag="--genomad-db"),
         DbNeed("CHECKV_DB", skip=("--skip-checkv",), path_flag="--checkv-db"),
     ),
+    "eukaryotes": (
+        DbNeed("EUKCC_DB", path_flag="--eukcc-db"),
+        DbNeed("METAEUK_DB", when="--gene-calls", path_flag="--metaeuk-db"),
+    ),
 }
 
 #: Config key -> the environment variable its tool reads. The runner sets these in every tool's
@@ -410,6 +450,7 @@ DB_ENV_VARS: Dict[str, str] = {
     "CHECKM2DB": "CHECKM2DB",
     "CHECKM_DB": "CHECKM_DATA_PATH",
     "CHECKV_DB": "CHECKVDB",
+    "EUKCC_DB": "EUKCC2_DB",
     "BAKTA_DB": "BAKTA_DB",
 }
 
@@ -451,16 +492,12 @@ class Settings:
     #: The run's resource budget: threads, memory, disk ceiling, GPUs. ``threads`` is capped to
     #: it, and a cohort driver divides it among concurrent samples. See metawrap2.limits.
     limits: LimitsConfig = field(default_factory=LimitsConfig)
-    overrides: Dict[str, Dict[str, object]] = field(default_factory=dict)
     #: The ``[slurm]`` table, for ``run --executor slurm``: job options and per-module
     #: ``[slurm.modules.<module>]`` overrides. See :func:`slurm_options`.
     slurm: Dict[str, Any] = field(default_factory=dict)
 
     def db(self, key: str) -> str:
         return self.databases.get(key, "")
-
-    def module_override(self, module: str) -> Dict[str, object]:
-        return self.overrides.get(module, {})
 
 
 def find_config(explicit: Optional[str] = None) -> Optional[str]:
@@ -497,7 +534,9 @@ CONFIG_TABLES = {
     "settings": "global defaults - see SETTINGS_KEYS",
     "databases": "database paths - see DB_KEYS",
     "limits": "the run's resource budget - see metawrap2.limits.LIMITS_KEYS",
-    "modules": "per-module option overrides, e.g. [modules.binning]",
+    # Read by nothing. Configs from 2.1.11 and earlier may still carry [modules.<module>] tables
+    # from the starter template, so the table is accepted with a note that it is ignored.
+    "modules": "not used; [modules.<module>] tables are ignored",
     "slurm": "Slurm job options for `run --executor slurm` - see SLURM_KEYS",
 }
 
@@ -620,9 +659,35 @@ _NUMERIC_SETTINGS: Dict[str, Tuple[type, float]] = {
 }
 
 
+#: ``[settings]`` keys that hold true or false. A TOML boolean, or one of the words ``[limits]``
+#: accepts (true/false, yes/no, on/off, 1/0). These were read with ``bool()``, so the string
+#: ``"false"`` meant true and ``skip_space_check = "no"`` turned the disk-space check off.
+_BOOLEAN_SETTINGS: Tuple[str, ...] = ("use_conda_envs", "skip_space_check", "strict_space_check")
+
+
+def _as_boolean(value: Any) -> Optional[bool]:
+    """*value* as a boolean, or None when it is neither a boolean nor a true/false word."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        text = value.strip().lower()
+        if text in _TRUE:
+            return True
+        if text in _FALSE:
+            return False
+    if isinstance(value, int) and value in (0, 1):
+        return bool(value)
+    return None
+
+
 def _settings_value_problems(settings: Dict[str, Any], where: str) -> List[str]:
-    """Problems with the numeric ``[settings]`` values, as :func:`check_config` reports them."""
+    """Problems with the numeric and boolean ``[settings]`` values, for :func:`check_config`."""
     problems: List[str] = []
+    for key in _BOOLEAN_SETTINGS:
+        if key in settings and _as_boolean(settings[key]) is None:
+            problems.append(
+                "settings.%s%s must be true or false, got %r" % (key, where, settings[key])
+            )
     for key, (kind, minimum) in _NUMERIC_SETTINGS.items():
         if settings.get(key) is None:
             continue
@@ -687,6 +752,14 @@ def check_config(data: Dict[str, Any], path: str = "") -> Tuple[List[str], List[
             problems.append("%s%s" % (("%s: " % path) if path else "", exc))
     if "slurm" in data:
         problems += check_slurm(data["slurm"], where)
+    modules = data.get("modules")
+    if isinstance(modules, dict) and modules:
+        notes.append(
+            "[modules] in the config%s is ignored (%s): MetaWrap2 does not read module settings "
+            "from the config. Pass the module's options on its command line, or in a sample "
+            "sheet's [modules] table. You can delete these lines."
+            % (where, ", ".join("[modules.%s]" % name for name in sorted(modules)))
+        )
     databases = data.get("databases")
     if isinstance(databases, dict):
         known = set(DB_KEYS) | OPTIONAL_DB_KEYS
@@ -706,6 +779,38 @@ def check_config(data: Dict[str, Any], path: str = "") -> Tuple[List[str], List[
                     % (key, where, suggestion)
                 )
     return problems, notes
+
+
+def _database_paths(databases: Dict[str, Any], config_path: str) -> Dict[str, Any]:
+    """The ``[databases]`` values with ``~`` expanded and relative paths made absolute.
+
+    A relative path is taken relative to the config file's directory, so it means the same thing
+    from every working directory. Configs written by `install-db --dir <relative>` before 2.1.12
+    hold paths relative to the directory install-db ran in; where only that reading exists on
+    disk, it is kept, with a note to make it absolute.
+    """
+    base = os.path.dirname(os.path.abspath(config_path))
+    resolved: Dict[str, Any] = {}
+    for key, value in databases.items():
+        if key in NON_PATH_DB_KEYS or not isinstance(value, str) or not value:
+            resolved[key] = value
+            continue
+        expanded = os.path.expanduser(value)
+        if os.path.isabs(expanded):
+            resolved[key] = expanded
+            continue
+        beside_config = os.path.normpath(os.path.join(base, expanded))
+        from_here = os.path.abspath(expanded)
+        if not os.path.exists(beside_config) and os.path.exists(from_here):
+            print(
+                "NOTE: %s = %r in %s is a relative path. It was found relative to the current "
+                "directory, not the config's; set it to %s." % (key, value, config_path, from_here),
+                file=sys.stderr,
+            )
+            resolved[key] = from_here
+        else:
+            resolved[key] = beside_config
+    return resolved
 
 
 def load_settings(explicit: Optional[str] = None, strict: bool = True) -> Settings:
@@ -763,10 +868,18 @@ def load_settings(explicit: Optional[str] = None, strict: bool = True) -> Settin
         # silently substitute the budget for 0 and does not carry a negative value into a module.
         configured_threads = None
 
+    def boolean(key: str, default: bool) -> bool:
+        """A true/false setting. An unusable value was reported by `check_config`; the default
+        applies to it under ``strict=False``."""
+        if key not in settings_table:
+            return default
+        value = _as_boolean(settings_table[key])
+        return default if value is None else value
+
     return Settings(
-        databases=dict(data.get("databases", {})),
+        databases=_database_paths(dict(data.get("databases", {})), path),
         threads=configured_threads,
-        use_conda_envs=bool(data.get("settings", {}).get("use_conda_envs", True)),
+        use_conda_envs=boolean("use_conda_envs", True),
         scratch_dir=str(data.get("settings", {}).get("scratch_dir", "") or ""),
         env_manager=str(settings_table.get("env_manager", "") or ""),
         score_cache_dir=(
@@ -774,13 +887,12 @@ def load_settings(explicit: Optional[str] = None, strict: bool = True) -> Settin
             if settings_table.get("score_cache_dir") is None
             else str(settings_table.get("score_cache_dir"))
         ),
-        skip_space_check=bool(data.get("settings", {}).get("skip_space_check", False)),
-        strict_space_check=bool(data.get("settings", {}).get("strict_space_check", False)),
+        skip_space_check=boolean("skip_space_check", False),
+        strict_space_check=boolean("strict_space_check", False),
         heartbeat_seconds=optional_float("heartbeat_seconds"),
         low_utilisation_after_seconds=optional_float("low_utilisation_after_seconds"),
         low_utilisation_fraction=optional_float("low_utilisation_fraction"),
         limits=limits,
-        overrides={k: dict(v) for k, v in data.get("modules", {}).items()},
         slurm=dict(data["slurm"]) if isinstance(data.get("slurm"), dict) else {},
     )
 

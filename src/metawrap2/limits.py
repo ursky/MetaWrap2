@@ -1234,3 +1234,153 @@ def gpu_preflight(device: str, strict: bool = False) -> GpuPreflight:
         ok=not strict,
         contended=True,
     )
+
+
+# ── memory preflight ─────────────────────────────────────────────────────────────────────
+
+
+@dataclass(frozen=True)
+class MemoryPreflight:
+    """What to print before a step whose memory was estimated, and whether it may start.
+
+    *warn* asks the caller to print *message* as a warning; otherwise it is an informational line.
+    """
+
+    message: str
+    ok: bool = True
+    warn: bool = False
+
+
+def memory_preflight(
+    step: str,
+    firm_bytes: int,
+    conservative_bytes: int,
+    budget_bytes: int,
+    machine_bytes: Optional[int] = None,
+    available_bytes: Optional[int] = None,
+    *,
+    breakdown: str = "",
+    override: bool = False,
+    override_flag: str = "",
+) -> MemoryPreflight:
+    """Compare a step's estimated peak memory with the budget and the machine, before it starts.
+
+    A step's estimate has two levels:
+
+    * *firm_bytes* comes from mechanisms that are understood (an array whose size follows from
+      the input, a buffer of known size). When it exceeds the budget or the machine the step is
+      refused, because it would be killed partway through, often hours in.
+    * *conservative_bytes* adds the parts that are only observed on a few runs. Exceeding the
+      limit with it gives a warning.
+
+    *override* (the step's *override_flag*) turns the refusal into a warning. Memory that other
+    processes hold (*available_bytes*, Linux only) is only warned about, since it can be freed.
+    """
+    limit = budget_bytes
+    limit_name = "the memory budget (-m, or [limits] max_memory_gb / max_memory_fraction)"
+    if machine_bytes and machine_bytes < limit:
+        limit = machine_bytes
+        limit_name = "this machine's memory"
+    detail = (" (%s)" % breakdown) if breakdown else ""
+    estimate = "%s peak memory estimate: %s, at least %s%s" % (
+        step,
+        human(conservative_bytes),
+        human(firm_bytes),
+        detail,
+    )
+    if firm_bytes > limit:
+        if override:
+            return MemoryPreflight(
+                message="%s. That is more than %s, %s. Starting anyway because %s was given; "
+                "expect the step to be killed when it runs out of memory."
+                % (estimate, limit_name, human(limit), override_flag),
+                warn=True,
+            )
+        return MemoryPreflight(
+            message="Not starting %s: %s, which is more than %s, %s. The step would be killed "
+            "partway through. Give it more memory (-m, or [limits] max_memory_gb) or run it on a "
+            "larger machine. %s starts it anyway."
+            % (step, estimate, limit_name, human(limit), override_flag),
+            ok=False,
+        )
+    if conservative_bytes > limit:
+        return MemoryPreflight(
+            message="%s. The upper figure is more than %s, %s; it includes parts measured on "
+            "only a few runs, so the step may fit, but it may also be killed partway through."
+            % (estimate, limit_name, human(limit)),
+            warn=True,
+        )
+    if available_bytes is not None and conservative_bytes > available_bytes:
+        return MemoryPreflight(
+            message="%s. Only %s is free on this machine right now; other processes hold the rest."
+            % (estimate, human(available_bytes)),
+            warn=True,
+        )
+    return MemoryPreflight(message=estimate + ".")
+
+
+#: Decompressed bytes of a read file sampled by :func:`estimate_fastq_reads`. 16 MiB is about
+#: 50,000 reads of 150 bp, read in well under a second.
+READ_SAMPLE_BYTES = 16 * 1024 * 1024
+#: Compressed bytes read at a time while sampling, which bounds how far the measured offset can
+#: run ahead of the sample.
+_READ_SAMPLE_CHUNK = 16 * 1024
+
+
+def estimate_fastq_reads(path: str, sample_bytes: int = READ_SAMPLE_BYTES) -> Tuple[int, float]:
+    """Estimated read count of FASTQ (or FASTA) *path*, and the mean decompressed record size.
+
+    The first *sample_bytes* of decompressed text are read and the records in them counted. A file
+    that ends inside the sample is counted exactly. Otherwise the count is scaled by the file's
+    size over the bytes of the file the sample took (for gzip, the compressed bytes, read 16 KiB
+    at a time; multi-member files such as bgzip output are followed). Returns ``(0, 0.0)`` for an
+    empty or unreadable file.
+    """
+    import zlib
+
+    try:
+        size = os.path.getsize(path)
+        handle = open(path, "rb")  # noqa: SIM115 - closed below
+    except OSError:
+        return 0, 0.0
+    lines = 0
+    text = 0
+    consumed = 0
+    first = b""
+    ended = True
+    with handle:
+        try:
+            compressed = handle.read(2) == b"\x1f\x8b"
+            handle.seek(0)
+            inflate = zlib.decompressobj(16 + zlib.MAX_WBITS) if compressed else None
+            while True:
+                chunk = handle.read(_READ_SAMPLE_CHUNK)
+                if not chunk:
+                    break
+                consumed += len(chunk)
+                pending = chunk
+                while pending:
+                    if inflate is None:
+                        out, pending = pending, b""
+                    else:
+                        out = inflate.decompress(pending)
+                        pending = b""
+                        if inflate.eof:
+                            pending = inflate.unused_data
+                            inflate = zlib.decompressobj(16 + zlib.MAX_WBITS)
+                    if out and not first:
+                        first = out[:1]
+                    lines += out.count(b"\n")
+                    text += len(out)
+                if text >= sample_bytes:
+                    ended = False
+                    break
+        except (OSError, zlib.error):
+            return 0, 0.0
+    records = lines // (2 if first == b">" else 4)
+    if not records:
+        return 0, 0.0
+    record_bytes = text / float(records)
+    if ended:
+        return records, record_bytes
+    return int(records * size / float(max(1, consumed))), record_bytes

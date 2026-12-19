@@ -12,6 +12,7 @@ the GUNC columns is left to the caller.
 from __future__ import annotations
 
 import csv
+import math
 import os
 from typing import Dict, List, NamedTuple, Optional
 
@@ -64,10 +65,12 @@ __all__ = [
     "STATS_COLUMNS",
     "Verdict",
     "annotate_stats",
+    "chimeric",
     "db_hint",
     "find_report",
     "parse_report",
     "run_gunc",
+    "unassessed",
 ]
 
 #: The columns :func:`annotate_stats` appends to a ``.stats.tsv``. Exported, like
@@ -77,11 +80,27 @@ STATS_COLUMNS: tuple = ("gunc_css", "gunc_pass")
 
 
 class Verdict(NamedTuple):
-    """GUNC's result for one bin."""
+    """GUNC's result for one bin.
 
-    css: float
-    passed: bool
+    *passed* is None for a bin GUNC reported but could not assess (``pass.GUNC`` is ``nan``, or
+    no verdict column and a ``nan`` clade separation score). Such a bin is neither a pass nor a
+    fail: it is written with an empty ``gunc_pass`` cell and is never counted as clean or as
+    chimeric. *css* is None when the score is not a finite number.
+    """
+
+    css: Optional[float]
+    passed: Optional[bool]
     level: str
+
+
+def chimeric(verdicts: Dict[str, Verdict]) -> List[str]:
+    """The bins GUNC called chimeric, sorted. A bin it could not assess is not one of them."""
+    return sorted(name for name, verdict in verdicts.items() if verdict.passed is False)
+
+
+def unassessed(verdicts: Dict[str, Verdict]) -> List[str]:
+    """The bins GUNC reported but could not assess, sorted."""
+    return sorted(name for name, verdict in verdicts.items() if verdict.passed is None)
 
 
 def find_report(out_dir: str) -> Optional[str]:
@@ -106,8 +125,7 @@ def passed_value(raw: object) -> Optional[bool]:
 
     The words come from :data:`metawrap2.utils.FLAG_WORDS`, the vocabulary every yes/no column
     uses. Unlike :func:`metawrap2.utils.parse_flag` this returns None for anything else rather than
-    raising, because :func:`parse_report` then falls back to :data:`CSS_THRESHOLD`, which is a
-    measurement of the same bin.
+    raising; :func:`parse_report` then records the bin as not assessed.
     """
     if raw is None:
         return None
@@ -125,10 +143,12 @@ def passed_value(raw: object) -> Optional[bool]:
 def parse_report(path: str) -> Dict[str, Verdict]:
     """GUNC's verdict per bin, keyed by bin name.
 
-    ``pass.GUNC`` is used where present, because it combines clade separation with whether the bin
-    is represented well enough in the reference. Without it, :data:`CSS_THRESHOLD` is applied,
-    which agrees with GUNC for well-represented bins and is more lenient for poorly represented
-    ones.
+    ``pass.GUNC`` is used whenever the report has that column, because it combines clade
+    separation with whether the bin is represented well enough in the reference. A ``nan`` there
+    is GUNC saying it could not assess the bin, so the verdict is None. Falling back to
+    :data:`CSS_THRESHOLD` for those rows turned an unassessed bin with a low score into a pass
+    and one with a ``nan`` score into a chimera. Only a report with no ``pass.GUNC`` column at all
+    is judged on the score, and a non-finite score there is also None.
     """
     verdicts: Dict[str, Verdict] = {}
     with open(path, newline="") as fh:
@@ -139,13 +159,18 @@ def parse_report(path: str) -> Dict[str, Verdict]:
             if not name or raw_css in (None, ""):
                 continue
             try:
-                css = float(raw_css)
+                css: Optional[float] = float(raw_css)
             except ValueError:
-                # A bin GUNC could not score, or a header repeated mid-file. The bin is left
+                # A header repeated mid-file, or text where a score should be. The bin is left
                 # unannotated ("not assessed").
                 continue
-            stated = passed_value(record.get(columns.get("pass.gunc", ""), ""))
-            passed = stated if stated is not None else css <= CSS_THRESHOLD
+            if css is not None and not math.isfinite(css):
+                css = None
+            passed: Optional[bool]
+            if "pass.gunc" in columns:
+                passed = passed_value(record.get(columns["pass.gunc"], ""))
+            else:
+                passed = None if css is None else css <= CSS_THRESHOLD
             level = (record.get(columns.get("taxonomic_level", ""), "") or "").strip()
             verdicts[name] = Verdict(css=css, passed=passed, level=level)
     return verdicts
@@ -230,7 +255,8 @@ def annotate_stats(stats_path: str, verdicts: Dict[str, Verdict]) -> int:
         row = row + [""] * (width - len(row))
         verdict = verdicts.get(row[0])
         if verdict is not None:
-            row[css_at] = "%.4f" % verdict.css
+            # An unassessed bin gets empty cells: flag_text(None) is blank, not "no".
+            row[css_at] = "" if verdict.css is None else "%.4f" % verdict.css
             row[pass_at] = flag_text(verdict.passed)
             annotated += 1
         else:
@@ -243,5 +269,12 @@ def annotate_stats(stats_path: str, verdicts: Dict[str, Verdict]) -> int:
             "%d of %d bins in %s have no GUNC verdict and are written gunc_pass=pending; a bin "
             "with that cell is not scored and must not be counted as clean"
             % (pending, len(out) - 1, os.path.basename(stats_path))
+        )
+    could_not = sum(1 for name in verdicts if verdicts[name].passed is None)
+    if could_not:
+        warning(
+            "GUNC could not assess %d bin(s) in %s (too few genes mapped to its reference); their "
+            "gunc_pass is empty, and they count neither as clean nor as chimeric"
+            % (could_not, os.path.basename(stats_path))
         )
     return annotated

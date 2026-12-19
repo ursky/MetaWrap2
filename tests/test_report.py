@@ -545,6 +545,6 @@ def test_the_footer_says_which_bin_sets_an_input_could_not_be_joined_to(tmp_path
     (classify / "bin_taxonomy.tsv").write_text("derep_cluster_1.fasta\tBacillota;Clostridia\n")
     R.build_report([study], str(tmp_path / "r.pdf"))
     footer = _page(pages, "Genomes (5 across 2 bin sets)")[2]
-    assert "matching no genome in the bin set named" in footer
+    assert "not joined to the bin set named" in footer
     assert "taxonomy for sample_6, sample_7" in footer
     assert "dereplicated genome names" in footer

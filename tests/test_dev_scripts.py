@@ -99,6 +99,19 @@ if args[:2] == ["run", "list"]:
         print("\\n".join(str(r["databaseId"]) for r in runs))
     else:
         print(json.dumps(runs))
+elif args[:2] == ["release", "view"]:
+    # A Release exists once the stub's `release create` has made one.
+    mark = os.environ.get("GH_RELEASE_MARK", "")
+    if not (mark and os.path.exists(mark)):
+        sys.exit(1)
+    print(args[2])
+elif args[:2] == ["release", "create"]:
+    with open(os.environ["GH_RELEASE_LOG"], "a") as fh:
+        fh.write(json.dumps(args) + "\\n")
+    rc = int(os.environ.get("GH_RELEASE_CREATE_RC", "0"))
+    if rc == 0:
+        open(os.environ["GH_RELEASE_MARK"], "w").close()
+    sys.exit(rc)
 sys.exit(0)
 """
 
@@ -123,6 +136,8 @@ def release_repo(tmp_path):
     )
     os.makedirs(work / "dev")
     shutil.copyfile(RELEASE, work / "dev" / "release.sh")
+    os.makedirs(work / "releases")
+    (work / "releases" / "9.9.9.md").write_text("# 9.9.9\n\nNotes for the test release.\n")
     subprocess.run(["git", "add", "-A"], cwd=work, check=True, env=env)
     subprocess.run(["git", "commit", "-q", "-m", "Release 9.9.9"], cwd=work, check=True, env=env)
     subprocess.run(["git", "remote", "add", "origin", str(origin)], cwd=work, check=True, env=env)
@@ -133,10 +148,12 @@ def release_repo(tmp_path):
         (stubs / name).write_text(body)
         (stubs / name).chmod(0o755)
     env["PATH"] = "%s:%s" % (stubs, env["PATH"])
+    env["GH_RELEASE_MARK"] = str(tmp_path / "gh-release-created")
+    env["GH_RELEASE_LOG"] = str(tmp_path / "gh-release-create.jsonl")
     return work, origin, env
 
 
-def _run_release(repo, runs_json):
+def _run_release(repo, runs_json, **extra_env):
     work, origin, env = repo
     result = subprocess.run(
         ["bash", "dev/release.sh", "9.9.9"],
@@ -144,7 +161,7 @@ def _run_release(repo, runs_json):
         capture_output=True,
         text=True,
         check=False,
-        env=dict(env, RUN_LIST_JSON=runs_json),
+        env=dict(env, RUN_LIST_JSON=runs_json, **extra_env),
     )
     on_origin = subprocess.run(
         ["git", "ls-remote", str(origin), "refs/heads/main"],
@@ -176,11 +193,80 @@ def test_a_release_with_no_workflow_run_does_not_push_main(release_repo):
 @needs_git
 def test_a_release_missing_a_required_workflow_does_not_push_main(release_repo):
     """Every workflow a push triggers has to have run, not just one of them."""
-    result, on_origin = _run_release(release_repo, '[{"databaseId": 1, "name": "CI"}]')
+    result, on_origin = _run_release(
+        release_repo, '[{"databaseId": 1, "name": "CI"}, {"databaseId": 2, "name": "Module smoke"}]'
+    )
 
     assert result.returncode != 0
     assert "Wheel install" in result.stderr
     assert on_origin == ""
+
+
+#: One run of each workflow the release requires.
+ALL_RUNS = (
+    '[{"databaseId": 1, "name": "CI"}, {"databaseId": 2, "name": "Module smoke"},'
+    ' {"databaseId": 3, "name": "Wheel install"}]'
+)
+
+
+def _ls_remote(origin, ref):
+    return subprocess.run(
+        ["git", "ls-remote", str(origin), ref], capture_output=True, text=True, check=False
+    ).stdout
+
+
+@needs_dev
+@needs_git
+def test_a_release_creates_the_github_release_from_its_notes(release_repo):
+    """After the tag is pushed, the GitHub Release is created on it with releases/<v>.md."""
+    import json
+
+    _work, origin, env = release_repo
+    result, on_origin = _run_release(release_repo, ALL_RUNS)
+
+    assert result.returncode == 0, result.stderr
+    with open(env["GH_RELEASE_LOG"]) as fh:
+        calls = [json.loads(line) for line in fh]
+    assert len(calls) == 1
+    call = calls[0]
+    assert call[:3] == ["release", "create", "v9.9.9"]
+    assert "--verify-tag" in call
+    assert call[call.index("--notes-file") + 1] == "releases/9.9.9.md"
+    assert on_origin
+    assert _ls_remote(origin, "refs/tags/v9.9.9")
+    assert _ls_remote(origin, "refs/heads/release/9.9.9") == ""
+
+
+@needs_dev
+@needs_git
+def test_a_failed_github_release_stops_and_keeps_the_release_branch(release_repo):
+    """main and the tag are live by then; the script says so and prints the command to finish."""
+    _work, origin, _env = release_repo
+    result, on_origin = _run_release(release_repo, ALL_RUNS, GH_RELEASE_CREATE_RC="1")
+
+    assert result.returncode != 0
+    assert "GitHub Release was not created" in result.stderr
+    assert "gh release create v9.9.9" in result.stderr
+    assert on_origin, "main was pushed before the Release step"
+    assert _ls_remote(origin, "refs/tags/v9.9.9")
+    assert _ls_remote(origin, "refs/heads/release/9.9.9"), "the release branch must be kept"
+
+
+@needs_dev
+@needs_git
+def test_a_release_without_notes_pushes_nothing(release_repo):
+    """The Release body is checked before anything is pushed."""
+    work, origin, env = release_repo
+    os.remove(work / "releases" / "9.9.9.md")
+    subprocess.run(
+        ["git", "commit", "-q", "-a", "--amend", "--no-edit"], cwd=work, env=env, check=True
+    )
+    result, on_origin = _run_release(release_repo, ALL_RUNS)
+
+    assert result.returncode != 0
+    assert "releases/9.9.9.md" in result.stderr
+    assert on_origin == ""
+    assert _ls_remote(origin, "refs/heads/release/9.9.9") == ""
 
 
 @needs_git

@@ -122,7 +122,7 @@ def test_an_existing_environment_is_reported_once_with_its_location(existing_env
         "metawrap2-reads already exists at /opt/conda/envs/metawrap2-reads; "
         "skipping (use --force to recreate)."
     )
-    exists = [line for line in out.split("\n") if "already exists" in line]
+    exists = [line for line in out.split("\n") if "metawrap2-reads already exists" in line]
     assert exists == [expected]
     assert out.count("already covered by this run") == 2
 
@@ -149,7 +149,7 @@ def test_each_environment_announces_its_start_and_its_elapsed_time(monkeypatch, 
         "_create_one",
         lambda module, env, yaml, force, log_dir, lock=None: (module, True, "%s/x.log" % log_dir),
     )
-    argv = ["read_qc", "binning", "--no-test", "-t", "1", "--log-dir", str(tmp_path)]
+    argv = ["read_qc", "bins", "--no-test", "-t", "1", "--log-dir", str(tmp_path)]
     assert install_env.main(argv) == 0
     out = capsys.readouterr().out
     assert "[1/2] metawrap2-reads" in out

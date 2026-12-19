@@ -352,15 +352,32 @@ class CommandRunner:
         missing = not self.dry_run and shutil.which(self.env_manager) is None
         if missing and not ensure_env_manager():
             raise EnvManagerMissing(self.env_manager, env)
-        selector = ["-n", env]
-        if not self.dry_run:
-            from .config import env_prefix as _env_location
-            from .config import prefix_in_active_root
+        return [self.env_manager, "run"] + _run_flags(self.env_manager) + self.env_selector(env)
 
-            prefix = _env_location(env)
-            if prefix and not prefix_in_active_root(prefix):
-                selector = ["-p", prefix]
-        return [self.env_manager, "run"] + _run_flags(self.env_manager) + selector
+    def env_selector(self, env: str) -> List[str]:
+        """``["-n", env]`` or ``["-p", prefix]``: how the env manager is told which env to use.
+
+        The one place that choice is made. :meth:`env_prefix` uses it for ``run``, and the
+        helpers that enter an env outside :meth:`run` (:func:`capture_in_env`,
+        :func:`tool_path_in_env`, the depth stage's samtools, the provenance package list) go
+        through it too, so an env made with ``--prefix`` is found by all of them or by none.
+
+        ``-p`` is used whenever the env's prefix is known and ``-n`` might not find it: outside
+        the active conda root, or when there is no active root to compare with (a batch job that
+        never activated conda), since ``-n`` then resolves against whatever root the env manager
+        defaults to. A dry run keeps ``-n``, because the printed plan must not embed this
+        machine's paths.
+        """
+        if self.dry_run:
+            return ["-n", env]
+        from . import config as _config
+
+        prefix = _config.env_prefix(env)
+        if prefix and (
+            _config.active_conda_root() is None or not _config.prefix_in_active_root(prefix)
+        ):
+            return ["-p", prefix]
+        return ["-n", env]
 
     def in_env(self, env: Optional[str], argv: List[str]) -> Tuple[List[str], Dict[str, str]]:
         """argv and extra environment for running *argv* inside conda env *env*.
@@ -697,11 +714,7 @@ def tool_path_in_env(env: Optional[str], tool: str) -> str:
         return _TOOL_PATH_CACHE[key]
     resolved = tool
     try:
-        argv = (
-            [runner.env_manager, "run"]
-            + _run_flags(runner.env_manager)
-            + ["-n", env, "bash", "-c", "command -v %s" % shlex.quote(tool)]
-        )
+        argv = runner.env_prefix(env) + ["bash", "-c", "command -v %s" % shlex.quote(tool)]
         out = subprocess.run(
             argv,
             stdout=subprocess.PIPE,
@@ -713,7 +726,7 @@ def tool_path_in_env(env: Optional[str], tool: str) -> str:
         candidate = (out.stdout or "").strip().splitlines()
         if out.returncode == 0 and candidate and os.path.isabs(candidate[-1]):
             resolved = candidate[-1]
-    except (OSError, subprocess.SubprocessError):
+    except (OSError, subprocess.SubprocessError, EnvManagerMissing):
         pass
     _TOOL_PATH_CACHE[key] = resolved
     return resolved
@@ -724,17 +737,14 @@ def capture_in_env(env: Optional[str], argv: Sequence[str], timeout: int = 120) 
 
     For probing an env (for example, whether torch can see a GPU) to decide a flag. Errors are
     not reported: every caller has a fallback.
+
+    The env is entered the way :meth:`CommandRunner.run` enters it (:meth:`CommandRunner.in_env`),
+    so an env made with ``--prefix`` outside the active conda root is found. With a hand-built
+    ``-n <name>`` such an env could not be entered, and every probe returned ``""``: an empty
+    ``samtools view -H`` header, read by coverage and binning as a BAM with no contigs to rename.
     """
     try:
-        if env:
-            full = (
-                [runner.env_manager, "run"]
-                + _run_flags(runner.env_manager)
-                + ["-n", env]
-                + list(argv)
-            )
-        else:
-            full = list(argv)
+        full, extra = runner.in_env(env, list(argv)) if env else (list(argv), {})
         out = subprocess.run(
             full,
             stdout=subprocess.PIPE,
@@ -742,7 +752,8 @@ def capture_in_env(env: Optional[str], argv: Sequence[str], timeout: int = 120) 
             text=True,
             timeout=timeout,
             check=False,
+            env=dict(os.environ, **extra) if extra else None,
         )
         return (out.stdout or "") if out.returncode == 0 else ""
-    except (OSError, subprocess.SubprocessError):
+    except (OSError, subprocess.SubprocessError, EnvManagerMissing):
         return ""

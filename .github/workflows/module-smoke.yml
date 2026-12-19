@@ -1,0 +1,144 @@
+name: Module smoke
+
+# Every module, and the flags the docs describe for it, run with the real tools on the committed
+# tiny fixture (benchmarks/fixtures/tiny). Each case checks that the module exited 0 and that
+# every output it declares (metawrap2.outputs.MODULE_OUTPUTS, plus the files the case's flags
+# add) exists, is non-empty and has the expected header, with rows where rows are required. The
+# cases live in tests/module_smoke.py; tests/test_module_smoke_plan.py checks that they cover
+# every module in metawrap2.cli.MODULES and that the skips below match the script's.
+#
+# Cost: one job per group of modules that share conda environments, each installing its envs
+# (from the committed lockfile where there is one) and the small databases it needs. That is
+# tens of minutes per job, so it runs where ci.yml runs its full matrix: on release/* branches
+# (dev/release.sh waits for it before moving main), on tags, nightly and on demand. Not on
+# every push.
+#
+# Not run, and why:
+#   kraken2        needs a Kraken2 database (8 GB even for the capped build)
+#   blobology      needs NCBI nt (2 GB even for the small build) and the taxdump
+#   classify_bins  needs NCBI nt and the taxdump, or GTDB-Tk's 110 GB reference
+#   viruses        needs the geNomad (1.5 GB) and CheckV (6.4 GB) databases
+#   appraise       needs the SingleM metapackage (2.2 GB download, 9.7 GB on disk)
+#   eukaryotes     needs the EukCC database (6.2 GB download)
+#   reassemble_bins  needs reads SPAdes accepts; it cannot detect the fixture reads' quality encoding
+# Flags not run, and why:
+#   binning --semibin2/--vamb/--comebin  the 1.5 GB pytorch env, and CPU training time
+#   bin_refinement, reassemble_bins      run with --skip-checkm (CheckM2 database 1.7 GB) and
+#                                        --skip-gunc (GUNC database 6.7 GB)
+#   read_qc host removal                 the bmtagger host index is 9 GB even for chr21
+#   annotate --kofam/--eggnog/--cazy/--bakta  1.5 to 12 GB databases; pathways and
+#                                        quantify_function read a KO table built from the fixture
+#   amr --rgi, strains --backend tracs   each needs a further env solved fresh
+#   assembly --metaspades                SPAdes cannot detect the fixture reads' quality encoding
+#   bin_refinement --consolidator dastool  too few single-copy genes in the fixture genomes
+
+on:
+  push:
+    branches:
+      - "release/**"
+    tags:
+      - "v*"
+  schedule:
+    - cron: "41 5 * * *"
+  workflow_dispatch:
+    inputs:
+      groups:
+        description: "Groups to run (JSON list; default all, see tests/module_smoke.py)"
+        default: ""
+
+jobs:
+  plan:
+    name: List the smoke groups
+    runs-on: ubuntu-latest
+    outputs:
+      groups: ${{ steps.groups.outputs.groups }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - id: groups
+        env:
+          REQUESTED: ${{ github.event.inputs.groups }}
+        run: |
+          pip install -e .
+          if [ -n "$REQUESTED" ]; then
+            echo "groups=$REQUESTED" >> "$GITHUB_OUTPUT"
+          else
+            echo "groups=$(python tests/module_smoke.py --list-groups)" >> "$GITHUB_OUTPUT"
+          fi
+
+  smoke:
+    name: Smoke (${{ matrix.group }})
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        group: ${{ fromJSON(needs.plan.outputs.groups) }}
+    defaults:
+      run:
+        shell: bash -el {0}
+    env:
+      GROUP: ${{ matrix.group }}
+      METAWRAP2_CONFIG: ${{ github.workspace }}/smoke-config/metawrap2.toml
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: conda-incubator/setup-miniconda@v3
+        with:
+          miniforge-version: latest
+          python-version: "3.12"
+
+      - name: Install MetaWrap2
+        run: |
+          extras=$(python tests/module_smoke.py --group "$GROUP" --extras)
+          if [ -n "$extras" ]; then pip install -e ".[$extras]"; else pip install -e .; fi
+          mkdir -p "$(dirname "$METAWRAP2_CONFIG")"
+          : > "$METAWRAP2_CONFIG"
+
+      # From the committed lockfile where the env has one (install-env --from-lock refuses a
+      # module without one), otherwise a fresh solve.
+      - name: Create the environments
+        run: |
+          locked=""; fresh=""
+          for module in $(python tests/module_smoke.py --group "$GROUP" --envs); do
+            name=$(python -c "import sys; from metawrap2.config import resolve_env_name as r; print(r(sys.argv[1])[len('metawrap2-'):])" "$module")
+            if [ -f "src/metawrap2/envs/locks/$name.linux-64.lock" ]; then
+              locked="$locked $module"
+            else
+              fresh="$fresh $module"
+            fi
+          done
+          echo "from lockfiles:${locked:- none}; fresh solve:${fresh:- none}"
+          if [ -n "$locked" ]; then
+            # shellcheck disable=SC2086
+            metawrap2 install-env $locked --from-lock -t 2
+          fi
+          if [ -n "$fresh" ]; then
+            # shellcheck disable=SC2086
+            metawrap2 install-env $fresh -t 2
+          fi
+
+      - name: Install the small databases
+        run: |
+          dbs=$(python tests/module_smoke.py --group "$GROUP" --dbs)
+          if [ -n "$dbs" ]; then
+            # shellcheck disable=SC2086
+            metawrap2 install-db $dbs --small --dir "$RUNNER_TEMP/dbs" -t 2
+          else
+            echo "no database needed"
+          fi
+
+      # -t 2: a GitHub runner has 2 cores and 7 GB; no case asks for more.
+      - name: Run the cases
+        run: python tests/module_smoke.py --group "$GROUP" -w smoke-work -t 2
+
+      - name: Keep the logs of a failed group
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: module-smoke-logs-${{ matrix.group }}
+          path: smoke-work/logs/
+          retention-days: 7

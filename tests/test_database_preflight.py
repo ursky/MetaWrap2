@@ -189,8 +189,9 @@ def test_doctor_all_covers_every_modules_databases(tmp_path, capsys):
     assert "(every module" in out
     keys = {row.split()[0] for row in _db_rows(out)}
     assert {"GENOMAD_DB", "KRAKEN2_DB", "SINGLEM_METAPACKAGE", "GTDBTK_DATA_PATH"} <= keys
-    # Required and missing: KRAKEN2_DB, BLASTDB, TAXDUMP, GENOMAD_DB, SINGLEM_METAPACKAGE.
-    assert bad == 5
+    # Required and missing: KRAKEN2_DB, BLASTDB, TAXDUMP, GENOMAD_DB, SINGLEM_METAPACKAGE,
+    # EUKCC_DB.
+    assert bad == 6
     assert "%d required and unusable" % bad in out
 
 

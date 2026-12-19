@@ -15,17 +15,17 @@ import subprocess
 import sys
 
 from metawrap2.io.seqio import contig_id, iter_fasta
-from metawrap2.sam import CIGAR, EXCLUDED_FROM_COVERAGE, FLAG_FIELD, RNAME, reference_span
+from metawrap2.sam import CIGAR, EXCLUDED_FROM_DEPTH, FLAG_FIELD, RNAME, reference_span
 
 _NODE_RE = re.compile(r"^(\d+)\s*\|\s*(\d+)\s*\|\s*(.+?)\s*\|")
 _NAME_RE = re.compile(r"^(\d+)\s*\|\s*(.+?)\s*\|.+scientific name")
 
 #: SAM flags excluded from the coverage sum, and the CIGAR span summed for the records that are
-#: kept. Both come from `metawrap2.sam`, which the depth table reads too, so the blobplot's y axis
-#: cannot drift from the depth table's definition without the change being visible in one file.
-#: Before 2.1.11 only 0x4 was excluded here, which summed every secondary and supplementary
-#: alignment into its contig as if it were another read.
-EXCLUDED_FLAGS = EXCLUDED_FROM_COVERAGE
+#: kept. The flag set is the depth table's, so a contig's coverage here is the sum of its
+#: ``samtools depth`` rows divided by its length. Before 2.1.11 only 0x4 was excluded here, which
+#: summed every secondary alignment into its contig as if it were another read, and before 2.1.12
+#: supplementary records were excluded as well, which the depth table counts.
+EXCLUDED_FLAGS = EXCLUDED_FROM_DEPTH
 
 
 # NCBI renamed the top-level rank "superkingdom" to "domain", and current taxdumps have no

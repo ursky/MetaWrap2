@@ -24,7 +24,14 @@ A stage whose output depends on parameters passes them to :meth:`Checkpoint.todo
         ckpt.done("cluster")
 
 The marker then records a digest of those parameters, and a ``--resume`` with different ones
-re-runs the stage instead of reusing its output. Without this a marker said only "this stage
+re-runs the stage instead of reusing its output. :func:`stage_options` picks the options a stage
+depends on out of the parsed arguments, so a module names them once::
+
+    if ckpt.todo("metabat2", params=stage_options(args, "min_len", "binsplit")):
+
+A stage whose output feeds a later one should include its options in the later stage's too, so a
+change re-runs everything downstream of it. A marker written before a stage recorded parameters
+(no digest in it) counts as matching, so upgrading does not re-run finished work. Without this a marker said only "this stage
 finished once", so a re-run at a different identity threshold or with a different grouper kept
 the earlier result while the run's own record claimed the new parameters. The study driver does
 the same thing one level up, with each step's resume key (see
@@ -40,6 +47,8 @@ import shutil
 from typing import Any, Dict, Optional
 
 from . import command
+from . import logging as _log
+from . import outputs as _outputs
 
 _STEPS_SUBDIR = os.path.join(".metawrap2", "steps")
 
@@ -49,11 +58,24 @@ _STEPS_SUBDIR = os.path.join(".metawrap2", "steps")
 current_step: Optional[str] = None
 last_done: Optional[str] = None
 
+#: The module running in this process and its parsed arguments, set by :func:`begin_run`. They
+#: select the declared stage outputs (:data:`metawrap2.outputs.STEP_OUTPUTS`) that
+#: :meth:`Checkpoint.done` checks before writing a marker.
+current_module: Optional[str] = None
+current_params: Dict[str, Any] = {}
+
 
 def reset_progress() -> None:
     """Forget the stage progress, at the start of a module run."""
     global current_step, last_done
     current_step = last_done = None
+
+
+def begin_run(module: Optional[str], params: Optional[Dict[str, Any]] = None) -> None:
+    """Name the module whose stages this process is about to record (None when it ends)."""
+    global current_module, current_params
+    current_module = module
+    current_params = dict(params or {})
 
 
 def params_fingerprint(params: Any) -> str:
@@ -66,8 +88,21 @@ def params_fingerprint(params: Any) -> str:
     return hashlib.sha256(text.encode()).hexdigest()[:16]
 
 
+def stage_options(args: Any, *names: str, **extra: Any) -> Dict[str, Any]:
+    """The options named by *names* from *args* (a parsed Namespace or a mapping), plus *extra*.
+
+    For :meth:`Checkpoint.todo`'s *params*. An option *args* does not have is recorded as None, so
+    a stage keeps the same digest whether or not an older caller set it.
+    """
+    source = args if isinstance(args, dict) else vars(args)
+    chosen: Dict[str, Any] = {name: source.get(name) for name in names}
+    chosen.update(extra)
+    return chosen
+
+
 class Checkpoint:
     def __init__(self, output_dir: str, resume: bool):
+        self.output_dir = output_dir
         self.dir = os.path.join(output_dir, _STEPS_SUBDIR)
         self.resume = resume
         #: Fingerprint per stage, from the last :meth:`todo` call, written by :meth:`done`. Kept
@@ -124,17 +159,41 @@ class Checkpoint:
         run_now = not (self.resume and self.finished(step, fingerprint=fingerprint))
         if run_now:
             current_step = step
+            if self.resume and step in self.stale:
+                _log.comm(
+                    "re-running stage '%s': its options differ from the ones recorded when it "
+                    "finished" % step
+                )
         return run_now
 
     def changed_parameters(self, step: str) -> bool:
         """Whether *step* is re-running because its parameters differ from the recorded ones."""
         return step in self.stale
 
+    def changed(self, step: str, params: Any) -> bool:
+        """Whether *step* finished before, but with parameters other than *params*.
+
+        For a module that must undo part of a finished layout before a stage re-runs. False when
+        the stage never finished, and for a marker that recorded no parameters.
+        """
+        if not self.finished(step):
+            return False
+        return not self.finished(step, fingerprint=params_fingerprint(params))
+
     def done(self, step: str) -> None:
-        """Record that *step* finished. Writes nothing under ``--dry-run``, where nothing ran."""
+        """Record that *step* finished. Writes nothing under ``--dry-run``, where nothing ran.
+
+        A stage with declared outputs (:data:`metawrap2.outputs.STEP_OUTPUTS`) is recorded only
+        if they are present and usable; otherwise the run stops with an error naming the file,
+        and no marker is written, so a ``--resume`` runs the stage again.
+        """
         global current_step, last_done
         if command.runner.dry_run:
             return
+        if current_module:
+            problems = _outputs.step_problems(current_module, step, self.output_dir, current_params)
+            if problems:
+                _log.error(_outputs.describe(problems, "%s stage '%s'" % (current_module, step)))
         last_done = step
         if current_step == step:
             current_step = None

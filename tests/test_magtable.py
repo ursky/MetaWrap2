@@ -535,3 +535,156 @@ def test_a_bare_name_lineage_is_left_exactly_as_the_classifier_wrote_it(tmp_path
     assert M.gtdb_lineage("Bacillota;Clostridia") is None
     path = _taxonomy(tmp_path, "bin.6\tCandidatus Saccharibacteria;TM7x\n")
     assert M.read_taxonomy(path) == {"bin.6": "Candidatus Saccharibacteria;TM7x"}
+
+
+# ── study-wide tables over several bin sets ─────────────────────────────────────────────────
+
+
+def _study_tables(tmp_path, names, *, bins_folder: str | None = None) -> None:
+    """A study-wide taxonomy and abundance table keyed on bare *names*.
+
+    With *bins_folder*, each table's ``run_config.json`` records it as the folder the module read,
+    as `classify_bins` and `quant_bins` do.
+    """
+    study = tmp_path / "study"
+    for directory, body in (
+        ("CLASSIFY", "".join("%s\tBacillota;sample_6_%s\n" % (n, n) for n in names)),
+        (
+            "QUANT_BINS",
+            "Genomic bins\ts1\n" + "".join("%s\t%d.0\n" % (n, i + 3) for i, n in enumerate(names)),
+        ),
+    ):
+        folder = study / directory
+        folder.mkdir()
+        name = "bin_taxonomy.tsv" if directory == "CLASSIFY" else "bin_abundance_table.tsv"
+        (folder / name).write_text(body)
+        if bins_folder:
+            (folder / "run_config.json").write_text('{"parameters": {"bins": "%s"}}' % bins_folder)
+
+
+def test_a_bare_name_two_bin_sets_share_is_joined_to_neither(tmp_path):
+    """Without dereplicate, quant_bins and classify_bins read one sample's bins.
+
+    Every sample numbers from bin_001, so a bare-name join gave sample_7's bin_001 sample_6's
+    lineage and abundance. Shared names stay blank and the bin sets are named in `unjoined`;
+    a name one bin set alone uses still joins.
+    """
+    study = _study(tmp_path, {"sample_6": 2, "sample_7": 3})
+    _study_tables(tmp_path, ["bin_001", "bin_002", "bin_003"])
+    table = M.build(M.discover(study))
+    rows = {(row[0], row[1]): dict(zip(table.columns, row)) for row in table.rows}
+    for sample in ("sample_6", "sample_7"):
+        for name in ("bin_001", "bin_002"):
+            assert rows[(sample, name)]["taxonomy"] == M.BLANK
+            assert rows[(sample, name)]["abundance.s1"] == M.BLANK
+        assert ("taxonomy", sample) in table.unjoined
+        assert ("abundance", sample) in table.unjoined
+    assert rows[("sample_7", "bin_003")]["taxonomy"] == "Bacillota;sample_6_bin_003"
+    assert ("taxonomy", "bin_001") in table.ambiguous
+    assert len(table.rows) == 5
+
+
+def test_a_table_whose_run_config_names_its_bin_set_joins_to_that_set_only(tmp_path):
+    study = _study(tmp_path, {"sample_6": 2, "sample_7": 2})
+    _study_tables(
+        tmp_path,
+        ["bin_001", "bin_002"],
+        bins_folder="/elsewhere/study/BIN_REFINEMENT/sample_6/passing_70_10_bins",
+    )
+    table = M.build(M.discover(study))
+    rows = {(row[0], row[1]): dict(zip(table.columns, row)) for row in table.rows}
+    assert rows[("sample_6", "bin_001")]["taxonomy"] == "Bacillota;sample_6_bin_001"
+    assert rows[("sample_6", "bin_002")]["abundance.s1"] == "4.0"
+    assert rows[("sample_7", "bin_001")]["taxonomy"] == M.BLANK
+    assert rows[("sample_7", "bin_001")]["abundance.s1"] == M.BLANK
+    assert ("taxonomy", "sample_7") in table.unjoined
+    assert ("taxonomy", "sample_6") not in table.unjoined
+    assert table.ambiguous == ()
+
+
+def test_a_key_qualified_by_the_bin_set_is_joined(tmp_path):
+    study = _study(tmp_path, {"sample_6": 1, "sample_7": 1})
+    classify = tmp_path / "study" / "CLASSIFY"
+    classify.mkdir()
+    (classify / "bin_taxonomy.tsv").write_text(
+        "sample_6__bin_001\tBacillota\nsample_7__bin_001\tBacteroidota\n"
+    )
+    table = M.build(M.discover(study))
+    at = table.columns.index("taxonomy")
+    assert {row[0]: row[at] for row in table.rows} == {
+        "sample_6": "Bacillota",
+        "sample_7": "Bacteroidota",
+    }
+    assert table.unjoined == []
+
+
+# ── reassembly ───────────────────────────────────────────────────────────────────────────────
+
+
+def _reassembled(tmp_path, recorded: str | None) -> list:
+    study = tmp_path / "study"
+    refinement = study / "BIN_REFINEMENT"
+    refinement.mkdir(parents=True)
+    (refinement / "metawrap_70_10_bins.stats.tsv").write_text(
+        STATS_HEADER + "bin_001\t80.0\t4.0\t0.41\troot\t40000\t2000000\n"
+    )
+    reassembly = study / "BIN_REASSEMBLY"
+    reassembly.mkdir()
+    (reassembly / "original_bins.stats.tsv").write_text(
+        STATS_HEADER + "bin_001.orig\t80.0\t4.0\t0.41\troot\t40000\t2000000\n"
+    )
+    (reassembly / "reassembled_bins.stats.tsv").write_text(
+        STATS_HEADER + "bin_001.strict\t96.0\t1.0\t0.41\troot\t90000\t2100000\n"
+    )
+    if recorded:
+        (reassembly / "run_config.json").write_text('{"parameters": {"bins": "%s"}}' % recorded)
+    classify = study / "CLASSIFY"
+    classify.mkdir()
+    (classify / "bin_taxonomy.tsv").write_text("bin_001.strict\tBacillota\n")
+    return [str(study)]
+
+
+@pytest.mark.parametrize(
+    "recorded",
+    [None, "/elsewhere/study/BIN_REFINEMENT/passing_70_10_bins"],
+    ids=["layout", "record"],
+)
+def test_a_reassembled_set_replaces_the_refined_set_it_was_built_from(tmp_path, recorded):
+    """The study delivers the reassembled bins, so the table reports their quality.
+
+    Reporting the refined set showed bin_001 at 80/4 and bin_001.strict as a row with no quality.
+    """
+    study = _reassembled(tmp_path, recorded)
+    stats = M.find_stats(study)
+    assert [os.path.basename(path) for path in stats] == ["reassembled_bins.stats.tsv"]
+    table = M.build(M.discover(study))
+    rows = _by_genome(table)
+    assert list(rows) == ["bin_001.strict"]
+    assert rows["bin_001.strict"]["completeness"] == "96.0"
+    assert rows["bin_001.strict"]["taxonomy"] == "Bacillota"
+    assert dict(M.tier_counts(table))["near_complete"] == 1
+
+
+# ── GUNC could not assess ────────────────────────────────────────────────────────────────────
+
+
+def test_an_unassessed_gunc_bin_is_blank_in_the_table(tmp_path):
+    """A GUNC row of nan is neither a pass nor a fail, from the report or from an old stats table."""
+    root = tmp_path / "run"
+    root.mkdir()
+    (root / "metawrap_70_10_bins.stats.tsv").write_text(
+        "bin\tcompleteness\tcontamination\tgunc_css\tgunc_pass\n"
+        "bin_001\t95.0\t1.0\tnan\tno\n"
+        "bin_002\t95.0\t1.0\t0.0100\tyes\n"
+        "bin_003\t95.0\t1.0\t\t\n"
+    )
+    gunc = root / "work_files" / "gunc"
+    gunc.mkdir(parents=True)
+    (gunc / "GUNC.progenomes_2.1.maxCSS_level.tsv").write_text(
+        "genome\ttaxonomic_level\tclade_separation_score\tpass.GUNC\n"
+        "bin_003\tkingdom\tnan\tnan\n"
+    )
+    rows = _by_genome(M.build(M.discover([str(root)])))
+    assert (rows["bin_001"]["gunc_pass"], rows["bin_001"]["gunc_css"]) == (M.BLANK, M.BLANK)
+    assert rows["bin_002"]["gunc_pass"] == "yes"
+    assert (rows["bin_003"]["gunc_pass"], rows["bin_003"]["gunc_css"]) == (M.BLANK, M.BLANK)

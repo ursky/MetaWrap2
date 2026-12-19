@@ -5,6 +5,7 @@ One page per version: new features, changed defaults and the measurements behind
 
 | Version | Headline | Defaults that moved |
 |---|---|---|
+| [2.1.12](2.1.12.md) | Resumes respect changed options and interrupted writes; failures are no longer reported as success; function profiles, KEGG scoring, phylogeny support, the MAG table and GUNC handling corrected; a binner that finds nothing no longer stops binning; memory preflight for binning; metaMDBG and myloasm; opt-in `eukaryotes` module | none |
 | [2.1.11](2.1.11.md) | `assembly --filter-reads` runs for the first time and about 130 other defects are fixed, from wrong answers reported as success to unhandled interrupts. New `filter_reads` module, `--cleanup` on the modules that write large intermediates, `--write-sheet` to export a sample sheet from a directory of reads, and a depth stage 11x faster on 18 BAMs | none |
 | [2.1.10](2.1.10.md) | `assembly --filter-reads` installs itself: `install-env norm` compiles the filter from vendored source with no network; `--filter-alpha` and `--filter-redundant-quantile` removed, the shipped filter takes neither | none |
 | [2.1.9](2.1.9.md) | Optional read filtering before co-assembly; minimap2 indexes sized to the assembly; unscored bins marked `pending`; `-1`/`-2` on `binning` and `coverage`; `-m` on `coverage`; three GitHub issues | none |

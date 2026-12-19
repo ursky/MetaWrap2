@@ -75,3 +75,36 @@ def test_the_genome_cannot_come_from_the_msa_column():
     by_genome = {row.genome: row for row in strains.parse_tracs(TRACS, samples=SAMPLES)}
     assert by_genome["bin.1"].snp_distance == pytest.approx(5.0)
     assert by_genome["bin.1"].sites_considered == 2006904
+
+
+def test_mapping_a_sample_fills_every_field_of_the_alignment_template(tmp_path, monkeypatch):
+    """The shared align-and-sort template names its sort buffer, and strains has to pass it.
+
+    It did not, so every `strains` run that aligned reads stopped on KeyError: 'sort_mem' before
+    the aligner started, which the module smoke workflow found on its first run.
+    """
+    import argparse
+
+    from metawrap2.modules import strains as module
+
+    seen = []
+    monkeypatch.setattr(module, "run", lambda cmd, **kw: seen.append(cmd) or 0)
+    args = argparse.Namespace(aligner="minimap2", threads=4)
+    bam = module._map_sample(
+        args, None, str(tmp_path / "genomes.fa"), "s1", ["r1.fq", "r2.fq"], str(tmp_path)
+    )
+    assert bam is None  # nothing was really written, so the BAM is reported missing
+    pipeline = seen[0][-1]
+    assert "samtools sort -m 768M" in pipeline
+    assert "{" not in pipeline
+
+
+def test_the_strains_env_provides_the_bwa_it_can_be_asked_for():
+    """`--aligner bwa` runs `bwa index` and `bwa mem`; the env shipped only bwa-mem2."""
+    import pathlib
+    import re
+
+    import metawrap2
+
+    env = pathlib.Path(metawrap2.__file__).parent / "envs" / "strains.yaml"
+    assert re.search(r"^\s*-\s*bwa\s*>=", env.read_text(), re.MULTILINE)

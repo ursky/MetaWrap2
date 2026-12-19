@@ -65,8 +65,13 @@ def envs_for_command(module: str, argv: List[str]) -> List[str]:
         envs.append(own)
     given = set(_dbcheck._flags(argv))
     for name, owner in OPTIONAL_ENV_OWNERS.items():
-        if owner == module and "--" + name in given:
+        # A module with no env of its own (`eukaryotes`) runs all of its tools in its opt-in envs.
+        if owner == module and (own is None or "--" + name in given):
             envs.append(OPTIONAL_ENVS[name])
+    # The long-read assemblers are a choice of one option, not a flag each.
+    assembler = _dbcheck._flags(argv).get("--long-read-assembler")
+    if module == "assembly" and assembler in OPTIONAL_ENVS:
+        envs.append(OPTIONAL_ENVS[str(assembler)])
     if module == "binning" and not given & {"--" + b for b in _binning.BINNERS}:
         # No binner named, so the preset decides, and the default preset includes SemiBin2.
         envs += [OPTIONAL_ENVS[b] for b in _binning.PRESETS[_preset(argv)] if b in OPTIONAL_ENVS]

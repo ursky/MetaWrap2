@@ -19,6 +19,7 @@ from typing import Dict, Iterable, List, Optional, Sequence
 
 from .. import checkm as _checkm
 from .. import cleanup as _cleanup
+from ..checkpoint import params_fingerprint, stage_options
 from ..cliformat import bounded_float, bounded_int, make_parser, percent
 from ..config import MODULE_ENVS, load_settings
 from ..constants import BIN_EXTENSION, FASTA_EXTENSIONS, STATS_SUFFIX
@@ -364,7 +365,14 @@ def _raise_open_file_limit() -> None:
 
 
 def _prepare_original_bins(args, original_bins: str) -> None:
-    """Fill *original_bins* with clean bin files named BIN_EXTENSION (MDMcleaner layout too)."""
+    """Fill *original_bins* with clean bin files named BIN_EXTENSION (MDMcleaner layout too).
+
+    Every bin is copied as ``<name>.fasta``, whatever its extension (``.fa``, ``.fna``, ``.fas``),
+    because the per-bin SPAdes call (``--untrusted-contigs``) and the ``.orig`` candidate look for
+    that name. The folder used to be copied as it was, so input validation and read recruitment
+    accepted ``bin.1.fa`` and then every SPAdes run failed on a missing ``bin.1.fasta``. The
+    unbinned catch-all is left out, as in recruitment.
+    """
     if dry_run():
         return
     shutil.rmtree(original_bins, ignore_errors=True)
@@ -385,7 +393,20 @@ def _prepare_original_bins(args, original_bins: str) -> None:
                     ">%s\n%s\n" % (header.split()[0], seq) for header, seq in iter_fasta(gz)
                 )
     else:
-        shutil.copytree(args.bins, original_bins)
+        ensure_dir(original_bins)
+        sources: Dict[str, str] = {}
+        for name in list_bins(args.bins):
+            stem = os.path.splitext(name)[0]
+            if stem in sources:
+                error(
+                    "%s holds both %s and %s, which would be reassembled under the same name "
+                    "(%s%s). Rename or remove one of them."
+                    % (args.bins, sources[stem], name, stem, BIN_EXTENSION)
+                )
+            sources[stem] = name
+            shutil.copyfile(
+                os.path.join(args.bins, name), os.path.join(original_bins, stem + BIN_EXTENSION)
+            )
 
 
 def _combine_bins(original_bins: str, assembly: str) -> None:
@@ -547,6 +568,46 @@ def _clean_previous_run(out: str) -> None:
                 shutil.rmtree(path, ignore_errors=True)
             else:
                 os.remove(path)
+
+
+def stage_parameters(args) -> Dict[str, Dict]:
+    """The options each checkpointed stage's output depends on, for ``Checkpoint.todo``.
+
+    Each stage includes the options of the stages before it, so a change re-runs everything
+    downstream. Threads, memory and ``--parallel`` change how fast a stage runs, not what it writes.
+    """
+    recruit = stage_options(
+        args,
+        "bins",
+        "reads_1",
+        "reads_2",
+        "nanopore",
+        "mdmcleaner",
+        "strict",
+        "permissive",
+        "max_coverage",
+    )
+    reassemble = dict(recruit, **stage_options(args, "min_len"))
+    checkm = dict(reassemble, **stage_options(args, "completeness", "contamination"))
+    return {"recruit_reads": recruit, "reassemble": reassemble, "checkm": checkm}
+
+
+def _reopen_finished_layout(out: str) -> bool:
+    """Undo :func:`_shuffle_intermediates`, so the CheckM stage can choose the best bins again.
+
+    The chosen bins in ``reassembled_bins`` are removed and the candidates moved back from
+    ``work_files``. Returns False, changing nothing, when the layout was never shuffled.
+    """
+    work = os.path.join(out, "work_files")
+    if not os.path.isdir(os.path.join(work, "reassembled_bins")):
+        return False
+    for name in ("reassembled_bins", "reassembled_best_bins"):
+        shutil.rmtree(os.path.join(out, name), ignore_errors=True)
+    for item in INTERMEDIATES:
+        src = os.path.join(work, item)
+        if os.path.exists(src):
+            fs_replace_dir(src, os.path.join(out, item))
+    return True
 
 
 def _stage_original_candidates(original_bins: str, reassembled: str) -> int:
@@ -759,6 +820,7 @@ def main(argv: List[str]) -> int:
     )
 
     ckpt = make_checkpoint(args.output)
+    params = stage_parameters(args)
     try:
 
         for path in (args.bins,):
@@ -770,14 +832,38 @@ def main(argv: List[str]) -> int:
 
         announcement("BEGIN PIPELINE!")
         out = args.output
+        resuming = ckpt.resume and not dry_run()
+        # A resume whose recruitment or reassembly options changed starts again, as --force does:
+        # the read sets and the per-bin assemblies on disk were made under the old ones.
+        restart = resuming and any(
+            ckpt.changed(stage, params[stage]) for stage in ("recruit_reads", "reassemble")
+        )
         comm("setting up output folder and copying over bins...")
         if os.path.isdir(out):
             if output_existed():
                 warning("%s already exists." % out)
-            # Under --force only; --resume keeps the existing folder.
+            # Under --force, or a resume whose options changed; --resume otherwise keeps the
+            # existing folder.
             if force():
                 comm("--force: clearing the previous reassembly out of %s" % out)
                 _clean_previous_run(out)
+            elif restart:
+                warning(
+                    "the read recruitment or reassembly options differ from the ones %s was "
+                    "started with, so the reassembly starts again (as with --force)" % out
+                )
+                _clean_previous_run(out)
+                for stage in params:
+                    ckpt.clear(stage)
+            elif (
+                resuming
+                and args.run_checkm
+                and not ckpt.finished("checkm", fingerprint=params_fingerprint(params["checkm"]))
+                and _reopen_finished_layout(out)
+            ):
+                # -c/-x changed since the CheckM stage finished, or it stopped after it had moved
+                # the candidates aside: they are back in place for it to choose from again.
+                comm("choosing the best version of each bin again from the earlier reassemblies")
         ensure_dir(out)
 
         original_bins = os.path.join(out, "original_bins")
@@ -787,68 +873,66 @@ def main(argv: List[str]) -> int:
         _combine_bins(original_bins, assembly)
 
         reads_out = os.path.join(out, "reads_for_reassembly")
-        if ckpt.todo("recruit_reads"):
+        reassembled = os.path.join(out, "reassembled_bins")
+        if ckpt.todo("recruit_reads", params=params["recruit_reads"]):
             announcement("RECRUITING READS TO BINS FOR REASSEMBLY")
             _raise_open_file_limit()
-            if dry_run() or not os.path.isfile(assembly + ".amb"):
-                comm("Indexing the assembly")
-                run(fill_command(BWA_INDEX, assembly=assembly), env=env, tool="bwa index")
-                shutil.rmtree(reads_out, ignore_errors=True)
-                ensure_dir(reads_out)
-                comm(
-                    "Aligning all reads to the assembly and splitting them into one "
-                    "fastq file per bin"
-                )
-                if args.nanopore:
-                    run(
-                        [
-                            "bash",
-                            "-c",
-                            fill_command(
-                                MINIMAP2_FILTER,
-                                threads=args.threads,
-                                assembly=assembly,
-                                nanopore=args.nanopore,
-                                bins=original_bins,
-                                reads_out=reads_out,
-                            ),
-                        ],
-                        env=env,
-                        tool="minimap2 | filter_nanopore_reads_for_bin_reassembly",
-                    )
+            # Decided on the stage marker alone. An existing bwa index used to skip indexing and
+            # read splitting, but `bwa index` writes its .amb early and an interrupted `bwa mem`
+            # leaves it, so a --resume reassembled every bin from the truncated read sets that
+            # the killed filter left. The reassemblies are cleared too: they were made from those.
+            if not dry_run():
+                for item in (reads_out, os.path.join(out, "reassemblies"), reassembled):
+                    shutil.rmtree(item, ignore_errors=True)
+            comm("Indexing the assembly")
+            run(fill_command(BWA_INDEX, assembly=assembly), env=env, tool="bwa index")
+            ensure_dir(reads_out)
+            comm(
+                "Aligning all reads to the assembly and splitting them into one fastq file per bin"
+            )
+            if args.nanopore:
                 run(
                     [
                         "bash",
                         "-c",
                         fill_command(
-                            BWA_MEM_FILTER,
+                            MINIMAP2_FILTER,
                             threads=args.threads,
                             assembly=assembly,
-                            r1=args.reads_1,
-                            r2=args.reads_2,
+                            nanopore=args.nanopore,
                             bins=original_bins,
                             reads_out=reads_out,
-                            strict=args.strict,
-                            permissive=args.permissive,
                         ),
                     ],
                     env=env,
-                    tool="bwa mem | filter_reads_for_bin_reassembly",
+                    tool="minimap2 | filter_nanopore_reads_for_bin_reassembly",
                 )
-            else:
-                comm(
-                    "WARNING: the assembly was already indexed. Skipping indexing and read "
-                    "splitting and going straight to assembly. To redo them, re-run "
-                    "with a new or empty output folder."
-                )
+            run(
+                [
+                    "bash",
+                    "-c",
+                    fill_command(
+                        BWA_MEM_FILTER,
+                        threads=args.threads,
+                        assembly=assembly,
+                        r1=args.reads_1,
+                        r2=args.reads_2,
+                        bins=original_bins,
+                        reads_out=reads_out,
+                        strict=args.strict,
+                        permissive=args.permissive,
+                    ),
+                ],
+                env=env,
+                tool="bwa mem | filter_reads_for_bin_reassembly",
+            )
             if not dry_run():
                 _cap_recruited_reads(args, reads_out, original_bins)
             ckpt.done("recruit_reads")
         else:
             comm("skipping read recruitment (already done; --resume)")
 
-        reassembled = os.path.join(out, "reassembled_bins")
-        if ckpt.todo("reassemble"):
+        if ckpt.todo("reassemble", params=params["reassemble"]):
             announcement("REASSEMBLING BINS WITH SPADES")
             ensure_dir(os.path.join(out, "reassemblies"))
             to_assemble = sorted(f for f in listdir(reads_out) if f.endswith("_1.fastq"))
@@ -939,7 +1023,7 @@ def main(argv: List[str]) -> int:
         else:
             comm("skipping bin reassembly (already done; --resume)")
 
-        if args.run_checkm and ckpt.todo("checkm"):
+        if args.run_checkm and ckpt.todo("checkm", params=params["checkm"]):
             # Bins scored by earlier runs (the original bins, after bin_refinement scored them) are
             # reused from the shared score cache, unless --no-score-cache.
             shared_scores = open_score_cache(args, settings, "checkm2", env=checkm2_env)

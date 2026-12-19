@@ -1,3 +1,63 @@
+MetaWrap2 v=2.1.12
+	No flag default moves. A module that exits 0 with a missing or empty declared output is now
+		recorded as failed, and the blobplot's coverage column now counts supplementary alignments.
+	Fixed - a run that reports success has to have left a usable result
+		Each module declares the files it must leave behind; one missing or empty, or a table with only
+			a header, fails the run with the file named, and --resume reruns the step. Modules that can
+			legitimately find nothing declare which outputs may be empty.
+	Fixed - the samtools sort buffer is capped at 2 GB per thread; 2.1.11 left it uncapped at a
+		quarter of the memory budget. coverage and quant_bins run under --dry-run.
+	Fixed - resume and re-run integrity (external review of 2.1.11)
+		binning, bin_refinement and reassemble_bins record each stage's options, so --resume with
+			changed thresholds re-runs what they affect. ALL_READS and GROUP_ files are written
+			atomically and rebuilt when their samples change. binning --force no longer mixes old bins
+			into new sets. reassemble_bins accepts .fa/.fna/.fas bins and no longer resumes from
+			truncated read sets. Single-end sheets are refused before read_qc.
+	Fixed - a binner that finds no bins leaves an empty set and the others continue, including
+		MaxBin2 stopping on too few marker genes (GitHub issue 15). bin_refinement leaves out a set
+			with no bin between 50 kb and 20 Mb instead of stopping the run.
+	Fixed - strains aligned no sample in 2.1.11 (KeyError: 'sort_mem'), and strains --aligner bwa
+		found no bwa in its env.
+	Fixed - amr, viruses and strains fail when their tool fails on every input; pathways -G
+		matches the catalogue chain; --prefix envs are used everywhere (issue 11).
+	Fixed - results: sylph abundance divided by genome length in quantify_function and pathways -a;
+		KEGG comma precedence inside parentheses; phylogeny --fast support and -d tree names; the
+			MAG table joins per bin set and reads reassembled bins; GUNC could-not-assess is blank;
+			diff_abundance reports every contrast and labels ln fold change.
+	Fixed - install-env builds a module's default optional envs; install-db completion markers;
+		quickstart small/full install the default databases; [settings] booleans parsed strictly;
+			the never-applied [modules.X] overrides are removed from the docs.
+	New - binning estimates its peak memory before it starts and stops when it cannot fit
+		The peak comes from SemiBin2, which below five samples builds a contig-by-contig matrix per
+			sample: 361 of 366 GB on one deep sample. --skip-memory-check overrides it.
+	New - COMEBin's epoch reached, schedule, early stop, seed and device are recorded per run;
+		--comebin-seed sets the seed.
+	New - assembly --long-read-assembler metamdbg or myloasm, beside metaFlye, the default; and a
+		complete_circular column in bin_refinement for single circular near-complete contigs.
+	New - eukaryotes, opt-in: Tiara domain calls, EukCC quality and optional MetaEuk gene calls for
+		eukaryotic bins, leaving prokaryotic bins and their CheckM2 scores unchanged.
+	Checks - a Module smoke workflow runs every module on the tiny dataset with real tools; the
+		test stack is pinned to pytest 9; dev/release.sh creates the GitHub Release.
+	Fixed - the reassembly read filters complement every IUPAC code
+		filter_reads_for_bin_reassembly and its long-read counterpart complemented only ACGTacgtNn, so an
+			ambiguity code such as R on a reverse-strand record was written back uncomplemented. They and
+			sam_to_fastq now share one table in metawrap2.sam covering every IUPAC code in both cases.
+			Output on reads with only ACGTN is byte-identical: all 17 output files of the three converters
+			hashed the same before and after on 80,641 bwa mem records, and again with half of them
+			lower-cased.
+	Changed - blobplot coverage counts supplementary alignments
+		gc_cov_annotate excluded FLAG 0x800 and samtools depth -G 1796, which builds the depth table,
+			does not. Both now exclude the same set, so a contig's blobplot coverage is its depth rows
+			summed and divided by its length. On simulated reads aligned to 36 contigs, excluding
+			supplementary records put the blobplot a median 0.27% and at most 2.6% below the depth sum
+			(0.8% of records supplementary), and 0.67% and 2.8% with 2% of reads made chimeric. Counting
+			them, the two agree on every contig.
+	Documentation - correction to 2.1.11's notes on the runner-options fixture
+		They said pytest 8 records the instance-dictionary value for a method patched on an instance
+			and deletes it on undo. On pytest 7.4.4, 8.4.2 and 9.1.1 monkeypatch records the bound method
+			and undo sets it back without error, even after the instance dictionary was cleared. The
+			fixture change stands and CI passed on the released commit; the cause of the earlier CI
+			failure is not established.
 MetaWrap2 v=2.1.11
 	assembly --filter-reads has never worked, and three separate defects each stopped it: the command
 		built for mw2norm held a flag and its value in one shell word, the vendored Rust source was in no

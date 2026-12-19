@@ -28,6 +28,7 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import TYPE_CHECKING, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
+from . import sam as _sam
 from .io.seqio import iter_fasta
 from .utils import FLAG_YES, flag_text, parse_flag
 
@@ -577,11 +578,10 @@ def host_link_row(link: HostLink) -> Dict[str, str]:
     }
 
 
-_COMPLEMENT = str.maketrans("ACGTacgtNn", "TGCAtgcaNn")
-
-
 def _reverse_complement(sequence: str) -> str:
-    return sequence.translate(_COMPLEMENT)[::-1]
+    # The project's one complement table, so an IUPAC code in a spacer or contig is complemented
+    # here as it is by the read converters, rather than passed through unchanged.
+    return _sam.reverse_complement(sequence)
 
 
 # ── vOTU clustering ──────────────────────────────────────────────────────────────────────────

@@ -28,6 +28,10 @@ module needs (550 MB to ~300 GB each). It downloads databases only when asked:
 - `--databases full`: the full databases.
 - Or answer the prompt when running interactively.
 
+Either choice installs the databases a default run of the installed modules reads. Databases that
+only an opt-in flag reads, such as GTDB-Tk's (`classify_bins --gtdbtk`, about 110 GB) and eggNOG's
+(`annotate --eggnog`), are installed separately with `metawrap2 install-db <name>`.
+
 For a reproducible install, add `--from-lock` (see [Lockfiles](#lockfiles)).
 
 `--binning-only` installs the six modules genome recovery needs. `--skip-envs` builds no
@@ -60,6 +64,10 @@ metawrap2 install-env --all -t 4      # every environment, 4 at a time
 - Name the environment (`bins`) or any module in it (`binning`, `coverage`). `--all` builds every
   environment once, opt-in ones included; `quickstart` builds the eleven defaults plus
   `metawrap2-learned`.
+- A module name also builds the separate environments its default run uses: `metawrap2-checkm2`
+  for `bin_refinement` and `reassemble_bins`, `metawrap2-norm` for `assembly`, `filter_reads`,
+  `coverage` and `binning`, and `metawrap2-learned` for `binning`. An environment name (`reads`,
+  `bins`) builds that environment only.
 - `-t` sets how many build at once. Each writes its solver output to a log file, printed on failure.
 - Existing environments are kept unless you pass `--force`, so a re-run after an interruption
   builds only what is missing.
@@ -92,6 +100,7 @@ The default environments:
 | `metawrap2-rgi` | Pins older dependencies than AMRFinderPlus | `amr --rgi` |
 | `metawrap2-tracs` | Pins an older scientific-Python stack than inStrain | `strains --backend tracs` |
 | `metawrap2-eggnog` | eggNOG-mapper needs Python below 3.12 | `annotate --eggnog` |
+| `metawrap2-longasm` | Keeps the reads environment and its lockfile unchanged | `assembly --long-read-assembler metamdbg` / `myloasm` |
 | `metawrap2-benchmark-amber` | Benchmark only; pins matplotlib below 3.9 | `benchmark score` |
 
 ```bash
@@ -166,6 +175,10 @@ rather than `-n <name>`, because a name resolves only against the active conda r
 requirement is that the last component of the path is the environment's name, so
 `.../metawrap2-reads` and not `.../reads` or `.../mw2_reads`. `metawrap2 doctor reads` prints the
 prefix it found, which is the quickest way to confirm the path is the one that will be used.
+
+Every MetaWrap2 call enters such an environment with `-p <prefix>` when it is outside the active
+conda root: module tools, the depth stage, BAM header reads, the provenance package list and the
+downloaders `install-db` runs. The same applies when no conda root is active, as in a batch job.
 
 ## Databases
 

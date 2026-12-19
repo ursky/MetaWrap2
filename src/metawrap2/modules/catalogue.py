@@ -707,8 +707,9 @@ def main(argv: List[str]) -> int:
             _quantify(args, settings, ffn, _parse_quantify(args.quantify))
         else:
             comm(
-                "annotate the catalogue once (`metawrap2 annotate -a %s` or --kofam on the .faa); "
-                "--quantify sample=reads maps reads against it for gene abundance" % ffn
+                "annotate the catalogue once (`metawrap2 annotate -a %s --kofam`) for the KO "
+                "table `pathways -G` reads; --quantify sample=reads maps reads against it for "
+                "gene abundance" % ffn
             )
         announcement("CATALOGUE PIPELINE SUCCESSFULLY FINISHED!!!")
     finally:

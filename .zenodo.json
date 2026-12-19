@@ -1,0 +1,26 @@
+{
+  "title": "MetaWrap2",
+  "description": "A benchmarked pipeline for genome-resolved metagenomics, from reads to MAGs and their functions.",
+  "upload_type": "software",
+  "creators": [
+    {
+      "name": "Uritskiy, Gherman"
+    },
+    {
+      "name": "Schatz, Michael",
+      "affiliation": "Johns Hopkins University"
+    }
+  ],
+  "license": "MIT",
+  "keywords": [
+    "metagenomics",
+    "bioinformatics",
+    "pipeline",
+    "metagenome-assembled genomes",
+    "MAG",
+    "binning",
+    "bin refinement",
+    "metagenomic assembly",
+    "functional annotation"
+  ]
+}

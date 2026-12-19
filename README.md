@@ -71,96 +71,45 @@ on the catalogue, the bins or the assemblies.
 
 Six datasets throughout: one deeply sequenced gut sample (Hadza), a three-sample faecal-transplant
 series, CAMI3 toy and the three CAMI2 cohorts. A clean MAG is ≥70% complete, ≤10% contaminated and
-passes GUNC; the near-complete tier is ≥90% / ≤5%. Methods, tables, AMBER F1 scores, results on each
-pipeline's own assemblies and the caveats are in [docs/benchmarks.md](docs/benchmarks.md). Each
-figure below is written by the script of the same name in
-[tools/readme_figures/](tools/readme_figures).
+passes GUNC; the near-complete tier is ≥90% / ≤5%. Methods, tables and the caveats that go with
+each number are in [docs/benchmarks.md](docs/benchmarks.md).
 
 ### End-to-end pipelines
 
 ![Clean MAGs, AMBER bins and cost per end-to-end pipeline](docs/figures/figure_2.png)
 
-MetaWrap2 2.1.8, MetaWrap1, VEBA 2.5.3, nf-core/mag 5.5.0, Aviary 0.14.0 and metagenome-ATLAS
-19.0.1, from reads to a final bin set. Every arm assembled the same reads with MEGAHIT as one
-co-assembly and otherwise ran at its own defaults, and every output bin set was rescored per bin.
-MetaWrap2 takes four rows, the `deep` and `default` binner sets with and without
-`assembly --filter-reads` in front of the assembler, all four consolidated with the refiner of
-2.1.8.
-
-On the two real datasets the best MetaWrap2 arm recovers 244 and 127 clean MAGs against the best
-competitor's 236 and 105: `deep` on the Hadza sample, `deep` with the filter on the transplant
-series. The filter costs `deep` 9 clean MAGs on the Hadza sample while adding 17 near-complete
-ones, so it is not recommended there. On the four CAMI cohorts every MetaWrap2 arm returns more
-AMBER bins than every competing pipeline, and the best arm of each cohort returns 108, 92, 102 and
-83 against 90, 70, 69 and 52. The filtered `deep` row trained its learned binners on a GPU on those
-four cohorts where the unfiltered `deep` row trained on a CPU, so the gap between the two rows in c
-to f is the filter and the training together.
-
-g and h draw three scopes, because no MetaWrap2 row here is a whole pipeline. The two unfiltered
-rows are the consolidation step alone, 0.3 to 2.0 wall-clock hours and 8 to 43 CPU-hours, the read
-QC and the assembly being shared with every arm and reused. The two filtered rows cover the filter,
-the co-assembly, the binning and the consolidation of one run on the four simulated cohorts, 5.4 to
-13.5 wall-clock hours and 90 to 161 CPU-hours. The competitor rows are whole pipelines at 96 to
-2,135 CPU-hours. Rows of different scope are not comparable with each other. Clean MAGs on all six
-datasets, bins failing GUNC, cost per stage and the capability matrix are in
-[Benchmarks](docs/benchmarks.md#3-end-to-end-pipelines).
+Given the same reads, MetaWrap2's `deep` arm recovers more clean MAGs than the best of five other
+end-to-end pipelines on four of the six datasets, ties on CAMI2 oral and is one short of
+MetaWrap1 on the Hadza sample, 235 against 236
+([Benchmarks](docs/benchmarks.md#against-five-other-end-to-end-pipelines)).
 
 ### Consolidators
 
 ![Clean MAGs, distinct genomes and cost per consolidator](docs/figures/figure_3.png)
 
-Six consolidators given the same metaBAT2, SemiBin2 and COMEBin bin sets of one `deep` run, so the
-consolidator is the only variable: the refiner, MetaWrap1 1.3.0's consolidation method, Binette,
-MAGScoT, UniteM and DAS Tool. a draws the method and is a schematic. Against the CAMI gold
-standard the refiner of 2.1.8 recovers the most distinct genomes on all four cohorts at the
-high-quality tier, 317, 204, 322 and 274. At the near-complete tier it leads on three, 254, 183 and
-284, and Binette's 228 edges it by one on CAMI2 skin.
-
-The refiner has no run over these fixed bin sets on the two real datasets and none that was timed,
-so it reads as a labelled blank in b, c, h and i. The runs that exist for it read a different
-substrate and report one quality tier, and a count or a cost from another substrate may not stand
-in for one of these; the cost of the same step on its own end-to-end runs is in g and h of the
-figure above. Of the rows h and i draw, Binette, MAGScoT, UniteM and DAS Tool take 0.06 to 0.87
-wall-clock hours and MetaWrap1 3.63 to 11.84. The refiner emits 1.4 to 3.6 bins per near-complete
-genome, so run `dereplicate` after it on a cohort ([Benchmarks](docs/benchmarks.md#consolidators),
-[the refiner](docs/benchmarks.md#the-refiner)).
+Given the same metaBAT2, SemiBin2 and COMEBin bin sets, MetaWrap2's consolidator returns 263 clean
+MAGs on the Hadza sample against 260 for Binette, 243 for UniteM, 240 for MAGScoT, 230 for
+MetaWrap1 and 180 for DAS Tool
+([Benchmarks](docs/benchmarks.md#consolidators-given-identical-bin-sets)).
 
 ### Co-assembly grouping
 
 ![Clean MAGs at matched group count and matched memory, and the cost of deciding the groups](docs/figures/figure_4.png)
 
-`group_samples` against MAGNETO and Bin Chicken on 50 gut metagenomes and 36 water samples. b and c
-hold the number of co-assemblies fixed, d and e hold peak assembly memory fixed. Four runs of one
-partition returned 127 to 131 genomes, so a margin of four or fewer is run-to-run spread, drawn as
-the band around the MetaWrap2 series. Above 2 groups MetaWrap2 recovers 10, 27 and 13 more clean MAGs
-than MAGNETO on the gut cohort and 12, 30 and 41 more on the water cohort; at 2 groups the two tie.
-In d and e a filled blue point is the shipped grouper and an open one another configuration of it,
-and below 25.3 GB on the water cohort only memory-capped MetaWrap2 arms ran, which the panel marks.
-
-Deciding the groups costs 0.46 and 0.87 CPU-hours at 0.89 and 2.25 GB against MAGNETO's 2.15 and
-4.43 CPU-hours at 13.50 and 13.64 GB and Bin Chicken's 5.00 and 7.75 CPU-hours at 59.51 and 41.62
-GB. On a designed 20-sample cohort it is 0.83 CPU-hours at 0.94 GB against MAGNETO's 2.58 and 19.00
-GB. Each cell is one execution timed and measured together. Memory is the running maximum of the
-anonymous memory of the whole process tree, from cgroup `memory.stat`, because `time -v` MaxRSS
-counts only reaped children and reads 41 to 57 times low on simka, and cgroup `memory.peak` charges
-the page cache and gave two readings 2.7 times apart for one command
-([Benchmarks](docs/benchmarks.md#4-co-assembly-grouping-for-cohorts)).
+On 50 human gut metagenomes, `group_samples` recovers 4, 10, 27 and 13 more dereplicated clean
+MAGs than MAGNETO at 2, 4, 8 and 16 co-assemblies, and decides the groups in 0.47 to 0.53
+CPU-hours at 0.89 GB against MAGNETO's 2.15 CPU-hours at 13.50 GB
+([Benchmarks](docs/benchmarks.md#choosing-which-samples-to-co-assemble)).
 
 ### Read filtering before assembly
 
 ![Genomes recovered and cost with and without the k-mer read filter](docs/figures/figure_5.png)
 
-`assembly --filter-reads`, the k-mer read filter, against khmer's `normalize-by-median`, bbnorm,
-every read, and a random subsample drawn to the filter's own read count. The flag is off by
-default, and the arm drawn here is the filter at the operating point it runs with no flags. It
-removes 59% to 80% of read pairs and still matches or exceeds the all-reads control on five of the
-six datasets, falling two genomes short on CAMI2 oral; the random subsample of the same size
-recovers fewer on every dataset, 100 against 198 on the Hadza sample and 23 against 47 on CAMI2
-skin. Assembly peak memory falls from 39.6 to 78.9 GB down to 9.0 to 25.3 GB and assembly wall clock
-from 2.4 to 6.1 hours down to 1.2 to 4.3, while the filtering step itself costs 2.2 to 6.2
-wall-clock hours and 4.0 to 8.8 CPU-hours. The memory column is the peak resident set size of the
-MEGAHIT run, which is the instrument every row of it shares
-([Benchmarks](docs/benchmarks.md#read-normalization-before-co-assembly)).
+`filter_reads`, which `run` and `cohort` apply to each group's assembly by default, lowers
+assembly peak memory by 54% to 81% across the six datasets while changing yield little: 198
+against 180 clean MAGs on the Hadza sample, 90 against 79 on the faecal-transplant series, and -4
+to +2 high-quality genomes against the truth on the simulated cohorts
+([Benchmarks](docs/benchmarks.md#filtering-reads-before-assembly)).
 
 ## Modules
 
@@ -183,7 +132,7 @@ MEGAHIT run, which is the instrument every row of it shares
 | | `blobology` | GC-versus-abundance plots of contigs and bins |
 | Function | `annotate` | Gene calling on bins or a whole assembly, with KEGG orthologs, Pfam domains, CAZymes, eggNOG orthology and biosynthetic gene clusters |
 | | `pathways` | KEGG module completeness and the functional hierarchy, per genome and per sample, with Krona charts |
-| | `quantify_function` | Gene and pathway abundance per sample |
+| | `quantify_function` | KO and pathway abundance per sample, from the genomes' annotation and abundance |
 | | `catalogue` | A non-redundant gene catalogue across samples, annotated once and quantified by read mapping |
 | | `amr` | Resistance and virulence genes with their genomic context and an evidence level (AMRFinderPlus and/or RGI) |
 | | `diff_abundance` | Features that differ between sample groups, tested compositionally (ANCOM-BC) |
@@ -228,7 +177,7 @@ Measured memory per step, GPU memory per binner and the full database table are 
 - [Modules](docs/modules.md): every module's options
 - [Benchmarks](docs/benchmarks.md): every measurement behind the defaults
 - [Coming from MetaWrap1](docs/metawrap1.md): changed defaults and how to restore each, file renames
-- [Release notes](releases/index.md): the current release is [2.1.11](releases/2.1.11.md)
+- [Release notes](releases/index.md): the current release is [2.1.12](releases/2.1.12.md)
 
 ## Help and contributing
 

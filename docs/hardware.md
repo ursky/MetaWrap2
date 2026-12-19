@@ -12,15 +12,19 @@ Peak RAM per step on the three CAMI2 skin samples (`--preset default`):
 |:---|---:|:---|
 | `read_qc` | 1.3 GB | streaming, so read volume barely matters |
 | `assembly` (MEGAHIT) | 4.1-5.5 GB | the k-mer graph |
-| `binning` (metaBAT2 + SemiBin2) | 18.4-21.7 GB | depth tables and the learned binner's model |
+| `binning` (metaBAT2 + SemiBin2) | 18.4-21.7 GB | SemiBin2's per-sample contig-by-contig matrices, below five samples |
 | `bin_refinement` (CheckM2 + GUNC) | 34.0-34.1 GB | the two reference databases |
 
-**Size the binning step by per-sample depth, not by the number of samples.** The 18.4-21.7 GB
-above is three shallow samples. The same step at `--preset default` peaked at **365.6 GB** on one
-deeply sequenced sample, 286.9 million read pairs, against **24-26 GB** on cohorts of 10 to 20
-samples: about fourteen times more memory for one sample than for twenty, in the opposite direction
-to the obvious intuition. The learned binner holds a model over the sample's own coverage profile,
-so a deep single sample is the expensive case and a wide shallow cohort is not.
+**Size the binning step by contig count, and expect the most memory below five samples.** The
+18.4-21.7 GB above is three shallow samples. The same step at `--preset default` peaked at
+**365.6 GB** on one deeply sequenced sample, against **24-26 GB** on cohorts of 10 to 20 samples.
+The cause is SemiBin2. With fewer than five samples it builds a dense contig-by-contig matrix for
+each sample, so its memory grows with the square of the number of contigs rather than with read
+depth: 311,234 contigs of at least 1 kb on that one sample predict one 361 GiB matrix, and 92,227
+contigs on a three-sample series predict three of 32 GiB, against measured peaks of 366 and 97 GB.
+With five or more samples SemiBin2 takes a different path and does not build these matrices.
+`binning` estimates this before it starts and stops when it cannot fit, naming a minimum contig
+length that would; raising `-l` is the practical remedy.
 
 These settings affect memory more than the sample does:
 
@@ -102,7 +106,7 @@ Use `--device cuda` for a co-assembly of this size, or metaBAT2 alone if no GPU 
 the most from a GPU: on one deeply sequenced sample it trained at about 0.95 hours per epoch on CPU
 against 102.5 s per epoch on one GPU, about 33x, and its 200-epoch GPU run took 5.69 hours of
 training, 6.60 hours end to end, peaking at 4.7 GB in that run
-([Benchmarks](benchmarks.md#3-end-to-end-pipelines)). **It does finish on CPU**, and 200 is a
+([Benchmarks](benchmarks.md#which-preset-to-run)). **It does finish on CPU**, and 200 is a
 ceiling its own stopping rule need not reach: a 10-sample CAMI2 cohort finished training at epoch
 107, delivered 179 bins and cost 1,791 CPU-hours over 25.3 wall-hours. Budget for that, not for a
 cheaper partial run: metaBAT2 and MaxBin2 together took 7.1 CPU-hours on a comparable arm, so this
@@ -118,4 +122,4 @@ time and, for a GPU step, `peak_gpu_memory_bytes`.
 
 `bin_refinement` scores its hybrid bin sets with CheckM2 several at a time when memory allows
 (`--checkm-jobs`): about 24 GB per CheckM2 call, or with `--checkm1` 16 GB per call on CheckM1's
-reduced tree and 40 GB with `--full-tree`. Timings are in [Benchmarks](benchmarks.md#26-refinement-speed).
+reduced tree and 40 GB with `--full-tree`. Timings are in [Benchmarks](benchmarks.md#consolidators-given-identical-bin-sets).

@@ -422,7 +422,7 @@ def score_one(
         # columns. Genomes GUNC could not assess get empty cells.
         if not dry_run():
             annotated = _gunc.annotate_stats(stats, verdicts)
-            chimeric = sorted(genome for genome, v in verdicts.items() if not v.passed)
+            chimeric = _gunc.chimeric(verdicts)
             comm("GUNC scored %d genome(s) in %s; %d annotated" % (len(verdicts), name, annotated))
             if chimeric:
                 warning(

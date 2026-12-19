@@ -74,7 +74,7 @@ from ..constants import BIN_EXTENSION, STATS_SUFFIX, refined_bins_dirname
 from ..io import reads as _reads
 from ..logfilter import duration as _duration
 from ..logging import announcement, comm, error, warning
-from ..manifest import COMPLETED, FAILED, INTERRUPTED, MANIFEST_NAME, Manifest
+from ..manifest import COMPLETED, FAILED, INTERRUPTED, MANIFEST_NAME, Manifest, _key_difference
 from ..modules import _common
 from ..modules import binning as _binning
 from ..modules import coverage as _coverage
@@ -874,6 +874,13 @@ def step_device(step: Step) -> Optional[str]:
     if not LEARNED_BINNERS.intersection(selected_binners(step.argv)):
         return None
     device = _option_value(step.argv, "--device")
+    if device is not None:
+        # In the module's own spelling, so `--device gpu` or `CUDA` is given a card as `cuda` is.
+        # A value it refuses is left for the module to report.
+        try:
+            device = _binning.device_name(device)
+        except argparse.ArgumentTypeError:
+            return None
     if device is None:
         named = any("--" + b in step.argv for b in _binning.BINNERS)
         preset = _binning.resolve_preset(_option_value(step.argv, "--preset"))
@@ -1039,6 +1046,48 @@ def coassembly_is_paired(layout: Layout, study: Study) -> bool:
     ran_read_qc = "read_qc" in study.steps
     per_sample = [clean_reads_for(layout, study, s, ran_read_qc) for s in study.samples]
     return all(len(reads) > 1 for reads in per_sample)
+
+
+#: The steps whose module reads a short-read pair and refuses anything else: `assembly` needs both
+#: mates, and `reassemble_bins` requires -1 and -2.
+PAIRED_ONLY_STEPS = ("assembly", "reassemble_bins")
+
+
+def unpaired_samples_problem(study: Study) -> Optional[str]:
+    """Why this study cannot run its assembly or reassembly steps, or None if it can.
+
+    A single-end sample, and an interleaved one when read_qc (which splits it into two mates) is
+    not in the steps, reach those modules as one read file. Both refuse that, so the plan would
+    fail at the assembly step after hours of read_qc, and on every --resume after. The
+    co-assembly also dropped every paired sample's R2 to match. Refused here instead, before
+    anything runs.
+    """
+    wanted = [step for step in PAIRED_ONLY_STEPS if step in study.steps]
+    if not wanted:
+        return None
+    ran_read_qc = "read_qc" in study.steps
+    single = [s.name for s in study.samples if s.layout == "single"]
+    interleaved = [s.name for s in study.samples if s.layout == "interleaved" and not ran_read_qc]
+    if not single and not interleaved:
+        return None
+    lines = [
+        "the %s step%s need%s paired-end reads (a forward and a reverse file per sample), and "
+        "this study has:"
+        % (" and ".join(wanted), "s" if len(wanted) > 1 else "", "" if len(wanted) > 1 else "s")
+    ]
+    if single:
+        lines.append(
+            "  single-end sample(s): %s. MetaWrap2 assembles and reassembles paired reads only."
+            % ", ".join(single[:10])
+        )
+    if interleaved:
+        lines.append(
+            "  interleaved sample(s) with read_qc not in the steps: %s. read_qc splits an "
+            "interleaved file into two mates; add read_qc to the steps, or split the file and "
+            "give r1 and r2 in the sheet." % ", ".join(interleaved[:10])
+        )
+    lines.append("Nothing was run. Remove those samples from the sheet or give them as pairs.")
+    return "\n".join(lines)
 
 
 def plan_steps(study: Study, layout: Layout) -> List[Step]:
@@ -1601,7 +1650,25 @@ class StepState:
     def rerun_reason(self, step: Step) -> str:
         """Return why a step is re-run despite --resume, for a message."""
         _ok, reason = self.manifest.can_skip(step.name, whole_file=self.strict, key=step.resume_key)
+        changed = self._changed_since_last_attempt(step)
+        if changed and changed not in reason:
+            reason = "%s, and %s" % (reason, changed)
         return reason
+
+    def _changed_since_last_attempt(self, step: Step) -> Optional[str]:
+        """Why the last attempt of an unfinished *step* worked on something else, or None.
+
+        Its options (the resume key) or its inputs differ from the ones recorded when it started.
+        """
+        record = self.manifest.step(step.name)
+        if record is None or record.status == COMPLETED:
+            return None
+        recorded_key = record.resume_key
+        if recorded_key is not None and recorded_key != step.resume_key:
+            return "it ran with different options (%s)" % _key_difference(
+                recorded_key, step.resume_key
+            )
+        return record.inputs_unchanged(whole_file=self.strict)
 
     def redo_from_scratch(self, step: Step) -> bool:
         """Whether a re-run of *step* must discard the stages its last attempt finished.
@@ -1610,11 +1677,19 @@ class StepState:
         its inputs, its outputs or its options changed. The step's own stage markers then describe
         work done on something else, so the child is given ``--force`` instead of ``--resume``.
 
-        False when the step never ran or its last attempt failed or was interrupted: there the
-        markers are the point of ``--resume``, and the child continues at the stage it stopped on.
+        Also True when the last attempt failed or was interrupted but ran with other options or
+        on other inputs. Giving that one ``--resume`` let the child reuse the stages it had
+        finished under the old options (a binning step's metaBAT2 bins at the old ``-l``, beside
+        new SemiBin2 bins), and the manifest then recorded the mixture under the new options.
+
+        False when the step never ran, or its last attempt failed or was interrupted with the same
+        options and inputs: there the markers are the point of ``--resume``, and the child
+        continues at the stage it stopped on.
         """
         record = self.manifest.step(step.name)
-        return record is not None and record.status == COMPLETED
+        if record is None:
+            return False
+        return record.status == COMPLETED or self._changed_since_last_attempt(step) is not None
 
     def start(
         self,
@@ -1807,21 +1882,7 @@ def concatenate_for_coassembly(layout: Layout, study: Study, dry_run: bool) -> N
         )
 
     for dest, sources in groups:
-        if dry_run:
-            comm("(dry run) would concatenate %d file(s) into %s" % (len(sources), dest))
-            continue
-        if _is_current(dest, sources):
-            comm("%s is already up to date" % dest)
-            continue
-        comm("concatenating %d file(s) into %s" % (len(sources), dest))
-        os.makedirs(os.path.dirname(dest), exist_ok=True)
-        with open(dest, "wb") as out:
-            for src in sources:
-                with open(src, "rb") as fh:
-                    # copyfileobj streams, so the reads are not held in memory
-                    import shutil
-
-                    shutil.copyfileobj(fh, out, length=1024 * 1024)
+        _concatenate(dest, sources, dry_run)
 
 
 def concatenate_for_groups(layout: Layout, study: Study, dry_run: bool) -> None:
@@ -1838,31 +1899,86 @@ def concatenate_for_groups(layout: Layout, study: Study, dry_run: bool) -> None:
         per_sample = [clean_reads_for(layout, study, s, ran_read_qc) for s in members]
         pair = layout.group_pair(group)
         for index in range(1 if any(len(r) == 1 for r in per_sample) else 2):
-            dest = pair[index]
             sources = [reads[index] for reads in per_sample if index < len(reads)]
-            if dry_run:
-                comm("(dry run) would concatenate %d file(s) into %s" % (len(sources), dest))
-                continue
-            if _is_current(dest, sources):
-                comm("%s is already up to date" % dest)
-                continue
-            comm("concatenating %d file(s) into %s" % (len(sources), dest))
-            os.makedirs(os.path.dirname(dest), exist_ok=True)
-            with open(dest, "wb") as out:
-                for src in sources:
-                    with open(src, "rb") as fh:
-                        # copyfileobj streams, so the reads are not held in memory
-                        import shutil
+            _concatenate(pair[index], sources, dry_run)
 
-                        shutil.copyfileobj(fh, out, length=1024 * 1024)
+
+#: Suffix of the record kept beside each concatenated read file, naming what went into it.
+SOURCES_SUFFIX = ".sources.json"
+
+
+def sources_record_path(dest: str) -> str:
+    """Where the record of *dest*'s sources is kept: a hidden file beside it."""
+    return os.path.join(os.path.dirname(dest), "." + os.path.basename(dest) + SOURCES_SUFFIX)
+
+
+def describe_sources(sources: Sequence[str]) -> List[Dict[str, Any]]:
+    """Each source in order, with the size and modification time of the file it resolves to."""
+    described: List[Dict[str, Any]] = []
+    for source in sources:
+        entry: Dict[str, Any] = {"path": os.path.abspath(source)}
+        try:
+            info = os.stat(source)
+        except OSError:
+            entry["missing"] = True
+        else:
+            entry["size"] = info.st_size
+            entry["mtime_ns"] = info.st_mtime_ns
+        described.append(entry)
+    return described
+
+
+def _concatenate(dest: str, sources: List[str], dry_run: bool) -> None:
+    """Concatenate *sources* into *dest*, unless *dest* already holds exactly those sources.
+
+    Written to a temporary name and renamed into place, so a run stopped part-way leaves no
+    truncated *dest* for a ``--resume`` to take as finished. The sources (paths, sizes and
+    modification times, in order) are recorded beside *dest* after the rename; a resume rebuilds
+    *dest* whenever they differ, which is what happens when a regroup or an edited sheet changes
+    the samples behind a ``GROUP_<label>`` or ``ALL_READS`` file.
+    """
+    if dry_run:
+        comm("(dry run) would concatenate %d file(s) into %s" % (len(sources), dest))
+        return
+    if _is_current(dest, sources):
+        comm("%s is already up to date" % dest)
+        return
+    comm("concatenating %d file(s) into %s" % (len(sources), dest))
+    os.makedirs(os.path.dirname(dest), exist_ok=True)
+    record = sources_record_path(dest)
+    if os.path.lexists(record):
+        os.remove(record)
+    temporary = "%s.tmp.%d" % (dest, os.getpid())
+    try:
+        with open(temporary, "wb") as out:
+            for src in sources:
+                with open(src, "rb") as fh:
+                    # copyfileobj streams, so the reads are not held in memory
+                    _shutil.copyfileobj(fh, out, length=1024 * 1024)
+        # Replaces a symlink at *dest* instead of writing through it into the file it points to.
+        os.replace(temporary, dest)
+    finally:
+        if os.path.lexists(temporary):
+            os.remove(temporary)
+    write_text_atomic(record, json.dumps(describe_sources(sources), indent=1) + "\n")
 
 
 def _is_current(dest: str, sources: List[str]) -> bool:
-    """Return True if *dest* exists, is non-empty, and is newer than every source."""
+    """Return True if *dest* exists, is non-empty, and was built from exactly *sources*.
+
+    The sources are compared with the record :func:`_concatenate` wrote beside *dest*. A file with
+    no record (from a version that kept none, or left by a run stopped before the rename) is
+    rebuilt once. Comparing modification times alone took a half-written file as current, and
+    took a file built from other samples as current whenever the new set of sources was older.
+    """
     if not os.path.isfile(dest) or not os.path.getsize(dest):
         return False
-    dest_mtime = os.path.getmtime(dest)
-    return all(os.path.isfile(s) and os.path.getmtime(s) <= dest_mtime for s in sources)
+    try:
+        with open(sources_record_path(dest)) as fh:
+            recorded = json.load(fh)
+    except (OSError, ValueError):
+        return False
+    return bool(recorded == describe_sources(sources)) and all(os.path.isfile(s) for s in sources)
 
 
 class Cancellation:
@@ -3247,6 +3363,9 @@ def main(argv: List[str], prog: str = "metawrap2 run", cohort: bool = False) -> 
         study.steps = tuple(s for s in study.steps if s != "group_samples")
     if not study.steps:
         error("no steps left to run.")
+    unpaired = unpaired_samples_problem(study)
+    if unpaired:
+        error(unpaired)
 
     # metawrap2.cli strips the global --dry-run/--force/--resume and applies them to the shared
     # runner, so accept them from either place: `metawrap2 --dry-run run ...` and

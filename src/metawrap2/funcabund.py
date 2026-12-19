@@ -7,9 +7,13 @@ For gene family *g* in sample *s*, summing over genomes *k*:
 where ``n(g,k)`` is the copy number of *g* in genome *k* and ``abundance(k,s)`` is that genome's
 abundance in that sample.
 
-Coverage-based abundances (CoverM ``relative_abundance``, ``trimmed_mean``) are already proportional
-to cell abundance and must not be divided by genome size. Only read counts (raw counts, salmon
-``NumReads``) need that division. For MAGs, incompleteness cancels in
+``abundance(k,s)`` has to be proportional to the number of cells of genome *k*. Coverage-based
+abundances (CoverM ``relative_abundance``, ``trimmed_mean``, mean depth, salmon's per-bin
+coverage) already are, and must not be divided by genome size. Two kinds of number scale with
+cells times genome length and are divided by it once: read counts (raw counts, salmon
+``NumReads``) and a fraction of the sample's sequence (sylph ``Sequence_abundance``, what
+``quant_bins`` writes by default). Left undivided, a 6 Mb genome counts three times as much as a 2
+Mb genome with the same number of cells. For MAGs, incompleteness cancels in
 ``aligned_bases / MAG_length``, so it biases the gene content term ``n(g,k)``, not the abundance
 term.
 
@@ -20,9 +24,16 @@ unit                               what it is comparable across
 =================================  ==========================================================
 ``relative``                       composition within one sample; compositional, so it needs
                                    CoDA methods and must not go into a raw t-test
-``per_genome_equivalent``          samples, which is what makes it the unit to report; needs
-                                   SingleM's prokaryotic_fraction as the denominator
+``per_genome_equivalent``          samples: mean copies per cell of the annotated genomes,
+                                   ``A(g,s) / sum_k w(k,s)`` over the annotated genomes *k*
 =================================  ==========================================================
+
+``per_genome_equivalent`` divides by the summed cell-proportional abundance of the annotated
+genomes in that sample, so the abundance unit cancels: a percentage table and a fraction table
+give the same value, and so does the same community sequenced twice as deep. A single-copy KO
+that every annotated genome carries is 1.0. It describes the cells of the annotated genomes only;
+SingleM's read fraction does not convert it to the whole community, because a share of reads is
+not a share of cells.
 
 A per-kilobase unit is not offered. It would need a length for each KO or module, and a KO is a
 set of genes of different lengths, so there is no length to divide by. Read counts are made
@@ -36,6 +47,8 @@ unbinned remainder is not a random sample, so a MAG-only profile covers part of 
 from __future__ import annotations
 
 import csv
+import json
+import os
 from collections import defaultdict
 from dataclasses import dataclass
 from enum import Enum
@@ -57,21 +70,184 @@ class Unit(Enum):
 #: What each unit may be compared across. Written into the output beside each value.
 UNIT_COMPARABLE: Mapping[str, str] = {
     Unit.RELATIVE.value: "within one sample only; compositional, needs CoDA methods",
-    Unit.PER_GENOME_EQUIVALENT.value: "across samples",
+    Unit.PER_GENOME_EQUIVALENT.value: (
+        "across samples; mean copies per cell of the annotated genomes in the sample"
+    ),
 }
 
 
 class AbundanceKind(Enum):
-    """Whether an abundance number is coverage-proportional already, or a read count.
+    """Whether an abundance number is per cell already, or scales with genome length too.
 
     Determines whether genome size is divided out. Treating coverage as counts would divide by
-    length twice and under-estimate large genomes.
+    length twice and under-estimate large genomes; treating a sequence fraction as coverage does
+    not divide at all and over-estimates them.
     """
 
-    #: CoverM relative_abundance / trimmed_mean, sylph, any depth-derived figure.
+    #: CoverM relative_abundance / trimmed_mean, salmon's per-bin coverage, mean depth.
     COVERAGE = "coverage"
     #: Raw mapped-read counts, salmon NumReads.
     READ_COUNT = "read_count"
+    #: A share of the sample's sequence: sylph Sequence_abundance, quant_bins' default.
+    SEQUENCE_FRACTION = "sequence_fraction"
+
+
+#: The kinds whose values are divided by genome length.
+LENGTH_SCALED_KINDS = frozenset({AbundanceKind.READ_COUNT, AbundanceKind.SEQUENCE_FRACTION})
+
+#: The kind of number each ``quant_bins --quantifier`` writes in ``bin_abundance_table.tsv``. sylph's
+#: ``Sequence_abundance`` is the share of the sample's sequence a bin accounts for (quant_bins'
+#: SYLPH_ABUNDANCE_COLUMN), which scales with genome length; the other three are coverages.
+QUANTIFIER_KIND: Mapping[str, AbundanceKind] = {
+    "sylph": AbundanceKind.SEQUENCE_FRACTION,
+    "coverm": AbundanceKind.COVERAGE,
+    "salmon": AbundanceKind.COVERAGE,
+    "depth": AbundanceKind.COVERAGE,
+}
+
+
+@dataclass(frozen=True)
+class TableOrigin:
+    """What ``quant_bins`` recorded about the run that wrote an abundance table."""
+
+    quantifier: Optional[str]
+    #: The bin folder it quantified, as recorded (possibly a path on another machine).
+    bins: Optional[str]
+
+
+def table_origin(table_path: str) -> TableOrigin:
+    """The quantifier and bin folder from the ``run_config.json`` beside *table_path*.
+
+    Both are None when there is no record, or the record is not a ``quant_bins`` run.
+    """
+    try:
+        with open(
+            os.path.join(os.path.dirname(os.path.abspath(table_path)), "run_config.json")
+        ) as fh:
+            record = json.load(fh)
+    except (OSError, ValueError):
+        return TableOrigin(None, None)
+    if not isinstance(record, dict) or record.get("module") not in (None, "quant_bins"):
+        return TableOrigin(None, None)
+    parameters = record.get("parameters") or {}
+    quantifier = parameters.get("quantifier")
+    bins = parameters.get("bins")
+    return TableOrigin(
+        quantifier if isinstance(quantifier, str) else None,
+        bins if isinstance(bins, str) else None,
+    )
+
+
+def genome_lengths(bins_dir: str) -> Dict[str, int]:
+    """Genome length in bp per bin, keyed on :func:`metawrap2.constants.bin_label`."""
+    from .constants import bin_label
+    from .io.seqio import fasta_files, iter_fasta
+
+    return {
+        bin_label(os.path.basename(path)): sum(len(sequence) for _h, sequence in iter_fasta(path))
+        for path in fasta_files(bins_dir)
+    }
+
+
+#: The ``--abundance-kind`` value that takes the kind from the quant_bins run that wrote the table.
+AUTO_KIND = "auto"
+
+
+@dataclass(frozen=True)
+class ResolvedKind:
+    """What an abundance table holds, and the genome lengths it needs, for one module run."""
+
+    kind: AbundanceKind
+    #: genome -> length in bp, for a :data:`LENGTH_SCALED_KINDS` table; None otherwise.
+    lengths: Optional[Dict[str, int]]
+    #: Where the kind and the lengths were taken from, for the log.
+    notes: Tuple[str, ...] = ()
+
+
+def resolve_kind(
+    table_path: str,
+    requested: str,
+    genome_lengths_path: Optional[str] = None,
+    bins_dir: Optional[str] = None,
+) -> ResolvedKind:
+    """The kind of *table_path*'s values and, when they scale with length, the genome lengths.
+
+    *requested* is ``--abundance-kind``: :data:`AUTO_KIND` reads the quantifier from the
+    ``run_config.json`` quant_bins leaves beside its table (:func:`table_origin`). Lengths come
+    from *genome_lengths_path* (``genome<TAB>length_bp``), else *bins_dir*, else the bin folder
+    quant_bins recorded, if it is on this machine. Raises ValueError, with what to pass, when
+    either cannot be settled.
+    """
+    from .constants import bin_label
+
+    origin = table_origin(table_path)
+    notes: List[str] = []
+    if requested == AUTO_KIND:
+        found = QUANTIFIER_KIND.get(origin.quantifier or "")
+        if found is None:
+            raise ValueError(
+                "cannot tell what %s holds: there is no quant_bins run_config.json beside it "
+                "naming the quantifier. Pass --abundance-kind: sequence_fraction for sylph "
+                "(quant_bins' default), coverage for coverm, salmon or depth, read_count for "
+                "mapped read counts." % table_path
+            )
+        kind = found
+        notes.append(
+            "%s was written by quant_bins --quantifier %s, so it is read as %s"
+            % (os.path.basename(table_path), origin.quantifier, kind.value)
+        )
+    else:
+        kind = AbundanceKind(requested)
+    if kind not in LENGTH_SCALED_KINDS:
+        return ResolvedKind(kind, None, tuple(notes))
+    if genome_lengths_path:
+        lengths: Dict[str, int] = {}
+        with open(genome_lengths_path) as fh:
+            for line in fh:
+                parts = line.rstrip("\n").split("\t")
+                try:
+                    lengths[bin_label(parts[0])] = int(float(parts[1]))
+                except (IndexError, ValueError):
+                    continue
+        return ResolvedKind(kind, lengths, tuple(notes))
+    folder = bins_dir or (origin.bins if origin.bins and os.path.isdir(origin.bins) else None)
+    if folder and os.path.isdir(folder):
+        notes.append("genome lengths measured from %s" % folder)
+        return ResolvedKind(kind, genome_lengths(folder), tuple(notes))
+    raise ValueError(
+        "--abundance-kind %s is divided by genome length, so it needs --genome-lengths or "
+        "--bins%s. A share of sequence or a read count grows with genome length; undivided, a 6 Mb "
+        "genome weighs three times as much as a 2 Mb genome with as many cells."
+        % (
+            kind.value,
+            (" (quant_bins recorded %s, which is not here)" % origin.bins) if origin.bins else "",
+        )
+    )
+
+
+def per_cell_table(
+    values: Mapping[str, Mapping[str, float]],
+    kind: AbundanceKind,
+    lengths: Optional[Mapping[str, int]],
+) -> Dict[str, Dict[str, float]]:
+    """sample -> genome -> abundance, made proportional to cells.
+
+    A :data:`LENGTH_SCALED_KINDS` value is divided by its genome's length and multiplied by the
+    mean length of the genomes with one, so the numbers keep the magnitude of the input (a genome
+    of average length keeps its value). A genome with no length gets 0. Other kinds are returned
+    unchanged.
+    """
+    if kind not in LENGTH_SCALED_KINDS:
+        return {sample: dict(genomes) for sample, genomes in values.items()}
+    known = [length for length in (lengths or {}).values() if length]
+    mean = sum(known) / float(len(known)) if known else 0.0
+    return {
+        sample: {
+            genome: (value * mean / (lengths or {})[genome]) if (lengths or {}).get(genome) else 0.0
+            for genome, value in genomes.items()
+        }
+        for sample, genomes in values.items()
+    }
 
 
 @dataclass(frozen=True)
@@ -82,16 +258,18 @@ class GenomeAbundance:
     sample: str
     value: float
     kind: AbundanceKind
-    #: Needed only to convert a read count into something cell-proportional. None for coverage.
+    #: Needed only to convert a read count or a sequence fraction into something cell-proportional.
+    #: None for coverage.
     genome_length_bp: Optional[int] = None
 
     @property
     def cell_proportional(self) -> float:
         """The abundance as a per-cell quantity, whichever kind it started as.
 
-        Coverage is returned as is. A read count is divided by genome length (0.0 if unknown).
+        Coverage is returned as is. A read count or a sequence fraction is divided by genome length
+        (0.0 if unknown).
         """
-        if self.kind is AbundanceKind.COVERAGE:
+        if self.kind not in LENGTH_SCALED_KINDS:
             return self.value
         if not self.genome_length_bp:
             return 0.0
@@ -130,20 +308,38 @@ def to_relative(features: Mapping[str, float]) -> Dict[str, float]:
 
 
 def to_genome_equivalents(
-    features: Mapping[str, float], prokaryotic_fraction: float
+    features: Mapping[str, float], genome_equivalents: float
 ) -> Dict[str, float]:
     """Copies per genome equivalent: the cross-sample comparable unit.
 
-    *prokaryotic_fraction* is the share of the sample's sequence that is bacterial or archaeal, from
-    SingleM. Dividing by total reads instead would make profiles depend on host or eukaryotic DNA
-    content. SingleM replaces MicrobeCensus, which has had no release since 2016.
+    *genome_equivalents* is the summed cell-proportional abundance of the genomes behind
+    *features* in that sample (:func:`genome_equivalents`), in the same unit as *features*, so the
+    unit cancels. The result is the mean copy number per cell of those genomes, which does not
+    depend on sequencing depth or on whether the table was a percentage.
+
+    It replaces a division by SingleM's prokaryotic read fraction, which left the abundance unit
+    in place: 100 times too large for a percentage table, and proportional to sequencing depth for
+    a coverage table.
     """
-    if prokaryotic_fraction <= 0:
+    if genome_equivalents <= 0:
         raise ValueError(
-            "prokaryotic_fraction must be positive; %r would make every value infinite"
-            % (prokaryotic_fraction,)
+            "genome_equivalents must be positive; %r would make every value infinite"
+            % (genome_equivalents,)
         )
-    return {feature: value / prokaryotic_fraction for feature, value in features.items()}
+    return {feature: value / genome_equivalents for feature, value in features.items()}
+
+
+def genome_equivalents(
+    abundances: Sequence[GenomeAbundance], genomes: Iterable[str]
+) -> Dict[str, float]:
+    """sample -> summed cell-proportional abundance of *genomes*, the denominator of
+    :func:`to_genome_equivalents`."""
+    wanted = set(genomes)
+    totals: Dict[str, float] = defaultdict(float)
+    for entry in abundances:
+        if entry.genome in wanted:
+            totals[entry.sample] += entry.cell_proportional
+    return dict(totals)
 
 
 @dataclass(frozen=True)

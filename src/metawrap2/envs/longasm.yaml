@@ -1,0 +1,17 @@
+# metaMDBG and myloasm, the opt-in long-read assemblers of `assembly --long-read-assembler`.
+#
+# metaFlye, the default, is in reads.yaml. These two have a separate env so the reads env and its
+# lockfile stay as they are. Both are single compiled binaries and solve together with nothing but
+# the C/C++ runtime (seven packages on linux-64).
+#
+# Both are capped below their next minor release. The assembly module reads each tool's contig
+# headers for the contig name and the circularity call (metaMDBG `circular=yes`, myloasm
+# `_circular-yes`), and these formats were checked against these releases. Lift a cap after
+# checking the new release's headers and its CLI flags against metawrap2/longreads.py.
+name: metawrap2-longasm
+channels:
+  - conda-forge
+  - bioconda
+dependencies:
+  - metamdbg >=1.4,<1.5
+  - myloasm >=0.7.1,<0.8

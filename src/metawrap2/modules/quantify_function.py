@@ -4,8 +4,10 @@ Combines per-genome annotation (`annotate`, `pathways`) with genome abundances t
 abundance of each feature per sample, in the units of :mod:`metawrap2.funcabund`. Also reports the
 fraction of each sample's abundance that the annotated genomes account for.
 
-* Coverage-based abundances (CoverM) are not divided by genome size; read counts are. The kind is
-  set with ``--abundance-kind``, not inferred from the column name.
+* Coverage-based abundances (CoverM, salmon, depth) are not divided by genome size; read counts
+  and sylph's sequence fractions are. By default the kind is taken from the ``run_config.json``
+  that ``quant_bins`` leaves beside its table (which quantifier wrote it), never from the column
+  name; ``--abundance-kind`` sets it explicitly.
 * Each unit (relative, per genome equivalent) is written to its own file, with what it may be
   compared across.
 * A genome missing from the abundance table contributes nothing to that sample.
@@ -43,6 +45,8 @@ from ._common import (
 
 # ─── CONSTANTS ───────────────────────────────────────────────────────────────────────────
 DEFAULT_THREADS = 1
+#: ``--abundance-kind`` default: take the kind from the quant_bins run that wrote the table.
+AUTO_KIND = _fa.AUTO_KIND
 #: Output file names, one file per unit.
 KO_TABLE = "ko_abundance_%s" + TSV_SUFFIX
 MODULE_TABLE = "pathway_abundance_%s" + TSV_SUFFIX
@@ -79,20 +83,27 @@ def _parse_args(argv: List[str]) -> argparse.Namespace:
     threads_arg(p)
     p.add_argument(
         "--abundance-kind",
-        default=_fa.AbundanceKind.COVERAGE.value,
-        choices=[kind.value for kind in _fa.AbundanceKind],
-        help="whether the abundance table holds coverage-proportional numbers (CoverM, sylph, any "
-        "depth-derived figure) or read counts (default: %(default)s). Read counts are divided by "
-        "genome length once; coverage is already per cell and is not divided",
+        default=AUTO_KIND,
+        choices=[AUTO_KIND] + [kind.value for kind in _fa.AbundanceKind],
+        help="what the abundance table holds (default: %(default)s, read from the quant_bins "
+        "run_config.json beside the table). coverage: per cell already (CoverM, salmon, depth), "
+        "not divided. sequence_fraction: share of the sample's sequence (sylph, quant_bins' "
+        "default) and read_count: mapped reads; both scale with genome length and are divided by "
+        "it once",
     )
     p.add_argument(
         "--genome-lengths",
-        help="TSV of genome<TAB>length_bp, required only for --abundance-kind read_count",
+        help="TSV of genome<TAB>length_bp, for sequence_fraction and read_count tables. Without "
+        "it the lengths are measured from --bins, or from the bin folder quant_bins recorded",
+    )
+    p.add_argument(
+        "--bins",
+        help="the bin folder the abundance table describes, to measure genome lengths from",
     )
     p.add_argument(
         "--microbial-fraction",
-        help="output of `singlem microbial_fraction`, which supplies the denominator for the "
-        "per-genome-equivalent unit. Without it, that unit is not reported",
+        help="accepted so existing commands still run, and not used: the per-genome-equivalent "
+        "unit is now normalised by the annotated genomes' own abundance",
     )
     p.add_argument(
         "--min-module-completeness",
@@ -187,22 +198,6 @@ def _read_abundance(
     return entries
 
 
-def _read_lengths(path: Optional[str]) -> Optional[Dict[str, int]]:
-    if not path:
-        return None
-    out: Dict[str, int] = {}
-    with open(path) as fh:
-        for line in fh:
-            parts = line.rstrip("\n").split("\t")
-            if len(parts) < 2:
-                continue
-            try:
-                out[parts[0]] = int(float(parts[1]))
-            except ValueError:
-                continue
-    return out
-
-
 #: The units written, one file each. Every member of :class:`metawrap2.funcabund.Unit`, so a unit
 #: cannot be declared without a table behind it.
 WRITTEN_UNITS: Tuple[_fa.Unit, ...] = tuple(_fa.Unit)
@@ -216,10 +211,14 @@ def _write_units(
     per_genome: Dict[str, Dict[str, float]],
     abundances: List[_fa.GenomeAbundance],
     kind: _fa.AbundanceKind,
-    fractions: Dict[str, float],
+    equivalents: Dict[str, float],
     biom: bool = False,
 ) -> List[str]:
-    """Write one file per unit and return the paths written."""
+    """Write one file per unit and return the paths written.
+
+    *equivalents* is sample -> the annotated genomes' summed cell-proportional abundance, the
+    denominator of the per-genome-equivalent unit.
+    """
     written: List[str] = []
 
     for unit in WRITTEN_UNITS:
@@ -228,10 +227,10 @@ def _write_units(
             if unit is _fa.Unit.RELATIVE:
                 values = _fa.to_relative(features)
             else:
-                fraction = fractions.get(sample)
-                if not fraction:
+                total = equivalents.get(sample)
+                if not total:
                     continue
-                values = _fa.to_genome_equivalents(features, fraction)
+                values = _fa.to_genome_equivalents(features, total)
             rows.extend(
                 _fa.abundance_rows(
                     sample,
@@ -287,12 +286,15 @@ def main(argv: List[str]) -> int:
         checks.append((require_file, args.microbial_fraction, "microbial fraction"))
     validate_inputs("quantify_function", checks)
 
-    kind = _fa.AbundanceKind(args.abundance_kind)
-    if kind is _fa.AbundanceKind.READ_COUNT and not args.genome_lengths:
-        error(
-            "--abundance-kind read_count needs --genome-lengths: read counts are divided "
-            "by genome length to make them proportional to cell numbers."
+    if args.bins and not os.path.isdir(args.bins):
+        error("--bins %s is not a folder" % args.bins)
+    try:
+        resolved = _fa.resolve_kind(
+            args.abundance, args.abundance_kind, args.genome_lengths, args.bins
         )
+    except ValueError as problem:
+        error(str(problem))
+    kind = resolved.kind
 
     rec = start_run("quantify_function", args, None, settings, inputs=[args.kos, args.abundance])
     # No checkpoint: this module only does fast table arithmetic over existing files.
@@ -304,13 +306,25 @@ def main(argv: List[str]) -> int:
             announcement("QUANTIFY_FUNCTION PIPELINE SUCCESSFULLY FINISHED!!!")
             return 0
 
-        lengths = _read_lengths(args.genome_lengths)
+        for note in resolved.notes:
+            comm(note)
+        lengths = resolved.lengths
         ko_counts = _read_ko_counts(args.kos, args.evidence)
         abundances = _read_abundance(args.abundance, kind, lengths)
         if not ko_counts:
             error("no KO calls in %s matching --evidence %s" % (args.kos, args.evidence))
         if not abundances:
             error("no usable abundances in %s" % args.abundance)
+        if kind in _fa.LENGTH_SCALED_KINDS:
+            unmeasured = sorted({e.genome for e in abundances if not e.genome_length_bp})
+            if unmeasured:
+                warning(
+                    "%d genome(s) have no genome length and contribute nothing: %s"
+                    % (
+                        len(unmeasured),
+                        ", ".join(unmeasured[:5]) + (" ..." if len(unmeasured) > 5 else ""),
+                    )
+                )
 
         samples = sorted({entry.sample for entry in abundances})
         quantified = {entry.genome for entry in abundances}
@@ -325,30 +339,17 @@ def main(argv: List[str]) -> int:
             % (len(samples), len(quantified), len(ko_counts))
         )
 
-        fractions: Dict[str, float] = {}
         if args.microbial_fraction:
-            fractions = _fa.parse_singlem_fraction(args.microbial_fraction)
-            comm("microbial fraction for %d sample(s)" % len(fractions))
-            # Named here, because the per-genome-equivalent file simply has no rows for them and
-            # a reader comparing samples across it would not know one was left out.
-            unmeasured = [sample for sample in samples if not fractions.get(sample)]
-            if unmeasured:
-                warning(
-                    "%d of %d sample(s) have no microbial fraction in %s, so they are left out "
-                    "of the %s file, the only unit comparable across samples: %s"
-                    % (
-                        len(unmeasured),
-                        len(samples),
-                        args.microbial_fraction,
-                        _fa.Unit.PER_GENOME_EQUIVALENT.value,
-                        ", ".join(unmeasured[:5]) + (" ..." if len(unmeasured) > 5 else ""),
-                    )
-                )
-        else:
-            comm(
-                "no --microbial-fraction, so the per-genome-equivalent unit is not reported. "
-                "It is the only unit that is comparable across samples"
+            warning(
+                "--microbial-fraction is no longer used: the %s unit is now the mean copy number "
+                "per cell of the annotated genomes, and a share of reads is not a share of cells"
+                % _fa.Unit.PER_GENOME_EQUIVALENT.value
             )
+        equivalents = _fa.genome_equivalents(abundances, ko_counts)
+        comm(
+            "%s: each sample's values are divided by the summed per-cell abundance of its "
+            "annotated genomes" % _fa.Unit.PER_GENOME_EQUIVALENT.value
+        )
 
         ko_per_sample = _fa.feature_abundance(ko_counts, abundances)
         written = _write_units(
@@ -359,7 +360,7 @@ def main(argv: List[str]) -> int:
             ko_counts,
             abundances,
             kind,
-            fractions,
+            equivalents,
             args.biom,
         )
         for path in written:
@@ -380,7 +381,7 @@ def main(argv: List[str]) -> int:
                 presence,
                 abundances,
                 kind,
-                fractions,
+                equivalents,
                 args.biom,
             ):
                 comm("-> %s" % path)

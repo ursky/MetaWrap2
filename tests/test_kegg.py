@@ -1,7 +1,8 @@
 """Tests for the KEGG module definition parser and completeness scoring.
 
 Grammar tests: a space is AND, a comma is OR, a plus is a complex, a minus is non-essential, and a
-leading minus marks a whole step non-essential.
+leading minus marks a whole step non-essential. A comma is looser than a space inside parentheses
+and tighter at the top level.
 
 Snapshot tests pin facts about the vendored module table (for example, how many modules have one
 top-level step, or that M00851 is a flat OR of 21 KOs). `pathways` reports per-module flags based
@@ -33,6 +34,48 @@ def test_a_comma_binds_tighter_than_a_space():
     tree = kegg.parse_definition("K11023 -K11024 K11025")
     assert len(kegg.top_level_steps(tree)) == 3
     assert kegg._required_sets(tree) == [frozenset({"K11023", "K11025"})]
+
+
+def test_inside_parentheses_a_comma_is_looser_than_a_space():
+    """``(K1 K2,K3)`` is "K1 and K2, or K3"; at the top level ``K1 K2,K3`` stays two steps."""
+    tree = kegg.parse_definition("(K00001 K00002,K00003)")
+    assert len(kegg.top_level_steps(tree)) == 1
+    routes = sorted(kegg._required_sets(tree), key=sorted)
+    assert routes == [frozenset({"K00001", "K00002"}), frozenset({"K00003"})]
+
+    tree = kegg.parse_definition("(K00003,K00001 K00002) K00004")
+    assert len(kegg.top_level_steps(tree)) == 2
+    routes = sorted(kegg._required_sets(tree), key=sorted)
+    assert routes == [
+        frozenset({"K00001", "K00002", "K00004"}),
+        frozenset({"K00003", "K00004"}),
+    ]
+
+
+@pytest.mark.parametrize(
+    "module, present",
+    [
+        # ARG5,6 (K12659) covers both the kinase and the reductase step.
+        ("M00028", {"K00618", "K12659", "K00818", "K01438"}),
+        # UMP synthase (K13421) covers orotate phosphoribosyltransferase and OMP decarboxylase.
+        ("M00051", {"K11540", "K00226", "K13421"}),
+    ],
+)
+def test_a_bifunctional_enzyme_alone_completes_its_steps(modules, module, present):
+    score = kegg.score_module(modules[module], present)
+    assert score.completeness_pathwise == 1.0
+    assert score.completeness_stepwise == 1.0
+
+
+def test_top_level_blocks_split_at_spaces_before_commas(modules):
+    """M00854 needs the branching enzyme (K00700 or K16149) on both of its routes.
+
+    KEGG splits a definition into blocks at top-level spaces, so the comma between the two
+    routes binds inside the first block.
+    """
+    tree = modules["M00854"].tree
+    assert len(kegg.top_level_steps(tree)) == 2
+    assert all({"K00700", "K16149"} & route for route in kegg._required_sets(tree))
 
 
 # ── scoring ──────────────────────────────────────────────────────────────────────────────────

@@ -47,6 +47,41 @@ def test_a_planted_difference_is_the_top_hit():
         diffabund.test_groups({"s1": {"K1": 1.0}, "s2": {"K1": 2.0}}, {"s1": "A", "s2": "B"})
 
 
+def test_three_groups_report_both_contrasts_against_the_named_reference():
+    """With groups A, B and C, ANCOM-BC fits B vs A and C vs A.
+
+    Only the first term was kept, so the C contrast was dropped while the log read "A vs B vs C".
+    """
+    rng = np.random.default_rng(1)
+    values, groups = {}, {}
+    for i in range(9):
+        group = "ABC"[i // 3]
+        sample = "s%d" % i
+        groups[sample] = group
+        row = {"K%d" % k: float(rng.integers(50, 150)) for k in range(12)}
+        row["K0"] = 2000.0 if group == "C" else 100.0
+        values[sample] = row
+    results, settings = diffabund.test_groups(values, groups)
+    assert settings["reference_group"] == "A"
+    assert sorted({r.contrast for r in results}) == ["B vs A", "C vs A"]
+    assert len(results) == 2 * 12
+    by = {(r.contrast, r.feature): r for r in results}
+    assert by[("C vs A", "K0")].log_fold_change > 2.0
+    assert by[("C vs A", "K0")].log2_fold_change == pytest.approx(
+        by[("C vs A", "K0")].log_fold_change / np.log(2)
+    )
+    only, _ = diffabund.test_groups(values, groups, term="group[T.C]")
+    assert {r.contrast for r in only} == {"C vs A"}
+
+
+def test_the_fold_change_is_written_in_both_bases():
+    result = diffabund.Result("K1", 1.0, 0.1, 0.01, 0.02, True, 1.0, "group[T.B]", "B vs A")
+    row = diffabund.result_row(result, {})
+    assert row["log_fold_change"] == "1"
+    assert row["log2_fold_change"] == "%.6g" % (1 / np.log(2))
+    assert row["contrast"] == "B vs A"
+
+
 # ── the refusals ─────────────────────────────────────────────────────────────────────────────
 
 

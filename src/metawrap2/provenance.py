@@ -57,9 +57,13 @@ def conda_env_packages(env: Optional[str], env_manager: str = "mamba") -> List[s
     """
     if not env:
         return []
+    # Selected as the runner selects it, so an env made with --prefix outside the active conda
+    # root is listed by -p; `list -n` found nothing there and the package list came out empty.
+    from .command import runner
+
     try:
         out = subprocess.run(
-            [env_manager, "list", "-n", env, "--json"],
+            [env_manager, "list"] + runner.env_selector(env) + ["--json"],
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
             text=True,

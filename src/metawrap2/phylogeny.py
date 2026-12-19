@@ -11,8 +11,10 @@ Two alignments are used:
 A marker tree cannot resolve strains, and a core-gene tree does not place the species.
 
 IQ-TREE is the default. ModelFinder selects the substitution model, and ultrafast bootstrap support
-is read at 95% (FastTree gives SH-like values around 0.8). FastTree remains available because at a
-few hundred genomes IQ-TREE's model selection dominates the run time.
+is read at 95%. FastTree remains available because at a few hundred genomes IQ-TREE's model
+selection dominates the run time. FastTree writes SH-like local support as a fraction (0 to 1), so
+its values are multiplied by 100 before the threshold is applied (:data:`FASTTREE_SUPPORT_SCALE`),
+and the summary names the support measure of each tree.
 
 Ultrafast bootstrap support measures whether the alignment supports a branch. On a MAG marker
 concatenation it does not account for markers missing from incomplete MAGs, horizontal transfer, or
@@ -30,6 +32,15 @@ from typing import Dict, List, Optional, Tuple
 #: Ultrafast bootstrap support at or above which a branch is called supported, per IQ-TREE's
 #: guidance. UFBoot 95 is about as strict as 70 for a standard bootstrap.
 SUPPORTED_BRANCH = 95.0
+
+#: What FastTree's values are multiplied by to put them on the percent scale of the threshold.
+#: FastTree writes SH-like local support as a fraction (``)0.954:0.03``); IQ-TREE writes UFBoot as a
+#: percentage (``)95:0.03``). Compared unscaled, every FastTree branch fell below 95.
+FASTTREE_SUPPORT_SCALE = 100.0
+
+#: The support measure each builder writes, recorded in the ``support_measure`` column.
+SUPPORT_UFBOOT = "ultrafast bootstrap (IQ-TREE)"
+SUPPORT_SH_LIKE = "SH-like local support (FastTree), x100"
 
 #: Replicates for the ultrafast bootstrap. IQ-TREE's minimum is 1000 and it refuses fewer.
 BOOTSTRAP_REPLICATES = 1000
@@ -182,11 +193,14 @@ class SupportSummary:
         return self.supported / self.branches
 
 
-def support_summary(newick_path: str, threshold: float = SUPPORTED_BRANCH) -> SupportSummary:
+def support_summary(
+    newick_path: str, threshold: float = SUPPORTED_BRANCH, scale: float = 1.0
+) -> SupportSummary:
     """Count internal branches and how many clear *threshold*, from the Newick string.
 
     Parsed from the tree because IQ-TREE's log reports the bootstrap settings, not the resulting
-    values.
+    values. Each value is multiplied by *scale* before the comparison: pass
+    :data:`FASTTREE_SUPPORT_SCALE` for a FastTree tree, whose values are fractions.
     """
     if not os.path.isfile(newick_path):
         return SupportSummary(branches=0, supported=0, threshold=threshold)
@@ -197,7 +211,7 @@ def support_summary(newick_path: str, threshold: float = SUPPORTED_BRANCH) -> Su
     values = [float(second or first) for first, second in _SUPPORT.findall(newick)]
     return SupportSummary(
         branches=len(values),
-        supported=sum(1 for value in values if value >= threshold),
+        supported=sum(1 for value in values if value * scale >= threshold),
         threshold=threshold,
     )
 
@@ -215,6 +229,7 @@ SUMMARY_COLUMNS: Tuple[str, ...] = (
     "branches_supported",
     "percent_branches_supported",
     "support_threshold",
+    "support_measure",
     "bootstrap_replicates",
 )
 
@@ -225,6 +240,7 @@ def summary_row(
     model: Optional[str],
     support: SupportSummary,
     replicates: int = BOOTSTRAP_REPLICATES,
+    measure: str = SUPPORT_UFBOOT,
 ) -> Dict[str, str]:
     fraction = support.fraction_supported
     return {
@@ -242,6 +258,7 @@ def summary_row(
         "branches_supported": str(support.supported),
         "percent_branches_supported": "" if fraction is None else "%.1f" % (100.0 * fraction),
         "support_threshold": "%g" % support.threshold,
+        "support_measure": measure,
         "bootstrap_replicates": str(replicates),
     }
 

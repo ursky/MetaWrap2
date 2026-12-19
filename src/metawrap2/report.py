@@ -28,6 +28,7 @@ from . import __version__
 from . import magtable as _magtable
 from . import sunburst as _sunburst
 from .constants import STATS_SUFFIX
+from .logging import warning
 from .provenance import CONFIG_NAME, ENVIRONMENT_NAME, PROVENANCE_NAME
 
 if TYPE_CHECKING:  # import-time cost of matplotlib is paid by the command, not by `metawrap2 -h`
@@ -798,14 +799,24 @@ def _unjoined_note(table: _magtable.Table) -> str:
     by_kind: Dict[str, List[str]] = {}
     for kind, sample in table.unjoined:
         by_kind.setdefault(kind, []).append(sample)
-    return (
-        " Present but matching no genome in the bin set named, so left blank: %s. A cohort's"
+    note = (
+        " Present but not joined to the bin set named, so left blank: %s. A cohort's"
         " taxonomy and abundance use dereplicated genome names, which may differ from per-sample"
         " bin names."
         % "; ".join(
             "%s for %s" % (kind, ", ".join(samples)) for kind, samples in sorted(by_kind.items())
         )
     )
+    shared: Dict[str, int] = {}
+    for kind, _genome in table.ambiguous:
+        shared[kind] = shared.get(kind, 0) + 1
+    if shared:
+        note += (
+            " %s name bins that several bin sets share (every sample numbers its bins from"
+            " bin_001), so they are joined to none of them."
+            % " and ".join("%d %s row(s)" % (count, kind) for kind, count in sorted(shared.items()))
+        )
+    return note
 
 
 def _genomes_heading(table: _magtable.Table) -> str:
@@ -829,6 +840,12 @@ def _mag_pages(doc: _Pdf, mag_table_path: Optional[str]) -> Optional[str]:
         doc.missing("bin_refinement / binning", "a *%s table with genomes in it" % STATS_SUFFIX)
         return None
 
+    if table.ambiguous:
+        warning(
+            "%d taxonomy/abundance row(s) are keyed on bin names that several bin sets share, so "
+            "they are joined to none of them and those cells are blank. Run dereplicate, or report "
+            "each sample's run directory on its own." % len(table.ambiguous)
+        )
     written = _magtable.write(table, mag_table_path) if mag_table_path else None
     lines = _table_lines(table.columns, table.rows)
     doc.paginate(

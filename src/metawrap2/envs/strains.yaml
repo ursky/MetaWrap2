@@ -14,4 +14,6 @@ dependencies:
   - instrain >=1.9
   - minimap2 >=2.24
   - bwa-mem2 >=2.2
+  # `strains --aligner bwa` runs `bwa index` and `bwa mem`, which bwa-mem2 does not provide.
+  - bwa >=0.7.17
   - samtools >=1.15

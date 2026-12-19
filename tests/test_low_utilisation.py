@@ -251,6 +251,9 @@ def test_a_standalone_module_watches_cores_on_a_machine_with_no_gpu(tmp_path, mo
         assert started["utilisation"].threads == CORES
         assert started["utilisation"].step == "binning"
     finally:
+        # binning declares at least one <binner>_bins folder; without it finish_run records a
+        # failure (metawrap2.outputs).
+        os.makedirs(os.path.join(args.output, "metabat2_bins"), exist_ok=True)
         _common.finish_run(rec, args.output)
 
 

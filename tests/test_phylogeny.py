@@ -53,3 +53,20 @@ def test_the_chosen_model_is_read_out_of_iqtrees_report():
     assert row["model"] == "GTR+F+I"
     assert row["support_threshold"] == "95"
     assert row["branches_supported"] == "1"
+
+
+def test_fasttree_sh_like_support_is_put_on_the_percent_scale(tmp_path):
+    """FastTree writes SH-like support as a fraction, IQ-TREE's UFBoot as a percentage.
+
+    Compared unscaled with 95, every FastTree branch was unsupported.
+    """
+    path = tmp_path / "fast.treefile"
+    path.write_text("(A:0.1,B:0.2,(C:0.1,(D:0.1,E:0.2)0.998:0.05)0.954:0.03,(F:1,G:1)0.6:0.1);")
+    unscaled = phylo.support_summary(str(path))
+    assert (unscaled.branches, unscaled.supported) == (3, 0)
+    support = phylo.support_summary(str(path), scale=phylo.FASTTREE_SUPPORT_SCALE)
+    assert (support.branches, support.supported) == (3, 2)
+    alignment = phylo.read_alignment(ALIGNMENT)
+    row = phylo.summary_row("t", alignment, None, support, 0, measure=phylo.SUPPORT_SH_LIKE)
+    assert row["percent_branches_supported"] == "66.7"
+    assert row["support_measure"] == phylo.SUPPORT_SH_LIKE

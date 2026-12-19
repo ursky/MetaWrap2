@@ -72,6 +72,10 @@ MODULES = {
         "metawrap2.modules.viruses",
         "Recover viral contigs, estimate completeness, group into vOTUs",
     ),
+    "eukaryotes": (
+        "metawrap2.modules.eukaryotes",
+        "Find eukaryotic bins (Tiara) and score them with EukCC",
+    ),
     "amr": (
         "metawrap2.modules.amr",
         "Resistance and virulence genes with their genomic context",

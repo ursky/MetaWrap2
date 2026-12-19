@@ -1,0 +1,14 @@
+# Tiara, for `metawrap2 eukaryotes`: classifies each contig as eukaryotic, prokaryotic or organellar
+# from its k-mer composition, so a bin can be called eukaryotic before it is scored.
+#
+# A separate env: tiara 1.0.3 is the only release on conda-forge, and its package pins Python
+# <=3.9, pytorch 1.7, numpy 1.19 and numba 0.52. EukCC needs Python 3.10 or 3.11, so the two cannot
+# share an env (see eukcc.yaml).
+name: metawrap2-tiara
+channels:
+  - conda-forge
+  - bioconda
+dependencies:
+  # Exact, because the contig table `eukaryotes` parses (sequence_id, class_fst_stage,
+  # class_snd_stage) is this release's output format.
+  - tiara =1.0.3

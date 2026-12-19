@@ -103,6 +103,11 @@ DB_CONTENTS: Dict[str, Dict[str, Sequence[str]]] = {
         "required": ("ko_hierarchy.tsv.gz",),
         "any_of": (),
     },
+    "EUKCC_DB": {
+        # The base database EukCC loads for every bin; db_info.json inside it lists the rest.
+        "required": ("db_base",),
+        "any_of": (),
+    },
     "BRACKEN_DB": {
         "required": (),
         # One distribution per read length, named databaseNmers.kmer_distrib. Usually the Kraken2
@@ -200,6 +205,31 @@ def fingerprint(path: str, key: str) -> Optional[str]:
     return digest.hexdigest()[:16]
 
 
+def unfinished_install(path: str, key: str) -> str:
+    """Why the database at *path* is an install-db run that did not finish, or ``""``.
+
+    install-db writes its markers into the directory it installs into, which is *path*, the
+    directory holding *path* (a key file), or the parent of either (a versioned subdirectory
+    such as ``checkv-db-v1.5``). Leftover archives are looked for only beside *path*. A database
+    with no marker and no leftovers (set by hand, or installed before the markers) is accepted.
+    """
+    name = install_name(key)
+    if not name:
+        return ""
+    from .commands.install_db import INSTALL_COMPLETE, INSTALL_STARTED, leftovers
+
+    directory = path if os.path.isdir(path) else (os.path.dirname(path) or ".")
+    for candidate in (directory, os.path.dirname(os.path.abspath(directory))):
+        if os.path.isfile(os.path.join(candidate, INSTALL_COMPLETE)):
+            return ""
+        if os.path.isfile(os.path.join(candidate, INSTALL_STARTED)):
+            return "a finished install (install-db stopped before completing it; run it again)"
+    left = leftovers(name, directory)
+    if left:
+        return "a finished install (%s still there; run install-db again)" % ", ".join(left)
+    return ""
+
+
 def describe(path: str, key: str) -> Dict[str, Any]:
     """Provenance record for one configured database."""
     entry: Dict[str, Any] = {"path": path}
@@ -218,7 +248,10 @@ def describe(path: str, key: str) -> Dict[str, Any]:
             entry["status"] = MISSING
             entry["problem"] = "not a file"
             return entry
-        entry["status"] = OK
+        unfinished = unfinished_install(path, key)
+        entry["status"] = INCOMPLETE if unfinished else OK
+        if unfinished:
+            entry["missing"] = [unfinished]
         entry["files"] = 1
         try:
             entry["key_file_bytes"] = os.path.getsize(path)
@@ -243,6 +276,10 @@ def describe(path: str, key: str) -> Dict[str, Any]:
         # No spec to check against and nothing in the directory. `missing_files` has nothing to
         # report for these keys, so an empty directory left by an interrupted install read as OK.
         absent = ["its contents; the directory is empty"]
+    if not absent:
+        unfinished = unfinished_install(entry["path"], key)
+        if unfinished:
+            absent = [unfinished]
     entry["status"] = INCOMPLETE if absent else OK
     if absent:
         entry["missing"] = absent

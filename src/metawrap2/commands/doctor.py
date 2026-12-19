@@ -269,6 +269,8 @@ MODULE_EXTRAS: Dict[str, str] = {"diff_abundance": "stats"}
 #: Env column labels for modules without a conda env: one needs a pip install, one needs nothing.
 PYTHON_EXTRA = "(python extra)"
 PURE_PYTHON = "(pure Python)"
+#: Env column label for a module whose tools are all in opt-in envs (`eukaryotes`).
+OPT_IN_ENVS = "(opt-in envs)"
 
 #: Timeout for the import probe below. Importing scikit-bio loads numpy, scipy and pandas, which
 #: can take several seconds on a cold page cache.
@@ -468,10 +470,11 @@ def _check_extra(module: str, extra: str) -> dict:
 def _check_any(module: str) -> dict:
     """The table row for *module*, whichever kind of dependency it has.
 
-    Three kinds:
+    Four kinds:
 
-    * a conda env: 22 of the 24 modules.
+    * a conda env: most modules.
     * a Python extra: `diff_abundance` needs scikit-bio only.
+    * opt-in envs only: `eukaryotes`, whose envs are probed in the separate-environments table.
     * nothing: `quantify_function` runs in this package's own interpreter.
 
     ``conda`` marks the rows ``--fix`` can rebuild with `install-env`.
@@ -479,6 +482,19 @@ def _check_any(module: str) -> dict:
     extra = MODULE_EXTRAS.get(module)
     if extra:
         return _check_extra(module, extra)
+    from ..config import OPTIONAL_ENV_OWNERS, OPTIONAL_ENVS
+
+    owned = [OPTIONAL_ENVS[k] for k, owner in OPTIONAL_ENV_OWNERS.items() if owner == module]
+    if resolve_env_name(module) is None and owned:
+        # Reported OK here because the module is opt-in; the envs themselves are probed below.
+        return {
+            "module": module,
+            "env": OPT_IN_ENVS,
+            "status": OK,
+            "detail": "tools are in %s (see the separate environments)" % ", ".join(owned),
+            "tools": [],
+            "conda": False,
+        }
     if resolve_env_name(module) is None:
         return {
             "module": module,

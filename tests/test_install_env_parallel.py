@@ -8,7 +8,8 @@ import pytest
 from metawrap2.commands import install_env as ie
 
 ENVS = ("reads", "bins", "taxonomy")
-MODULES = ("read_qc", "binning", "kraken2")
+#: Modules whose default run needs no separate env, so each queues exactly one of ENVS.
+MODULES = ("read_qc", "dereplicate", "kraken2")
 
 
 @pytest.fixture

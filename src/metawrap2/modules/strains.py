@@ -31,6 +31,7 @@ from ..cliformat import make_parser
 from ..config import MODULE_ENVS, load_settings
 from ..constants import TSV_SUFFIX
 from ..io.seqio import contig_id, iter_fasta
+from ..outputs import require_some_succeeded
 from ..progress import bar
 from ._common import (
     ALIGN_SORT,
@@ -53,6 +54,7 @@ from ._common import (
     require_nonempty_dir,
     resolve_threads,
     run,
+    sort_memory_per_thread,
     start_run,
     threads_arg,
     validate_inputs,
@@ -258,6 +260,10 @@ def _map_sample(args, env, fasta: str, sample: str, reads: List[str], work: str)
                 align=Raw(align),
                 tmp=os.path.join(work, "tmp-samtools"),
                 threads=min(args.threads, SORT_THREADS),
+                # The shared template names the sort buffer; strains has no -m of its own, so it
+                # keeps samtools' default, which is what sort_memory_per_thread returns for no
+                # budget. Without this every alignment stopped on a KeyError before it started.
+                sort_mem=sort_memory_per_thread(None, min(args.threads, SORT_THREADS)),
                 bam=bam,
             ),
         ],
@@ -277,8 +283,10 @@ def _map_sample(args, env, fasta: str, sample: str, reads: List[str], work: str)
     return bam
 
 
-def _run_tracs(args, settings, samples, work: str) -> List[_strains.TracsDistance]:
-    """Screen, align and compare with TRACS, returning its distances.
+def _run_tracs(args, settings, samples, work: str) -> Optional[List[_strains.TracsDistance]]:
+    """Screen, align and compare with TRACS, returning its distances, or None if TRACS failed.
+
+    An empty list means TRACS ran and compared nothing (too little coverage), which is a result.
 
     Writes what TRACS needs: a sourmash signature database of the reference genomes (used to
     screen which genomes a sample carries), a file listing the read paths, and an output
@@ -298,7 +306,7 @@ def _run_tracs(args, settings, samples, work: str) -> List[_strains.TracsDistanc
     database = db + ".zip"
     if rc != 0 or not os.path.isfile(database):
         warning("`tracs build-db` failed, so TRACS contributes no distances")
-        return []
+        return None
 
     listing = os.path.join(work, "tracs_inputs" + TSV_SUFFIX)
     with open(listing, "w", newline="") as fh:
@@ -324,7 +332,7 @@ def _run_tracs(args, settings, samples, work: str) -> List[_strains.TracsDistanc
     table = os.path.join(root, "pipe", "transmission_distances.csv")
     if rc != 0 or not os.path.isfile(table):
         warning("`tracs pipe` produced no distance table")
-        return []
+        return None
     distances = _strains.parse_tracs(table, samples=[sample for sample, _ in samples])
     if not distances:
         comm(
@@ -380,6 +388,12 @@ def main(argv: List[str]) -> int:
     if args.reads and args.bam:
         error("pass --reads or --bam, not both (--bam skips the read mapping)")
     validate_inputs("strains", [(require_nonempty_dir, args.bins, "genome set (-b)")])
+    if args.bam and args.backend in ("tracs", "both"):
+        # TRACS maps reads itself; given BAM paths as its read files it fails on every sample.
+        error(
+            "--backend %s needs --reads: TRACS aligns the reads itself and cannot take --bam. "
+            "Use --reads, or --backend instrain with --bam." % args.backend
+        )
     samples = _parse_pairs(specs, "--reads" if args.reads else "--bam")
     if len(samples) < 2 and not args.skip_compare:
         comm(
@@ -409,8 +423,16 @@ def main(argv: List[str]) -> int:
 
         tracs_distances: List[_strains.TracsDistance] = []
         if args.backend in ("tracs", "both"):
-            tracs_distances = _run_tracs(args, settings, samples, work)
+            tracs_result = _run_tracs(args, settings, samples, work)
+            tracs_distances = tracs_result or []
             if args.backend == "tracs":
+                # TRACS is the only backend here, so its failing leaves no result at all.
+                require_some_succeeded(
+                    "TRACS",
+                    1,
+                    ["tracs"] if tracs_result is None else [],
+                    cause="Its messages are in %s." % os.path.join(args.output, "metawrap2.log"),
+                )
                 announcement("STRAINS PIPELINE SUCCESSFULLY FINISHED!!!")
                 return 0
 

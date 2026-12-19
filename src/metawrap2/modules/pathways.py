@@ -19,15 +19,17 @@ import argparse
 import csv
 import os
 from collections import defaultdict
-from typing import Dict, List, Tuple
+from typing import Dict, List, Optional, Set, Tuple
 
 from .. import depth as _depth
+from .. import funcabund as _fa
 from .. import hierarchy as _hierarchy
 from .. import kegg as _kegg
 from .. import sunburst as _sunburst
 from ..cliformat import make_parser
 from ..config import MODULE_ENVS, load_settings
 from ..constants import TSV_SUFFIX, bin_label
+from ..outputs import require_some_succeeded
 from ..progress import bar
 from ._common import (
     absolutize_paths,
@@ -118,6 +120,23 @@ def _parse_args(argv: List[str]) -> argparse.Namespace:
         help="bin_abundance_table.tsv from `metawrap2 quant_bins`; without it only per-genome "
         "distributions are written, because a community profile needs the abundance of each "
         "genome",
+    )
+    p.add_argument(
+        "--abundance-kind",
+        default=_fa.AUTO_KIND,
+        choices=[_fa.AUTO_KIND] + [kind.value for kind in _fa.AbundanceKind],
+        help="what -a holds, as for quantify_function (default: %(default)s, read from the "
+        "quant_bins run_config.json beside the table). sequence_fraction (sylph, quant_bins' "
+        "default) and read_count are divided by genome length; coverage is not",
+    )
+    p.add_argument(
+        "--genome-lengths",
+        help="TSV of genome<TAB>length_bp, for a sequence_fraction or read_count -a table",
+    )
+    p.add_argument(
+        "--bins",
+        help="the bin folder -a describes, to measure genome lengths from (default: the folder "
+        "quant_bins recorded, when it is on this machine)",
     )
     threads_arg(p)
     p.add_argument(
@@ -241,7 +260,8 @@ def _gene_kos(path: str, evidence: str) -> Dict[str, List[str]]:
     """gene -> its KOs, ignoring the genome column.
 
     Quantified catalogue genes are named by source, not genome, so only the gene id is matched.
-    The ids agree when the catalogue itself was annotated; the caller warns when they do not.
+    Annotating the catalogue (``annotate -a catalogue.ffn``) calls genes again on each catalogue
+    gene and adds a ``_<n>`` suffix; :func:`_to_catalogue_ids` maps those ids back.
 
     *evidence* is honoured as in :func:`_read_kos`. Without it the gene-abundance and
     contig-depth profiles included thresholdless KO calls that the per-genome profiles beside them
@@ -257,6 +277,33 @@ def _gene_kos(path: str, evidence: str) -> Dict[str, List[str]]:
             if gene and ko:
                 out[gene].append(ko)
     return dict(out)
+
+
+def _to_catalogue_ids(
+    gene_kos: Dict[str, List[str]], features: Set[str]
+) -> Tuple[Dict[str, List[str]], int]:
+    """*gene_kos* keyed by the catalogue's own gene ids, and how many ids were mapped back.
+
+    ``catalogue --quantify`` names its features ``<source>~<gene_id>``. The only way to give the
+    catalogue KOs is ``annotate -a catalogue.ffn``, which treats each catalogue gene as a contig
+    and calls genes on it again, so its KO table names them ``<source>~<gene_id>_1`` (``_2`` and
+    on when one gene is called as two). An id that is not a feature but is one once its last
+    ``_<n>`` is dropped is that feature's, and the KOs of every gene called on it are pooled. An
+    id that is a feature as written is kept as written.
+    """
+    out: Dict[str, List[str]] = defaultdict(list)
+    mapped = 0
+    for gene, kos in gene_kos.items():
+        target = gene
+        if gene not in features:
+            parent = _hierarchy.contig_from_gene(gene)
+            if parent != gene and parent in features:
+                target = parent
+                mapped += 1
+        for ko in kos:
+            if ko not in out[target]:
+                out[target].append(ko)
+    return dict(out), mapped
 
 
 def _read_abundance(path: str) -> Dict[str, Dict[str, float]]:
@@ -389,6 +436,15 @@ def main(argv: List[str]) -> int:
     if args.abundance:
         checks.append((require_file, args.abundance, "abundance table (-a)"))
     validate_inputs("pathways", checks)
+    resolved: Optional[_fa.ResolvedKind] = None
+    if args.abundance:
+        # Settled before any work, so a table that needs genome lengths fails at the start.
+        try:
+            resolved = _fa.resolve_kind(
+                args.abundance, args.abundance_kind, args.genome_lengths, args.bins
+            )
+        except ValueError as problem:
+            error(str(problem))
 
     env = env_for("kraken2", settings) if not args.skip_krona else None
     rec = start_run("pathways", args, env, settings, inputs=[args.kos])
@@ -457,18 +513,33 @@ def main(argv: List[str]) -> int:
             comm("skipping per-genome hierarchy (already done; --resume)")
 
         sample_distributions: Dict[str, Dict[Tuple[str, str, str], float]] = {}
-        if args.abundance:
-            abundance = _read_abundance(args.abundance)
+        if args.abundance and resolved is not None:
+            for note in resolved.notes:
+                comm(note)
+            # Per cell, so a genome's weight does not grow with its length (sylph's default
+            # Sequence_abundance is a share of sequence): see metawrap2.funcabund.
+            abundance = _fa.per_cell_table(
+                _read_abundance(args.abundance), resolved.kind, resolved.lengths
+            )
             per_sample: Dict[str, Dict[str, float]] = {}
+            no_genome: List[str] = []
             for sample, genomes in abundance.items():
                 matched = set(genomes) & set(weights)
                 if not matched:
+                    no_genome.append(sample)
                     warning(
                         "no genome in sample %s matches a genome in the KO table; skipping the "
                         "sample (its profile would be empty)" % sample
                     )
                     continue
                 per_sample[sample] = _hierarchy.weighted_sample_profile(weights, genomes)
+            require_some_succeeded(
+                "Matching the abundance table (-a) to the KO table (-k)",
+                len(abundance),
+                no_genome,
+                unit="sample",
+                cause="No genome in %s is in %s." % (args.abundance, args.kos),
+            )
             if per_sample:
                 sample_distributions = _write_hierarchy(
                     os.path.join(hierarchy_dir, SAMPLE_HIERARCHY),
@@ -484,16 +555,27 @@ def main(argv: List[str]) -> int:
         gene_distributions: Dict[str, Dict[Tuple[str, str, str], float]] = {}
         if args.gene_abundance:
             per_sample_genes = _read_gene_abundance(args.gene_abundance)
-            gene_kos = _gene_kos(args.kos, args.evidence)
+            features = {gene for values in per_sample_genes.values() for gene in values}
+            gene_kos, recalled = _to_catalogue_ids(_gene_kos(args.kos, args.evidence), features)
+            if recalled:
+                comm(
+                    "%d KO-table gene id(s) are genes called on a catalogue gene "
+                    "(`annotate -a catalogue.ffn` adds a `_<n>` suffix) and count toward that "
+                    "catalogue gene" % recalled
+                )
             profiles: Dict[str, Dict[str, float]] = {}
+            unmatched: List[str] = []
             # Named differently from `abundance`, which holds the per-genome table above.
             for sample, gene_values in sorted(per_sample_genes.items()):
                 matched = set(gene_values) & set(gene_kos)
                 if not matched:
+                    unmatched.append(sample)
                     warning(
                         "no gene in sample %s matches a gene in the KO table. The usual cause is "
-                        "that the catalogue was annotated separately from the genomes, so the gene "
-                        "ids differ (`catalogue` prefixes its genes with their source)" % sample
+                        "a KO table from annotating the genomes rather than the catalogue: "
+                        "`catalogue` prefixes its genes with their source, so the ids differ. "
+                        "Annotate the catalogue with `metawrap2 annotate -a catalogue.ffn "
+                        "--kofam`" % sample
                     )
                     continue
                 profiles[sample] = _hierarchy.weights_from_gene_abundance(gene_kos, gene_values)
@@ -501,6 +583,13 @@ def main(argv: List[str]) -> int:
                     "%s: %d of %d quantified gene(s) have a KO"
                     % (sample, len(matched), len(gene_values))
                 )
+            require_some_succeeded(
+                "Matching the gene abundance (-G) to the KO table (-k)",
+                len(per_sample_genes),
+                unmatched,
+                unit="sample",
+                cause="No gene id in %s is in %s." % (args.gene_abundance, args.kos),
+            )
             if profiles:
                 gene_distributions = _write_hierarchy(
                     os.path.join(hierarchy_dir, GENE_SAMPLE_HIERARCHY),
@@ -526,9 +615,11 @@ def main(argv: List[str]) -> int:
             contig_kos = _gene_kos(args.kos, args.evidence)
             contig_profiles: Dict[str, Dict[str, float]] = {}
             contigs = {_hierarchy.contig_from_gene(gene) for gene in contig_kos}
+            no_contig: List[str] = []
             for sample, depths in sorted(per_sample_contigs.items()):
                 matched = contigs & set(depths)
                 if not matched:
+                    no_contig.append(sample)
                     warning(
                         "no contig in sample %s matches a contig the KO table's genes came from. "
                         "The usual cause is a depth table built over a different assembly than the "
@@ -540,6 +631,13 @@ def main(argv: List[str]) -> int:
                     "%s: %d of %d annotated contig(s) have depth"
                     % (sample, len(matched), len(contigs))
                 )
+            require_some_succeeded(
+                "Matching the contig depth table (--contig-depth) to the KO table (-k)",
+                len(per_sample_contigs),
+                no_contig,
+                unit="sample",
+                cause="No contig in %s carries a gene in %s." % (args.contig_depth, args.kos),
+            )
             if contig_profiles:
                 contig_distributions = _write_hierarchy(
                     os.path.join(hierarchy_dir, CONTIG_SAMPLE_HIERARCHY),

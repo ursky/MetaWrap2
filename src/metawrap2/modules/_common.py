@@ -24,6 +24,7 @@ from .. import history as _history
 from .. import interrupt as _interrupt
 from .. import limits as _limits
 from .. import logging as _log
+from .. import outputs as _outputs
 from .. import runlock as _runlock
 from .. import scratch as _scratch
 from .. import usage as _usage
@@ -476,6 +477,8 @@ def start_run(
         )
     _warn_odd_paths(inputs + ([output] if output else []))
 
+    # Names the module for the stage-output checks in Checkpoint.done.
+    _checkpoint.begin_run(module, params)
     if output and not _cmd.runner.dry_run:
         _checkpoint.reset_progress()
         _write_incomplete(output, module, None)
@@ -550,8 +553,14 @@ def _stop_reason(status: str) -> str:
     return status
 
 
-def _write_incomplete(output: str, module: str, status: Optional[str]) -> None:
-    """Write :data:`INCOMPLETE_MARKER` in *output*: running (*status* None) or stopped early."""
+def _write_incomplete(
+    output: str, module: str, status: Optional[str], reason: Optional[str] = None
+) -> None:
+    """Write :data:`INCOMPLETE_MARKER` in *output*: running (*status* None) or stopped early.
+
+    *reason* replaces the one worked out from the exception unwinding, for a run that is being
+    recorded as failed without one (see :func:`finish_run`).
+    """
     import datetime
 
     now = datetime.datetime.now(datetime.timezone.utc).astimezone().isoformat(timespec="seconds")
@@ -563,7 +572,7 @@ def _write_incomplete(output: str, module: str, status: Optional[str]) -> None:
     else:
         step = _checkpoint.current_step
         done = _checkpoint.last_done
-        reason = " ".join(_stop_reason(status).split())
+        reason = " ".join((reason or _stop_reason(status)).split())
         lines = [
             "metawrap2 %s stopped before finishing (%s) at %s." % (module, status, now),
             "Step: %s" % (step or ("between steps" if done else "setup")),
@@ -722,6 +731,20 @@ def finish_run(
     """
     if status is None:
         status = _outcome_from_context()
+    # A run that exited 0 is recorded as completed only if its declared outputs are present and
+    # usable (metawrap2.outputs.MODULE_OUTPUTS). Otherwise it is recorded as failed and the error
+    # below, raised once the bookkeeping is done, names each file.
+    unusable: Optional[str] = None
+    if (
+        status == _history.COMPLETED
+        and output_dir
+        and not _cmd.runner.dry_run
+        and os.path.isdir(output_dir)
+    ):
+        problems = _outputs.module_problems(rec.module, output_dir, rec.parameters)
+        if problems:
+            unusable = _outputs.describe(problems, rec.module)
+            status = _history.FAILED
     if output_dir and not _cmd.runner.dry_run and os.path.isdir(output_dir):
         if status == _history.COMPLETED:
             try:
@@ -729,7 +752,7 @@ def finish_run(
             except OSError:
                 pass
         else:
-            _write_incomplete(output_dir, rec.module, status)
+            _write_incomplete(output_dir, rec.module, status, reason=unusable)
     # Set below, before finalize runs the tool-version probes, and read again by the cost line in
     # the finally. None on a path that never reached it.
     measured: Optional[Dict[str, Any]] = None
@@ -798,6 +821,9 @@ def finish_run(
         if not _cmd.runner.dry_run:
             for path in _scratch.cleanup():
                 comm("removed the scratch directory %s" % path)
+        _checkpoint.begin_run(None)
+    if unusable:
+        error(unusable)
 
 
 # Characters in a path that tend to break downstream shell pipelines / tools.
@@ -1310,9 +1336,17 @@ ALIGN_SORT = (
 )
 
 #: Share of a module's ``-m`` budget the sort buffer may take. The aligner runs at the same time
-#: and holds the index, so the sort gets a quarter and no less than this floor per thread.
+#: and holds the index, so the sort gets a quarter, no less than the floor and no more than the
+#: ceiling per thread.
 SORT_MEMORY_SHARE = 0.25
 SORT_MEMORY_FLOOR_MB = 256
+#: Largest ``samtools sort -m`` per thread, whatever the budget. samtools fills the buffer before
+#: it spills, so its resident memory is about 1.2 times ``-m`` times the sort threads, or the
+#: whole sample's records if they fit (about 400 bytes per 150 bp read on a synthetic fixture).
+#: Without a ceiling the buffer was a quarter of the budget, so on a large server one deep sample
+#: could hold hundreds of GB in the sort. Eight threads at this value hold about 19 GiB. The
+#: sorted BAM is the same either way; a smaller buffer only writes more temporary files.
+SORT_MEMORY_CEILING_MB = 2048
 
 
 def sort_memory_per_thread(memory_gb: Optional[int], threads: int) -> str:
@@ -1320,12 +1354,13 @@ def sort_memory_per_thread(memory_gb: Optional[int], threads: int) -> str:
 
     samtools' own default is 768 MB per thread, which eight sort threads turn into about 6 GB
     whatever ``-m`` said, so a module with a budget has to pass this through for the budget to
-    mean anything. Without a budget the samtools default is kept rather than guessed at.
+    mean anything. Without a budget the samtools default is kept rather than guessed at. The
+    value is capped at SORT_MEMORY_CEILING_MB.
     """
     if not memory_gb or threads <= 0:
         return "768M"
     share = int(memory_gb * 1024 * SORT_MEMORY_SHARE / threads)
-    return "%dM" % max(SORT_MEMORY_FLOOR_MB, share)
+    return "%dM" % min(SORT_MEMORY_CEILING_MB, max(SORT_MEMORY_FLOOR_MB, share))
 
 
 #: Threads given to ``samtools sort``. It runs alongside the aligner and saturates well before

@@ -18,7 +18,7 @@ Read trimming and host (e.g. human) read removal.
 - `--trimmer` - fastp (default) or `trim-galore`. On the 10 CAMI2 GI samples fastp kept slightly
   more reads, bases and Q30 bases for 5.8% fewer CPU-hours and 29% less wall time; it runs in one pass
   and scales past cutadapt's 4-thread limit. Trim Galore peaks at 0.1 GB of memory, fastp at 1.3 GB.
-  See [Benchmarks](benchmarks.md#9-smaller-changes); re-measure with
+  See [Benchmarks](benchmarks.md#defaults-chosen-from-measurement); re-measure with
   `metawrap2 benchmark run cami2_gi trimmer`.
 - `--fastp-quality-trim` - adds `--cut_front --cut_tail --cut_mean_quality 20` so that fastp trims.
   Off by default because the benchmark set has no low-quality reads to measure it on.
@@ -88,22 +88,26 @@ clears its own MEGAHIT directory to start the assembly over.
   `--tmp-dir`, `--continue`, `--restart-from`), because a second one would either be ignored or
   send the output where the module does not look for it. Anything passed this way is part of the
   run's own record, since the result depends on it.
-- `--filter-reads` - thin reads whose k-mers the co-assembly group already covers before
-  assembling, with `mw2norm`. Off by default. Install it with `metawrap2 install-env norm`, which
-  creates `metawrap2-norm` and compiles `mw2norm` into it from the source vendored in the package;
-  the crates are vendored too, so the build needs no network. `doctor norm` probes it. Without it
-  the run stops at the filter step and names that command.
+- `--filter-reads` - thin reads whose k-mers the co-assembly group already covers before assembling,
+  with `mw2norm`. Off by default on `assembly` itself; `run` and `cohort` pass it to every paired
+  assembly step, and a sheet turns it off with `--no-filter-reads` (below).
+  `metawrap2 install-env assembly` (or `install-env norm`) creates `metawrap2-norm` and compiles
+  `mw2norm` into it from the source vendored in the package; the crates are vendored too, so the
+  build needs no network. `doctor norm` probes it. Without it the run stops at the filter step and
+  names that command.
 
   The assembler sees the filtered reads and nothing else does. The paths recorded for the run stay
   the raw ones, so a later `coverage` aligns the raw reads and the binners keep the
   differential-coverage signal thinning flattens. One invocation covers the whole group, because a
   read is dropped when the group already covers its k-mers.
 
-  On six cohorts of 1 to 20 samples it removed 59% to 80% of read pairs, cut peak assembly memory
-  by 54% to 81% and assembly wall clock by 29% to 54%, and recovered as many clean MAGs as
-  assembling every read. Its own pass costs 4.0 to 8.8 CPU-hours and runs on about 1.4 cores, so it
-  adds wall clock even where it saves CPU. It is off by default because one 18-sample group outside
-  that set lost 16.7 of 118 clean MAGs.
+  On six cohorts of 1 to 20 samples it removed 59% to 80% of read pairs, cut peak assembly memory by
+  54% to 81% and assembly wall clock by 29% to 54%. Clean MAGs went to 198 from 180 on the Hadza
+  sample and to 90 from 79 on the faecal-transplant series; against the truth on the four simulated
+  cohorts the high-quality genome count moved by -4 to +2
+  ([Benchmarks](benchmarks.md#filtering-reads-before-assembly)). Its own pass costs 4.0 to 8.8
+  CPU-hours and runs on about 1.4 cores, so it adds wall clock even where it saves CPU. It is off by
+  default on `assembly` because one 18-sample group outside that set lost 16.7 of 118 clean MAGs.
 
   `--filter-target` (20) is the coverage it thins towards, `--filter-k` (20, at most 32) the k-mer
   length, `--filter-per-sample-cap` (2) the cap on one sample's share of the group's kept pairs, and
@@ -157,6 +161,48 @@ fixture when given scaffolds.
 
 `-L reads.fastq --read-type {ont,ont-hq,pacbio,pacbio-hifi}` assembles with metaFlye. Several `-L`
 files are co-assembled as one dataset. `--meta` is always passed.
+
+`--long-read-assembler {metaflye,metamdbg,myloasm}` picks the assembler (default `metaflye`).
+metaMDBG and myloasm run in the opt-in `metawrap2-longasm` environment
+(`metawrap2 install-env longasm`; metaMDBG 1.4 and myloasm 0.7.1, capped below their next minor
+release because their contig headers are parsed). Each `--read-type` maps to these flags:
+
+| `--read-type` | metaFlye | metaMDBG | myloasm |
+|---|---|---|---|
+| `ont` (R9, fast basecalling) | `--nano-raw` | refused | refused |
+| `ont-hq` (R10.4+, sup/hac) | `--nano-hq` | `--in-ont` | `--nano-r10` |
+| `pacbio` (CLR) | `--pacbio-raw` | refused | refused |
+| `pacbio-hifi` | `--pacbio-hifi` | `--in-hifi` | `--hifi` |
+
+metaMDBG and myloasm document HiFi and R10 nanopore reads only, so the other two platforms are
+refused before anything runs, with a message pointing to metaFlye. `--long-read-assembler` without
+`-L` is refused too.
+
+The output is the same for all three: `final_assembly.fasta`, filtered at `-l` and sorted longest
+first, with each contig named by the assembler's own identifier (`contig_1` from metaFlye, `ctg0`
+from metaMDBG, `u253ctg` from myloasm). The assembler, its flag and the read scan go to
+`long_read_report.tsv`. The working directory is `flye/`, `metamdbg/` or `myloasm/`.
+
+`contig_circularity.tsv`, beside the assembly, holds one row per contig in it: `contig`, `length`,
+`circular` (yes/no) and the assembler's own call. metaFlye's call is the `circ.` column of
+`assembly_info.txt` (`Y`/`N`), metaMDBG's is the `circular=yes|no` header field, and myloasm's is
+the `_circular-yes|no|possibly` part of the contig's first word. myloasm writes `possibly` for a
+self-loop with low depth or other edges in the graph; it is recorded but not counted as circular.
+Short-read assemblies write no table. `bin_refinement -a final_assembly.fasta` reads it (see
+[bin_refinement](#bin_refinement)).
+
+With `--keep-graph`, myloasm's `final_contig_graph.gfa` is hard-linked as
+`assembly_graph.myloasm.gfa`; its segments carry the contig names used in `final_assembly.fasta`.
+metaMDBG writes no graph during assembly, so `metaMDBG gfa` builds one at the largest k it kept
+under `tmp/pass_k<k>/`, kept as `assembly_graph.metamdbg.gfa`. Its segments are unitigs (`utg0`);
+`metamdbg/assemblyGraph_k<k>_contigPath.tsv` maps contigs to them. `--cleanup` removes metaMDBG's
+`tmp/` and myloasm's numbered stage directories and `binary_temp/`, so build metaMDBG's graph
+before cleaning up.
+
+metaMDBG and myloasm have not been benchmarked in MetaWrap2. Their flags, output parsing, graphs
+and cleanup were checked by running each tool on simulated HiFi reads from two circular genomes.
+That run does not measure assembly quality on a real metagenome, and the nanopore path was not run.
+metaFlye stays the default until the three are compared on the same data.
 
 The platform setting (`metawrap2.longreads`) maps to Flye's `--nano-hq`, minimap2's `-x map-ont` and
 SemiBin2's `--sequencing-type=long_read`. The reads are checked against the declared platform
@@ -259,7 +305,7 @@ Prefer a completeness-only margin. Measured against the CAMI gold standards at `
 `10,5` margin on four datasets added 12 to 51 bins, of which only 1 to 4 were genuinely
 near-complete genomes; `10,0` keeps most of that gain while admitting far fewer genuinely dirty
 bins, because the contamination the estimator under-reports is exactly the contamination widening
-`-x` lets through ([Benchmarks](benchmarks.md#near-threshold-margin)).
+`-x` lets through ([Benchmarks](benchmarks.md#consolidators-given-identical-bin-sets)).
 
 **The default consolidator changed.** The default is now `--consolidator refiner`, which selects
 by score and sequence novelty. The method gated on `-c`/`-x` that was the default in 2.1.6 is
@@ -314,12 +360,12 @@ filter the stats table.
 
 **The published arms were measured with the 50% ceiling alone in force**, with no `-x` narrowing it,
 so a run at a strict `-x` delivers fewer bins than the tables below and in
-[Benchmarks](benchmarks.md#the-refiner) show. Those numbers are measurements and are
+[Benchmarks](benchmarks.md#consolidators-given-identical-bin-sets) show. Those numbers are measurements and are
 not restated for the shipped limit; read them as the method's recall at its own ceiling.
 
 **What the change is based on.** Nine arms were scored in one AMBER run per cohort against one gold
 standard on the four CAMI cohorts, counting distinct genomes recovered rather than bins
-([Benchmarks](benchmarks.md#the-refiner)). At the shipped setting, with `--max-recall` off, the
+([Benchmarks](benchmarks.md#consolidators-given-identical-bin-sets)). At the shipped setting, with `--max-recall` off, the
 method recovers more distinct genomes at both 90/5 and 70/10 than Binette, DAS Tool, MAGScoT, UniteM
 and each of the three input binners on three of the four cohorts; on CAMI2 skin it is one
 near-complete genome behind the best competing arm and ahead of all of them at the high-quality
@@ -358,7 +404,7 @@ method to use instead.
 
 `--preset {default,deep,exhaustive}` picks a binner set. `deep` adds COMEBin and trains it and
 SemiBin2 on a GPU (`--device cuda` unless `--device` is given); on a CPU COMEBin costs about 33x
-more per training epoch ([Benchmarks](benchmarks.md#3-end-to-end-pipelines)). `gpu` and `slow` are
+more per training epoch ([Benchmarks](benchmarks.md#which-preset-to-run)). `gpu` and `slow` are
 accepted as aliases of `deep`.
 
 `exhaustive` runs all six binners (metaBAT2, MaxBin2, CONCOCT, SemiBin2, VAMB and COMEBin) and, like
@@ -387,7 +433,7 @@ named without a preset. SemiBin2 and VAMB have no such message: their CPU runs c
 
 A preset never overrides a binner you named. On real per-sample assemblies the tiers are closer
 together; end to end, `default` gives 53 clean MAGs against MetaWrap1's 48 for 43.8 CPU-hours
-against 52.5, and `deep` 60 against COMEBin alone's 57. See [Benchmarks](benchmarks.md#5-binning) for both
+against 52.5, and `deep` 60 against COMEBin alone's 57. See [Benchmarks](benchmarks.md#defaults-chosen-from-measurement) for both
 designs and the choice of third binner.
 
 Binner flags:
@@ -412,6 +458,40 @@ Binner flags:
   HMMER and pplacer. `-d` follows `--device`, `-s` is passed, and `-l` is applied by pre-filtering
   the assembly when `--min-len` is above COMEBin's built-in 1000 bp. Completed stages are kept across
   `--resume`. On CPU, over three CAMI2 samples, it reached epoch 20 of 200 after 305 CPU-hours.
+  `--comebin-seed N` sets `-s` (default 1337).
+
+  COMEBin always trains with `--earlystop` and writes nothing when the early stop fires, so a run
+  that stopped at epoch 113 and one that ran all 200 epochs end with the same log lines. After
+  COMEBin finishes, binning reads the epoch lines of
+  `work_files/comebin_out/comebin_res/training.log` (the last training session in it, since the log
+  is appended to) and COMEBin's `config.yml`, prints one line such as
+  `COMEBin stopped at epoch 113 of 200 (early stop); seed 1337, device cuda:0`, and records the
+  epoch reached, the schedule length, whether it stopped early, the seed and the device in
+  `comebin_training.json` in the output directory and under `comebin_training` in
+  `run_config.json`. A log with no epoch lines is recorded as such, with the epochs left unknown,
+  and the seed and device fall back to the values MetaWrap2 passed when COMEBin wrote none. A
+  `--resume` that skips COMEBin copies the earlier summary into the new record.
+
+Memory. Before anything is aligned, binning estimates the step's peak memory from the assembly
+(contigs of at least `-l`, total length), the number of samples, the read files and the binners,
+and prints it. The peak is the largest single process, and on the runs measured it was SemiBin2:
+
+- With fewer than five samples SemiBin2 clusters without abundance features and builds a dense
+  contigs x contigs depth matrix per sample in float32, holding up to three at once. Its memory
+  grows with the square of the contig count and not with read depth. One deeply sequenced gut
+  sample, 311,234 contigs of at least 1 kb, needs one 361 GiB matrix, and the binning step peaked
+  at 365.6 GiB (369 GiB with `--preset deep`); a 3-sample faecal series of 92,227 contigs needs
+  three of 31.7 GiB and peaked at 97.3 GiB. With five or more samples no such matrix is built,
+  and four simulated cohorts of 10 to 20 samples peaked at 24 to 26 GiB.
+- The `samtools sort` buffer is a quarter of `-m` split over the sort threads, at most 2 GB per
+  thread, so about 19 GiB at eight threads however large the budget.
+
+When the part of the estimate that follows from the inputs (the SemiBin2 matrices and the sort
+buffer) is larger than `-m` / `[limits]` or the machine, binning stops before it starts, says how
+many contigs SemiBin2 would bin and which `-l` would fit. `--skip-memory-check` starts it anyway
+with a warning. When only the observed parts push the estimate over (SemiBin2's other memory, the
+cohort figure, COMEBin's 12 GB CPU peak, the aligner), it warns and starts. These figures come
+from three datasets, so they are conservative and can be wrong for very different data.
 
 SemiBin2, VAMB and COMEBin share `metawrap2-learned` (`metawrap2 install-env learned`), which ships a
 CUDA-capable pytorch. All three apply a 200 kb minimum bin size. Benchmark arms: `semibin2`,
@@ -435,14 +515,19 @@ Other options:
   cuda:0, and does not fall back to the CPU when every card is busy; the preflight lists which
   cards are free. With no `nvidia-smi`, or a driver that does not answer, the preflight says so and
   the step starts. `--device cpu` probes nothing, and `--dry-run` skips the check.
+- `--skip-memory-check` - start even when the memory estimate above does not fit; the estimate is
+  then printed as a warning.
 - `--gpu-strict` (also `--strict-gpu`) - refuse to start a learned binner on a card another
   process is using, instead of warning and sharing it. Use it for benchmark runs: a shared card
   inflates the step's wall time and its GPU trace includes the other job. Same as the global
   `metawrap2 --gpu-strict` or `[limits] gpu_strict = true`.
 - `--min-identity PERCENT` - minimum alignment identity for a read to count toward depth (default
   90). `jgi_summarize_bam_contig_depths` uses 97, which on CAMI2 GI discards half the mapped bases.
-  `--min-identity 97` reproduces a jgi table (for comparison with MetaWrap1 or metaBAT2's published
-  validation); `0` disables the filter. One set of alignments, metaBAT2 on each table:
+  `--min-identity 97` applies jgi's floor, for comparison with MetaWrap1 or metaBAT2's published
+  validation, and gives a table close to jgi's but not the same one: identity here is NM over the
+  read's query length including soft-clipped bases, where jgi divides by the aligned length, so a
+  read with a long soft clip passes a looser floor than the one asked for. `0` disables the
+  filter. One set of alignments, metaBAT2 on each table:
 
   | floor | mean depth | bins | AMBER F1 | purity | HQ | clean HQ |
   |---|---|---|---|---|---|---|
@@ -452,7 +537,7 @@ Other options:
   | ≥97 *(jgi's)* | 8.35 | 74 | 0.6371 | 0.8175 | 37 | 35 |
   | ≥99 | 1.48 | 21 | 0.2452 | 0.7904 | - | - |
 
-  Measured on one dataset with one binner; see [Benchmarks](benchmarks.md#6-coverage-estimation).
+  Measured on one dataset with one binner; see [Benchmarks](benchmarks.md#defaults-chosen-from-measurement).
 - `--aligner {minimap2,bwa,bwa-mem2}` - default minimap2. On one CAMI2 GI sample, minimap2 and bwa
   gave bins of the same quality (AMBER F1 0.4519 against 0.4493) for 1.37 CPU-hours against 7.77.
   bwa-mem2 matches bwa's depths exactly at 1.5x its speed and needs 23.6 GB of RAM against 9.8.
@@ -473,16 +558,18 @@ Other options:
   again. On one deeply sequenced sample, 287 million read pairs against a 1.2 GB assembly, that was
   13 GB of BAM and 33 GB of temporaries, a 46 GB peak for one sample; on one ordinary real sample
   it is 0.6 GB of 1.0 GB. minimap2's `.mmi` for a 154 MB assembly is 479 MB. A larger `-m` gives
-  the sort a larger buffer and so fewer, larger temporaries. The learned binners cannot read a
+  the sort a larger buffer, up to 2 GB per thread, and so fewer, larger temporaries. The learned binners cannot read a
   depth table, so a run with SemiBin2, VAMB, COMEBin or CONCOCT needs the BAMs and this is its peak
   disk. Deleting them clears the `align_reads` checkpoint, so a later `--resume` that adds a binner
   realigns.
 - `--cleanup` - delete the rest of `work_files/` as well, once every bin set is written: the
   assembly copy and its aligner index, CONCOCT's 10 kb fragments and their coverage table,
   MaxBin2's per-sample abundance files, and SemiBin2's, VAMB's and COMEBin's own output trees
-  (COMEBin's holds the augmented assemblies and alignments its training needs). The depth table is
-  kept, so a later `--resume` can add metaBAT2 or MaxBin2 without realigning. With `--keep-bams`
-  the alignments stay and the rest still goes, and the run says so. BAMs supplied with `--bams` are
+  (COMEBin's holds the augmented assemblies and alignments its training needs). The depth table file
+  is kept, but a later `--resume` that adds metaBAT2 or MaxBin2 reuses it only after a run with
+  `--keep-bams`. Without it the BAMs are already deleted and the alignment and depth checkpoints
+  cleared, so the resume realigns every sample and rebuilds the table. With `--keep-bams` the
+  alignments stay and the rest still goes, and the run says so. BAMs supplied with `--bams` are
   symlinks and are never deleted. Off by default; see
   [Intermediate files](usage.md#intermediate-files).
 
@@ -492,7 +579,7 @@ with jgi to Pearson 0.9992 on means and 0.995 on variances across 210,632 CAMI2 
 results from multi-sample runs before this table was used (including the `metabat2_maxbin2` and
 `metabat2_maxbin2_concoct` benchmark arms) were binned on invalid values; on `cami2_gi` the fix raised
 precision 0.6485 → 0.8016, ARI 0.7079 → 0.8747 and F1 0.4228 → 0.4598. See
-[Benchmarks](benchmarks.md#10-defects-found-and-fixed).
+[Benchmarks](benchmarks.md#where-the-data-is).
 
 Contigs with no A, C, G, T or U are dropped (VAMB refuses them; CAMI2's gold GI assembly has 20,
 28.9 Mbp).
@@ -500,6 +587,10 @@ Contigs with no A, C, G, T or U are dropped (VAMB refuses them; CAMI2's gold GI 
 None of the learned binners can be smoke-tested end to end on the `tiny` fixture: SemiBin2 finds no
 4000 bp contig, VAMB's 160 bins are all under 200 kb, and COMEBin trains (about four minutes on 8 CPU
 threads) then fails with *HMMsearch completed but found zero marker hits*.
+
+A binner that finds no bins leaves an empty `<binner>_bins` and the other binners continue; this includes MaxBin2 stopping on too few marker genes. `--device` takes `cpu`, `cuda`, `cuda:N` or `auto` (`gpu` means `cuda`). With `--binsplit`, SemiBin2 and VAMB bins are also written per sample to `<binner>_bins_split/<sample>/`.
+
+A stage records the options its output depends on. On `--resume`, a stage whose options changed runs again, along with every stage after it; stages recorded by 2.1.11 or earlier have no options on record and are reused.
 
 ### group_samples
 
@@ -561,7 +652,7 @@ and is worth knowing before you plan a run: below about 25 GB on the water cohor
 is capped on group size rather than grouped freely, and there a coarser grouping buys more MAGs than
 a size cap does. Those tables, the matched-k results, the
 effect of dereplication on the ranking and the rest of the caveats are in
-[Benchmarks](benchmarks.md#4-co-assembly-grouping-for-cohorts).
+[Benchmarks](benchmarks.md#choosing-which-samples-to-co-assemble).
 
 - `--grouper anneal` (default) - maximises the objective by simulated annealing and by plain hill
   climbing from the same seed, keeping whichever scores higher. Annealing beat hill climbing from
@@ -677,7 +768,7 @@ less than 256 MB per thread. `--coverage fairy` holds no per-base data and ignor
   Sketches (`sketches/<sample>.paired.bcsp`) are kept for reuse against another catalogue;
   interleaved input is sketched as single-end. On one CAMI2 GI sample through metaBAT2, fairy scored
   AMBER F1 0.212 against minimap2's 0.452 for 0.012 CPU-hours against 1.368. Cohort comparison:
-  [Benchmarks](benchmarks.md#1-cohort-support).
+  [Benchmarks](benchmarks.md#where-the-data-is).
 
   ```
   metawrap2 install-env bins
@@ -685,20 +776,19 @@ less than 256 MB per thread. `--coverage fairy` holds no per-base data and ignor
       -o cohort_coverage/ s0_1.fastq s0_2.fastq s1_1.fastq s1_2.fastq
   ```
 
-**What this step costs, and why a big group looks hung.** Depth comes from `samtools depth -a`,
-which emits one row per position per BAM, including every position at zero coverage. The row count
-is therefore the catalogue's length times the number of samples, independent of how deep the
-sequencing is, and those rows are parsed in Python. One measured case: a 1,116,321,756-base
-assembly over 18 samples is about 20.1 billion rows and took 2.96 h for one pass, around 1.9
-million rows per second, to write a 106 MB table.
+**What this step costs.** Each BAM goes through `samtools view -u -e <identity>` and
+`samtools depth`, which writes one row per covered position, so the row count grows with the
+catalogue's length, its coverage and the number of samples. `mw2depth`, a small Rust program that
+`install-env` compiles into `metawrap2-norm`, folds the rows into two sums per contig. Where it is
+not built, pandas reads the rows instead: the table is identical and the stage is about eleven
+times slower, 60.1 s against 5.3 s on 18 BAMs
+([Benchmarks](benchmarks.md#engineering-measurements)). The log says which path the run takes,
+`mw2depth (<path>)` or `pandas (mw2depth is not built)`.
 
-For essentially that whole time the `samtools` processes sit blocked writing their stdout pipe,
-because the reader is the bottleneck, and the kernel wait state is `anon_pipe_write`. That is the
-normal steady state of this step and not a stall. `ps` makes it look worse than it is: its %CPU
-column is an average over the process's whole lifetime, so a long-running job reads near zero there
-while working. **Watch the depth table's size on disk, not `ps`, before concluding that a run is
-stuck**, and expect hours on a gigabase co-assembly of many samples. Killing it discards the whole
-pass; one group measured here was killed 3.66 h in and had to start again.
+On the pandas path the `samtools` processes spend most of the run blocked writing to their stdout
+pipe (kernel wait state `anon_pipe_write`), because the reader is the bottleneck. That is the
+normal steady state of this step and not a stall. `ps` shows a low %CPU for such a job because the
+column is an average over the process's lifetime.
 
 If that cost does not fit the time available, `--coverage fairy` replaces the alignment and the
 per-base pass with sketches, in minutes rather than hours, at the accuracy shown above.
@@ -733,7 +823,7 @@ metawrap2 bin_refinement -o BIN_REFINEMENT -t 32 -c 70 -x 10 \
   genomes, run with `-c 90 -x 5` instead of filtering a 70/10 run. This gave more clean VHQ MAGs
   (≥90%, ≤5%, passes GUNC) than the 70/10 run on all six benchmark datasets: 153 against 143 on a
   Hadza gut sample, 63 against 61 on a faecal-transplant series and 247 against 242 on CAMI2 oral
-  ([Benchmarks](benchmarks.md#consolidators)). With `--consolidator dastool`, DAS Tool does not
+  ([Benchmarks](benchmarks.md#consolidators-given-identical-bin-sets)). With `--consolidator dastool`, DAS Tool does not
   receive them; they filter the consolidated set after it is re-scored.
 - `--consolidator` - how the sets are combined:
     - `refiner` (default) builds the same candidate pool as `strict-refiner` and selects from it
@@ -742,7 +832,7 @@ metawrap2 bin_refinement -o BIN_REFINEMENT -t 32 -c 70 -x 10 \
       against the bins already kept. It emits more bins than `strict-refiner`, including bins below
       `-c`, and recovers more distinct genomes against the CAMI gold standards. The measurement,
       the three caveats that travel with it and its three flags are described above, and
-      the tables are in [Benchmarks](benchmarks.md#the-refiner). `coverage`, `default` and
+      the tables are in [Benchmarks](benchmarks.md#consolidators-given-identical-bin-sets). `coverage`, `default` and
       `--coverage-consolidator` are older spellings of it, still accepted. Needs no `-a` and no
       extra env.
     - `strict-refiner` (the default in 2.1.6) adds unions and differences of overlapping input bins to the
@@ -759,7 +849,7 @@ metawrap2 bin_refinement -o BIN_REFINEMENT -t 32 -c 70 -x 10 \
       MAGs against 230 for MetaWrap1 and 260 for Binette on the Hadza sample, and 115 against
       99 and 104 on the faecal-transplant series. On CAMI2 it used 26.7-51.7 CPU-hours, less than
       MetaWrap1 (48.6-72.9) and 12-17x Binette (2.2-3.1), which scores candidates in process
-      ([Benchmarks](benchmarks.md#consolidators)).
+      ([Benchmarks](benchmarks.md#consolidators-given-identical-bin-sets)).
     - `dastool` scores input bins once on single-copy genes and aggregates in one pass. Needs
       `-a/--assembly` and its own env (`metawrap2 install-env binqc`; no database).
       `--dastool-score` is its quality floor (default 0.5); `work_files/dastool_bin_names.tsv` maps
@@ -768,7 +858,7 @@ metawrap2 bin_refinement -o BIN_REFINEMENT -t 32 -c 70 -x 10 \
   All of them share the plots, layout and GUNC; the post-consolidation cut follows the method. The
   `consolidator` comparison (`metawrap2 benchmark run cami2_gi consolidator`) prefers DAS_Tool,
   which is 7× cheaper, on a tie between `strict-refiner` and MetaWrap1's method; it now carries a
-  `refiner` arm as well, which has not been run. See [Benchmarks](benchmarks.md#7-refinement).
+  `refiner` arm as well, which has not been run. See [Benchmarks](benchmarks.md#consolidators-given-identical-bin-sets).
 - `--mw1-refinement` - MetaWrap1's method, the default up to 2.1.5. Binning_refiner hybridises
   every combination of the input sets, CheckM2 scores each of the 2^n-1 hybrid sets, and the sets
   are consolidated two at a time: for each bin, the best-scoring version among the bins sharing at
@@ -781,6 +871,9 @@ metawrap2 bin_refinement -o BIN_REFINEMENT -t 32 -c 70 -x 10 \
   completeness − W × contamination (default 5). Higher values favour cleaner, less complete bins.
   It belongs to that method and is refused with every other, including the refiner, each of which
   ranks on its own terms.
+- `-a final_assembly.fasta` - the assembly the bins came from. Needed by `--consolidator dastool`,
+  used for `recovery.tsv`, and for a long-read assembly, it gives the complete circular columns
+  below.
 - `--skip-gunc` - GUNC scores the final bins for chimerism and adds `gunc_css`/`gunc_pass` to their
   `.stats.tsv`; bins are annotated, never dropped. Skipping avoids its 6.7 GB database and 3.20
   CPU-hours on a 60-bin set (~32% on top of refinement). On the `metabat2_concoct` arm, 4 of 60 final
@@ -800,7 +893,7 @@ metawrap2 bin_refinement -o BIN_REFINEMENT -t 32 -c 70 -x 10 \
   starts, so a shared bin is scored with the same group of bins as in a one-at-a-time run. With
   CheckM1 the scores are identical; with CheckM2 one can differ by a few hundredths of a point,
   because DIAMOND's hits for a protein depend on the rest of the query file. `--checkm-jobs 1`
-  scores the sets one at a time. Timings are in [benchmarks](benchmarks.md#26-refinement-speed).
+  scores the sets one at a time. Timings are in [benchmarks](benchmarks.md#consolidators-given-identical-bin-sets).
 - `--checkm1` - score with CheckM1 instead of CheckM2, the default. CheckM2 needs less memory than
   CheckM1 on its full genome tree (pplacer holds about 34 GB per call), is faster, and is what all
   MetaWrap2 benchmarks used. CheckM1 needs `metawrap2 install-db checkm`, which is checked at the
@@ -812,6 +905,21 @@ metawrap2 bin_refinement -o BIN_REFINEMENT -t 32 -c 70 -x 10 \
   under both and keeps the one with the higher coding density. Table 4 won for 8 of 6,778 bins in 45
   CheckM2 reports, so `--checkm2-ttable 11` halves gene calling and mis-calls the rare genome that
   uses table 4.
+
+Complete circular bins. When `-a` names a long-read assembly with `contig_circularity.tsv` beside
+it, two columns are added to the final set's `.stats.tsv`:
+
+- `circular` - the bin is one contig, and the assembler called that contig circular.
+- `complete_circular` - `circular`, completeness ≥90% and contamination ≤5% (the near-complete
+  thresholds), and `gunc_pass=yes` where GUNC ran. A GUNC fail gives `no`, and a `pending` GUNC
+  cell leaves the cell blank. With `--skip-gunc` only the first three conditions apply.
+
+The existing tiers are unchanged: a complete circular bin is also counted as near-complete, and
+`quality_tier` in the `report` MAG table reads `near_complete` for it, with `complete_circular` in
+the next column. Bins from a short-read assembly never get these columns. The circularity call is
+the assembler's: a contig closed through a collapsed repeat is also called circular, and
+completeness is a marker-gene estimate. How often a complete circular bin is a closed genome has not
+been measured.
 
 Every input set is first filtered to bins between 50 kb and 20 Mb, and the count and share removed at
 each end are reported. This filter accounts for much of the recall lost in refinement. On `cami2_gi`
@@ -880,7 +988,7 @@ salmon 0.827, CoverM 0.803) for 0.126 CPU-hours (salmon 1.08, CoverM 2.37) and 1
 (CoverM 11.6 GB); salmon fit magnitude better (Pearson 0.959 vs 0.811). `depth` aligns nothing, costs
 0.013 CPU-hours, and was second on magnitude (Pearson 0.953, L1 similarity 0.799) and last on ordering
 (Spearman 0.780); use it when magnitudes matter and binning's table exists. See
-[Benchmarks](benchmarks.md#8-bin-abundance); re-measure with
+[Benchmarks](benchmarks.md#defaults-chosen-from-measurement); re-measure with
 `metawrap2 benchmark run cami2_gi quantifier`.
 
 - `--min-ani` (sylph only, default 99) - at sylph's default of 95, more than half the abundance in
@@ -973,10 +1081,19 @@ sample (genes weighted by abundance). The per-sample weight:
 | `-G/--gene-abundance` | its own abundance | the whole assembly | one extra mapping pass |
 
 Use `-a` when MAGs are the focus and `-C` without bins (the depth table covers the ~90% of contigs
-never binned). `-G` comes from `catalogue --quantify` or `quantify_function`. A `weighting` column
+never binned). `-G` comes from `catalogue --quantify`. A `weighting` column
 names which produced each row. On the dev cohort the gene-weighted profile put 33% of the signal in
 "Not Included in Pathway or Brite" against ~14% MAG-weighted. See the
 [2.1.2 release notes](https://github.com/ursky/MetaWrap2/blob/main/releases/2.1.2.md#1-functional-annotation-and-pathways).
+
+To weight by gene abundance over a catalogue, annotate the catalogue itself with
+`metawrap2 annotate -a catalogue.ffn --kofam`. Annotation calls genes again on each catalogue gene
+and names them `<gene>_1`, `<gene>_2`, and `pathways -G` counts those KOs toward the catalogue gene.
+A KO table from annotating the bins does not match, because catalogue genes carry their source
+prefix. If no sample matches, the run fails; samples that do not match are named in a warning. The
+same applies to `-a` and `-C`.
+
+`-a` takes `--abundance-kind`, `--genome-lengths` and `--bins` as in `quantify_function`; a sylph table is divided by genome length before weighting.
 
 ### report
 
@@ -993,17 +1110,28 @@ whose output was absent and what was looked for (included even when empty). Geno
 input are listed with a count. The PDF uses matplotlib's `PdfPages`, so it needs no HTML toolchain or
 network access.
 
+With several bin sets, a taxonomy or abundance row joins a bin only when its key is qualified by the bin set (`sample__bin_001`), its module's `run_config.json` names that bin set's folder, or no other bin set uses the name; other cells are blank and the footer names them. A study that ran `reassemble_bins` is reported from `reassembled_bins.stats.tsv`.
+
 ### quantify_function
 
-Sample-level gene and pathway abundance from the per-genome tables, in three files:
+Sample-level KO and pathway abundance from the per-genome tables (`-k` from `annotate`, `-a` from
+`quant_bins`, `-m` from `pathways` for pathways), in two units, one file each
+(`ko_abundance_<unit>.tsv`, `pathway_abundance_<unit>.tsv`):
 
 - relative abundance (compositional, comparable within a sample);
-- copies per genome equivalent (comparable across samples; needs `--microbial-fraction`, otherwise
-  skipped);
-- length-normalised (comparable between gene families).
+- copies per genome equivalent: the mean copy number per cell of the annotated genomes in each
+  sample, comparable across samples and independent of sequencing depth and of the table's scale. A
+  single-copy KO in every annotated genome is 1.0.
 
-`--abundance-kind` - whether genome size is divided out: `coverage` (default, already per cell) or
-`read_count` (divided by genome length). The assignable fraction is written beside the abundances.
+There is no per-kilobase unit, because a KO groups genes of different lengths. The module reads no
+gene-abundance table and writes none; per-gene abundance comes from `catalogue --quantify`.
+
+`--abundance-kind` (default `auto`) is what `-a` holds. `auto` reads the quantifier from the
+`run_config.json` quant_bins writes beside its table: sylph's `Sequence_abundance` is
+`sequence_fraction`; CoverM, salmon and depth tables are `coverage`. `sequence_fraction` and
+`read_count` are divided by genome length, taken from `--genome-lengths`, `--bins`, or the bin folder
+quant_bins recorded. A table with no record needs an explicit kind. `--microbial-fraction` is
+accepted and not used. The assignable fraction is written beside the abundances.
 
 ### catalogue
 
@@ -1011,10 +1139,11 @@ One non-redundant gene catalogue across samples, for the bin-free path. MMseqs2 
 identity over 90% of the member (`--identity`, `--coverage`).
 
 - `--quantify sample=r1,r2 ...` - maps reads to the catalogue with salmon (`--no-clip`, so poly-A
-  runs in genes are kept) and writes `gene_abundance.tsv` in the long format `quantify_function` and
+  runs in genes are kept) and writes `gene_abundance.tsv` in the long format `pathways -G` and
   `diff_abundance` read. Per-sample mapping rate goes to `gene_abundance_mapping.tsv`, with a warning
   below 50% (on the dev catalogue, 100.0% for reads from its own genes, 0.68% for unrelated gut
-  reads).
+  reads). Annotate the catalogue with `annotate -a catalogue.ffn --kofam` to get the KO table
+  `pathways -G` reads.
 - `--unit tpm` (default, comparable between genes) or `--unit reads`.
 
 See the [2.1.2 release notes](https://github.com/ursky/MetaWrap2/blob/main/releases/2.1.2.md#2-bin-free-gene-catalogue).
@@ -1049,6 +1178,11 @@ calls 5 were on a plasmid contig (one class-1 integron cassette), 1 had no eleme
 12 were undetermined. See the
 [2.1.2 release notes](https://github.com/ursky/MetaWrap2/blob/main/releases/2.1.2.md#3-antimicrobial-resistance).
 
+If AMRFinderPlus fails on every genome, the run fails and the stage is not marked done, so
+`--resume` runs it again; if it fails on some genomes, a warning names them. With
+`--skip-amrfinder --rgi` the same applies to RGI, and a failed `rgi load` is an error. When RGI runs
+alongside AMRFinderPlus, its failures are warnings.
+
 ### appraise
 
 The per-cell share of each sample's community that the bins represent, and the lineages with no
@@ -1073,6 +1207,8 @@ fewer than three labelled samples.
 
 ## Strains
 
+With three or more groups every group is tested against the reference group (the first label in alphabetical order); each row names its `term` and `contrast`, and the correction is applied within each term. `log_fold_change` is ANCOM-BC's natural-log fold change; `log2_fold_change` is the same in base 2. `--term` keeps one contrast.
+
 ### strains
 
 Within-population variation, and whether two samples carry the same strain, with inStrain. Every
@@ -1090,6 +1226,8 @@ reached popANI ≥ 99.999% but only 4 covered enough of the genome (the rest 0.1
   agreed: inStrain called bin.1, bin.2 and bin.4 the same strain; TRACS called bin.1 (5 raw SNPs, 0
   filtered, 2.0 M sites) and bin.4 (2 → 0, 190 k sites) and skipped bin.2 for coverage. See the
   [2.1.2 release notes](https://github.com/ursky/MetaWrap2/blob/main/releases/2.1.2.md#82-strains).
+  TRACS aligns reads itself, so `--backend tracs` and `both` need `--reads`, and `--bam` is
+  refused. With `--backend tracs`, a TRACS failure fails the run.
 
 ## Comparative genomics
 
@@ -1123,6 +1261,8 @@ detect missing markers, horizontal transfer or contamination. See the
 
 ## Viruses
 
+FastTree's SH-like support (0 to 1) is multiplied by 100 before `--support-threshold`; the `support_measure` column names the measure. Trees from `pangenome --msa` are named `<cluster>__msa__core_genome_alignment`.
+
 ### viruses
 
 Viral contigs (geNomad), their completeness, with host flanks trimmed off proviruses (CheckV), and
@@ -1135,3 +1275,55 @@ flagged (51 of 161 contigs on one real assembly).
   orientations, trusted arrays only (`--untrusted-arrays` for the rest). On five CAMI2 bins, 54
   spacers matched none of 161 viral contigs; contigs with no match can still have a host in the
   sample. See the [2.1.2 release notes](https://github.com/ursky/MetaWrap2/blob/main/releases/2.1.2.md#4-viruses).
+
+If CheckV fails, the run fails and the CheckV stage is not marked done. Pass `--skip-checkv` to keep
+the viral set without quality tiers.
+
+## Eukaryotes
+
+### eukaryotes
+
+Finds the eukaryotic bins in a bin folder and scores them with EukCC. CheckM2 and GUNC, which score
+every bin in `bin_refinement`, model prokaryotic genomes. Opt-in: no default run or `run` plan
+includes it, and it needs `metawrap2 install-env tiara eukcc` and `metawrap2 install-db eukcc`.
+
+```bash
+metawrap2 eukaryotes -b INITIAL_BINNING/metabat2_bins -a ASSEMBLY/final_assembly.fasta -o EUKARYOTES -t 32
+```
+
+`bin_refinement` keeps bins by their CheckM2 completeness, which is not meaningful for a eukaryote,
+so a eukaryotic bin can be missing from its output. Run this module on a binner's output folder to
+see every bin.
+
+1. Tiara classifies each contig of at least 3000 bp (its default) as eukarya, bacteria, archaea,
+   prokarya, organelle or unknown. Shorter contigs are not classified.
+2. A bin's eukaryotic fraction is its eukarya plus organelle bp over the bp Tiara classified. The
+   bin is `eukaryote` above `--min-eukaryotic-fraction` (default 0.5, a simple majority). The other
+   calls are `prokaryote`, `mixed` (mostly `unknown`) and `unclassified` (no contig of 3000 bp).
+3. EukCC (`eukcc folder --no_merge`) scores the eukaryotic bins. Bins are not merged or edited.
+4. `--gene-calls` predicts proteins in the eukaryotic bins with MetaEuk against METAEUK_DB
+   (`install-db metaeuk`, or `--metaeuk-db` for a protein FASTA or MMseqs2 database). The proteins
+   are in `metaeuk/<bin>.fas`.
+
+`eukaryotic_bins.tsv` has one row per bin: base pairs by class, `eukaryotic_fraction`, `domain`,
+EukCC's completeness, contamination and lineage, `eukcc_marker_set` (`good`, `poor` for EukCC's
+`bad_quality.tsv`, `none` when it gave no estimate) and `eukcc_quality_tier`. The tier uses the
+prokaryotic bins' thresholds (>90/<5 high, >=50/<10 medium) applied to EukCC's numbers, with no
+rRNA or tRNA search, so 90/5 bins are `high_quality_unverified_rrna`. Non-eukaryotic bins are
+`not_assessed`, and their CheckM2 scores in `bin_refinement` are unchanged. A eukaryotic bin EukCC
+did not report on is `unscored`.
+
+With `-a`, Tiara runs on the whole assembly and the log gives the bp of eukaryotic contigs and the
+share of it in eukaryotic bins.
+
+What is measured: Tiara's per-contig class and EukCC's marker-gene estimates. What is not: the 0.5
+threshold was not tuned on any data set, the module does not bin eukaryotes (the binners are the
+same as for prokaryotes), and its calls have not been compared against a truth set.
+
+| Database | Key | Download | On disk |
+|---|---|---|---|
+| `install-db eukcc` (release 2026-11) | EUKCC_DB | 6.2 GB | not measured |
+| `install-db metaeuk` (MMETSP + Uniclust90, 2020) | METAEUK_DB | 20 GB | ~30 GB (estimate) |
+
+Tiara (1.0.3) and EukCC (2.3.1, with MetaEuk 4.a0f584d) are in separate environments because
+Tiara's package pins Python 3.9 or older and EukCC needs 3.10 or 3.11.

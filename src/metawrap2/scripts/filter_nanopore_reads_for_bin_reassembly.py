@@ -30,12 +30,12 @@ import sys
 from typing import Dict, Iterator, List, Optional, TextIO
 
 from ..progress import bar
+from ..sam import reverse_complement
 from .filter_reads_for_bin_reassembly import (
     EXTRA_ALIGNMENT_FLAGS,
     FLAG_REVERSE,
     aligned,
     load_contig_bins,
-    reverse_complement,
 )
 
 __all__ = ["filter_reads", "main"]

@@ -168,9 +168,9 @@ def _samtools(env: Optional[str]) -> List[str]:
     """``samtools`` as it must be invoked - inside *env* when conda envs are in use."""
     if not env:
         return ["samtools"]
-    from .command import _run_flags
-
-    return [runner.env_manager, "run"] + _run_flags(runner.env_manager) + ["-n", env, "samtools"]
+    # The runner's own env prefix, so an env made with --prefix outside the active conda root is
+    # entered with -p, as every other tool call enters it.
+    return runner.env_prefix(env) + ["samtools"]
 
 
 @lru_cache(maxsize=4)

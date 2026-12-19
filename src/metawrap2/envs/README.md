@@ -43,6 +43,9 @@ Built by name, for example `metawrap2 install-env gtdbtk`, or with all the other
 | `rgi.yaml` | `metawrap2-rgi` | `amr --rgi` | Pins older dependencies than AMRFinderPlus |
 | `tracs.yaml` | `metawrap2-tracs` | `strains --backend tracs` | Pins an older scientific-Python stack than inStrain |
 | `eggnog.yaml` | `metawrap2-eggnog` | `annotate --eggnog` | eggNOG-mapper imports `distutils` and needs Python below 3.12 |
+| `tiara.yaml` | `metawrap2-tiara` | `eukaryotes` | Tiara 1.0.3 pins Python 3.9 or older and pytorch 1.7 |
+| `eukcc.yaml` | `metawrap2-eukcc` | `eukaryotes` | EukCC 2.3.1 needs Python 3.10 or 3.11 and pins MetaEuk 4.a0f584d |
+| `longasm.yaml` | `metawrap2-longasm` | `assembly --long-read-assembler metamdbg` or `myloasm` | Keeps the reads env and its lockfile unchanged; metaFlye stays the default there |
 | `benchmark-amber.yaml` | `metawrap2-benchmark-amber` | `benchmark score` | Benchmark only; pins matplotlib below 3.9 |
 
 The default binners include SemiBin2, so `quickstart` also builds `metawrap2-learned`. Its pytorch

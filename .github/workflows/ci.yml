@@ -93,10 +93,15 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
 
+      # pytest, pytest-xdist and pytest-cov come from the dev extras, whose bounds hold each to
+      # one major; dev/check_release.sh refuses to run the suite under any other.
       - name: Install package (dev extras)
         run: |
           python -m pip install --upgrade pip
-          pip install -e ".[dev]" pytest-cov
+          pip install -e ".[dev]"
+
+      - name: Test stack versions
+        run: python -m pytest --version && python -m pip show pytest-xdist pytest-cov | grep -E "^(Name|Version)"
 
       # No METAWRAP2_CONFIG here: tests/conftest.py pins use_conda_envs per test, so the suite does
       # not depend on the machine's config. (Writing one here once let the suite pass in CI and fail

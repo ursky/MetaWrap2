@@ -43,6 +43,7 @@ from ..sam import (
     SECOND_IN_PAIR,
     SEQ,
     UNMAPPED,
+    reverse_complement,
 )
 
 #: The FLAG bits this converter tests, from `metawrap2.sam` so that every module reading SAM tests
@@ -54,15 +55,6 @@ SECONDARY_FLAGS = NOT_THE_READ_ITSELF
 REVERSE_FLAG = REVERSE
 FIRST_IN_PAIR_FLAG = FIRST_IN_PAIR
 SECOND_IN_PAIR_FLAG = SECOND_IN_PAIR
-
-#: Complement of every base an aligner can write, the lower-case forms included. N and anything
-#: else map to themselves.
-_COMPLEMENT = str.maketrans("ACGTUNacgtunRYKMBVDHrykmbvdh", "TGCAANtgcaanYRMKVBHDyrmkvbhd")
-
-
-def reverse_complement(seq: str) -> str:
-    """Reverse complement of *seq*, leaving characters with no complement as they are."""
-    return seq.translate(_COMPLEMENT)[::-1]
 
 
 def _flag(line: str) -> int:

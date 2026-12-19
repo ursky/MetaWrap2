@@ -39,7 +39,7 @@ def _read(path):
 
 def test_every_flag_set_keeps_the_value_its_module_held_before_it_moved():
     assert depth.EXCLUDED_FLAGS == 0x4 | 0x100 | 0x200 | 0x400
-    assert blob.EXCLUDED_FLAGS == 0x4 | 0x100 | 0x200 | 0x400 | 0x800
+    assert blob.EXCLUDED_FLAGS == 0x4 | 0x100 | 0x200 | 0x400
     assert short.EXTRA_ALIGNMENT_FLAGS == 0x100 | 0x800
     assert s2f.SECONDARY_FLAGS == 0x100 | 0x800
     assert s2f.UNMAPPED_FLAG == 0x4
@@ -47,21 +47,42 @@ def test_every_flag_set_keeps_the_value_its_module_held_before_it_moved():
     assert (s2f.FIRST_IN_PAIR_FLAG, s2f.SECOND_IN_PAIR_FLAG) == (0x40, 0x80)
 
 
-def test_the_two_definitions_of_which_records_count_differ_only_by_supplementary():
-    """The depth table counts supplementary records and the blobplot coverage column does not.
+def test_the_depth_table_and_the_blobplot_coverage_column_count_the_same_records():
+    """Both count supplementary records; the blobplot excluded them until 2.1.12.
 
     `samtools depth -G 1796` reports depth over a supplementary record's positions as well as its
-    primary's, so the one bit is a real difference between the two columns and not a typo in one of
-    them. Asserted so that changing either set means changing this test.
+    primary's, so excluding them put the blobplot's coverage below the depth table's.
     """
-    assert sam.EXCLUDED_FROM_COVERAGE == sam.EXCLUDED_FROM_DEPTH | sam.SUPPLEMENTARY
-    assert sam.EXCLUDED_FROM_COVERAGE ^ sam.EXCLUDED_FROM_DEPTH == sam.SUPPLEMENTARY
+    assert blob.EXCLUDED_FLAGS == depth.EXCLUDED_FLAGS == sam.EXCLUDED_FROM_DEPTH
+    assert not sam.EXCLUDED_FROM_DEPTH & sam.SUPPLEMENTARY
 
 
 def test_the_names_the_nanopore_filter_imports_are_still_exported():
     """`filter_nanopore_reads_for_bin_reassembly` takes its flags from the short-read filter."""
     assert nano.EXTRA_ALIGNMENT_FLAGS == sam.NOT_THE_READ_ITSELF
     assert nano.FLAG_REVERSE == sam.REVERSE
+
+
+def test_the_three_converters_share_one_complement_table_covering_every_iupac_code():
+    """The reassembly filters used a table of ``ACGTacgtNn`` while `sam_to_fastq` had the IUPAC
+    set, so the same reverse-strand record came out of the two differently."""
+    assert short._reverse_complement is sam.reverse_complement
+    assert nano.reverse_complement is sam.reverse_complement
+    assert s2f.reverse_complement is sam.reverse_complement
+    pairs = {
+        "A": "T", "C": "G", "G": "C", "T": "A", "R": "Y", "Y": "R", "S": "S", "W": "W",
+        "K": "M", "M": "K", "B": "V", "V": "B", "D": "H", "H": "D", "N": "N",
+    }  # fmt: skip
+    for base, complement in pairs.items():
+        assert sam.reverse_complement(base) == complement
+        assert sam.reverse_complement(base.lower()) == complement.lower()
+    assert sam.reverse_complement("U") == "A"
+    assert sam.reverse_complement("ACGRYKMBDHVN") == "NBDHVKMRYCGT"
+    # Anything that is not a nucleotide code is left as it is.
+    assert sam.reverse_complement("A*.-") == "-.*T"
+    # Applying the table twice gives back the read, for every code except U.
+    codes = "ACGTRYSWKMBDHVNacgtryswkmbdhvn"
+    assert sam.reverse_complement(sam.reverse_complement(codes)) == codes
 
 
 def test_a_reference_span_counts_only_operations_that_consume_a_reference_and_a_read_base():

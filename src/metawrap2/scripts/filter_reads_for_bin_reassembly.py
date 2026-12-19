@@ -63,6 +63,7 @@ from ..sam import (
 )
 from ..sam import edit_distance as mismatches
 from ..sam import is_aligned as aligned
+from ..sam import reverse_complement as _reverse_complement
 
 # The FLAG bits this filter tests, from `metawrap2.sam` so that every module reading SAM tests the
 # same bits. The names are kept because filter_nanopore_reads_for_bin_reassembly imports them.
@@ -83,13 +84,7 @@ FLAG_SUPPLEMENTARY = SUPPLEMENTARY
 #: would replace the real forward mate and be paired with the wrong reverse mate.
 EXTRA_ALIGNMENT_FLAGS = NOT_THE_READ_ITSELF
 
-_COMPLEMENT = str.maketrans("ACGTacgtNn", "TGCAtgcaNn")
-
 STYLES = ("strict", "permissive")
-
-
-def reverse_complement(seq: str) -> str:
-    return seq.translate(_COMPLEMENT)[::-1]
 
 
 def load_contig_bins(bin_folder: str) -> Dict[str, str]:
@@ -203,7 +198,7 @@ def as_fastq(fields: List[str], mate: int) -> str:
     """One FASTQ record for a SAM line, restored to the original read orientation."""
     seq, qual = fields[SEQ], fields[QUAL]
     if int(fields[FLAG_FIELD]) & FLAG_REVERSE:
-        seq = reverse_complement(seq)
+        seq = _reverse_complement(seq)
         qual = qual[::-1]
     return "@%s/%d\n%s\n+\n%s\n" % (fields[QNAME], mate, seq, qual)
 

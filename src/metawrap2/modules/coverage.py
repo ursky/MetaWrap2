@@ -500,10 +500,23 @@ def _index_kept_bams(bams: Sequence[str], threads: int, env: Optional[str]) -> N
         run(fill_command(SAMTOOLS_INDEX, threads=threads, bam=bam), env=env, tool="samtools index")
 
 
+def _bam_header(env: Optional[str], bam: str) -> str:
+    """*bam*'s SAM header, or a clear error when samtools could not read it.
+
+    ``capture_in_env`` returns an empty string when the command fails, and an empty header reads as
+    a BAM with no contigs: the depth stage then has nothing to rename or measure and says nothing.
+    Every BAM this module reads has at least one ``@SQ`` line, so empty means unreadable.
+    """
+    header = capture_in_env(env, ["samtools", "view", "-H", bam])
+    if not header.strip() and not dry_run():
+        error("samtools could not read the header of %s; the BAM is missing or damaged." % bam)
+    return header
+
+
 def bam_references(bam: str, env: Optional[str]) -> List[Tuple[str, int]]:
     """``(name, length)`` for every reference in *bam*'s header, in header order."""
     out: List[Tuple[str, int]] = []
-    for line in capture_in_env(env, ["samtools", "view", "-H", bam]).splitlines():
+    for line in _bam_header(env, bam).splitlines():
         if not line.startswith("@SQ\t"):
             continue
         name = length = None
@@ -589,7 +602,7 @@ def split_bams(
                 env=env,
                 tool="samtools view",
             )
-            header = capture_in_env(env, ["samtools", "view", "-H", target])
+            header = _bam_header(env, target)
             plain, renamed = plain_header(header, assembly.label, separator)
             if renamed:
                 header_path = target + ".plain.sam"
@@ -658,7 +671,7 @@ def _deprefix_kept_bams(
         "binners see the contig names of the assembly and depth table" % (label, separator)
     )
     for bam in bams:
-        header = capture_in_env(env, ["samtools", "view", "-H", bam])
+        header = _bam_header(env, bam)
         rewritten, renamed = plain_header(header, label, separator)
         if not renamed:
             continue
@@ -850,16 +863,25 @@ def main(argv: List[str]) -> int:
                 # -t and -m are this run's whole budget, already capped by [limits], and the stage
                 # divides them between the BAMs it measures at once: a cohort's BAMs are measured
                 # in parallel and the budget is what says how many at a time.
-                _depth.write_depth_table(
-                    bams,
-                    depth_table,
-                    samples=[os.path.splitext(os.path.basename(b))[0] for b in bams],
-                    env=env,
-                    threads=args.threads,
-                    memory_gb=args.memory,
-                    percent_identity=args.min_identity,
-                )
-                ckpt.done("depth_table")
+                if dry_run():
+                    # The alignments were planned, not run, so there are no BAMs to measure; the
+                    # depth stage raised "no BAMs given" on every --dry-run before this.
+                    comm(
+                        "(dry run) would measure every contig's depth in each BAM into %s"
+                        % depth_table
+                    )
+                    ckpt.done("depth_table")
+                else:
+                    _depth.write_depth_table(
+                        bams,
+                        depth_table,
+                        samples=[os.path.splitext(os.path.basename(b))[0] for b in bams],
+                        env=env,
+                        threads=args.threads,
+                        memory_gb=args.memory,
+                        percent_identity=args.min_identity,
+                    )
+                    ckpt.done("depth_table")
             else:
                 comm("skipping the depth table (already built; --resume)")
 

@@ -592,11 +592,19 @@ def _quantify_sylph(args: argparse.Namespace, pairs: list, table: str, env, ckpt
         # sylph names the sketches (forward read name + .paired.sylsp), so collect them from the
         # directory. Check the count: a sample sylph did not sketch would otherwise become a column
         # of zeroes.
-        sketches = sorted(
-            os.path.join(sketch_dir, name)
-            for name in os.listdir(sketch_dir)
-            if name.endswith(".sylsp")
-        )
+        if dry_run():
+            # A dry run sketched nothing, so name the sketches sylph would write rather than read a
+            # directory that is empty, which made every --dry-run of the sylph path fail here.
+            sketches = sorted(
+                os.path.join(sketch_dir, os.path.basename(r1) + ".paired.sylsp")
+                for _, r1, _ in pairs
+            )
+        else:
+            sketches = sorted(
+                os.path.join(sketch_dir, name)
+                for name in os.listdir(sketch_dir)
+                if name.endswith(".sylsp")
+            )
         if len(sketches) != len(pairs):
             error(
                 "sylph sketched %d sample(s) from %d pair(s) of read files. Its sketches are in %s"

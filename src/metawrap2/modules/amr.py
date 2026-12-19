@@ -29,6 +29,7 @@ from ..cliformat import make_parser
 from ..config import MODULE_ENVS, env_prefix, load_settings
 from ..constants import FASTA_EXTENSIONS, TSV_SUFFIX
 from ..io.seqio import contig_id, iter_fasta
+from ..outputs import require_some_succeeded
 from ..progress import bar
 from ._common import (
     Raw,
@@ -451,8 +452,14 @@ def _amrfinder_version(env: Optional[str]) -> Optional[str]:
     return result.stdout.strip() or None
 
 
-def _run_rgi(args, settings, todo: List[Tuple[str, str]]) -> List[_amr.ArgCall]:
+def _run_rgi(
+    args, settings, todo: List[Tuple[str, str]], only_backend: bool = False
+) -> List[_amr.ArgCall]:
     """Screen every genome with RGI against CARD, and return its calls.
+
+    With *only_backend* (``--skip-amrfinder``), a failed ``rgi load`` or RGI failing on every
+    genome stops the run, since the tables would otherwise be header-only and read as no
+    resistance genes. Alongside AMRFinderPlus, the same failures are warnings and its calls stand.
 
     CARD is loaded once into a localDB owned by this run, not into the conda environment, so runs
     with different CARD versions do not overwrite each other. RGI runs from that directory because
@@ -483,12 +490,22 @@ def _run_rgi(args, settings, todo: List[Tuple[str, str]]) -> List[_amr.ArgCall]:
         cwd=work,
     )
     if rc != 0:
+        if only_backend:
+            error(
+                "`rgi load` failed, and RGI is the only backend (--skip-amrfinder), so no genome "
+                "was screened. Check the CARD database at %s." % card_json
+            )
         warning("`rgi load` failed, so RGI adds no calls; the AMRFinderPlus calls are kept")
         return []
 
     calls: List[_amr.ArgCall] = []
+    rgi_failed: List[str] = []
     for name, path in bar(todo, desc="rgi", unit=" genome", total=len(todo)):
         prefix = os.path.join(reports, name)
+        table = prefix + ".txt"
+        # As for AMRFinderPlus: an earlier run's table must not stand in for a failed genome.
+        if os.path.lexists(table):
+            os.remove(table)
         rc = run(
             fill_command(RGI_MAIN, genome=path, prefix=prefix, threads=args.threads),
             env=env,
@@ -496,11 +513,31 @@ def _run_rgi(args, settings, todo: List[Tuple[str, str]]) -> List[_amr.ArgCall]:
             check=False,
             cwd=work,
         )
-        table = prefix + ".txt"
         if rc != 0 or not os.path.isfile(table):
-            warning("RGI failed on %s; that genome has AMRFinderPlus' calls only" % name)
+            rgi_failed.append(name)
+            warning(
+                "RGI failed on %s; %s"
+                % (
+                    name,
+                    (
+                        "that genome has no calls"
+                        if only_backend
+                        else "that genome has " "AMRFinderPlus' calls only"
+                    ),
+                )
+            )
             continue
         calls.extend(_amr.parse_rgi(table, name, _contig_lengths(path), version))
+    if only_backend:
+        require_some_succeeded(
+            "RGI",
+            len(todo),
+            rgi_failed,
+            unit="genome",
+            cause="Check the CARD database at %s and the log of the first failure." % card_json,
+        )
+    elif rgi_failed and len(rgi_failed) >= len(todo):
+        warning("RGI failed on every genome, so the tables hold AMRFinderPlus' calls only")
     comm("RGI made %d call(s) across %d genome(s)" % (len(calls), len(todo)))
     return calls
 
@@ -563,8 +600,13 @@ def main(argv: List[str]) -> int:
             ident = Raw(
                 " --ident_min %g" % args.min_identity if args.min_identity is not None else ""
             )
+            amrfinder_failed: List[str] = []
             for name, path in bar(todo, desc="screening", unit=" genome", total=len(todo)):
                 report = os.path.join(reports, name + TSV_SUFFIX)
+                # A report left by an earlier run would be read as this run's result for a genome
+                # AMRFinderPlus now fails on, here and by a later --resume.
+                if not dry_run() and os.path.lexists(report):
+                    os.remove(report)
                 rc = run(
                     fill_command(
                         AMRFINDER,
@@ -579,12 +621,23 @@ def main(argv: List[str]) -> int:
                     tool="amrfinder",
                     check=False,
                 )
-                if rc != 0:
-                    warning("AMRFinderPlus failed on %s. Proceeding with the rest." % name)
-                    continue
                 if dry_run():
                     continue
+                if rc != 0 or not os.path.isfile(report):
+                    amrfinder_failed.append(name)
+                    warning("AMRFinderPlus failed on %s. Proceeding with the rest." % name)
+                    continue
                 all_calls.extend(_amr.parse_amrfinder(report, name, _contig_lengths(path), version))
+            # All genomes failing is not "no resistance genes": the tables would be header-only
+            # either way, so the step stops instead of being recorded as done.
+            require_some_succeeded(
+                "AMRFinderPlus",
+                len(todo),
+                amrfinder_failed,
+                unit="genome",
+                cause="Check the database at %s (a database from another AMRFinderPlus version "
+                "fails every genome) and the log of the first failure." % db,
+            )
             ckpt.done("amrfinder")
         else:
             comm("re-reading existing AMRFinderPlus reports (--resume)")
@@ -596,7 +649,9 @@ def main(argv: List[str]) -> int:
                     )
 
         if args.rgi and not dry_run():
-            all_calls.extend(_run_rgi(args, settings, todo))
+            # With --skip-amrfinder, RGI is the only backend, and its failing on every genome
+            # stops the run. Otherwise the AMRFinderPlus calls stand and its failures are warned.
+            all_calls.extend(_run_rgi(args, settings, todo, only_backend=args.skip_amrfinder))
 
         if dry_run():
             if args.rgi:

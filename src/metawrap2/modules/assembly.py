@@ -15,6 +15,11 @@ filter. `--aligner` picks it from the registry `binning` and `blobology` use
 :mod:`metawrap2.readfilter`. It is off by default here and the assemblers are the only consumers of
 the filtered pair; `metawrap2 filter_reads` runs the same filter on its own reads.
 
+Long reads (`-L`) are assembled with metaFlye by default, or with metaMDBG or myloasm
+(`--long-read-assembler`). Each one's contigs are renamed to the assembler's own identifier and
+filtered like the short-read paths into `final_assembly.fasta`, and the assembler's circularity
+calls go to `contig_circularity.tsv` beside it (:mod:`metawrap2.circular`).
+
 `--keep-graph` puts each assembler's assembly graph at a fixed, named path in the output
 directory, for plasmid-aware or graph-aware binners. Without it the graphs stay inside the
 assemblers' own directories under different names, and MEGAHIT writes none. It is off by default
@@ -34,6 +39,7 @@ import re
 import shutil
 from typing import Dict, List, Optional
 
+from .. import circular as _circular
 from .. import cleanup as _cleanup
 from .. import limits as _limits
 from .. import longreads as _long
@@ -42,6 +48,7 @@ from ..aligners import ALIGNERS, INDEX_SUFFIXES, index_path, with_index_batch
 from ..cliformat import make_parser
 from ..config import MODULE_ENVS, load_settings
 from ..constants import TSV_SUFFIX
+from ..io.seqio import iter_fasta
 from ..limits import human
 from ..pyrun import PY
 from ..scripts import fix_megahit_contig_naming, rm_short_contigs, sort_contigs
@@ -65,6 +72,7 @@ from ._common import (
     listdir,
     make_checkpoint,
     memory_arg,
+    optional_env_for,
     output_existed,
     quoted_words,
     require_file,
@@ -152,6 +160,15 @@ HYBRID_ALIGNER = "bwa"
 # --keep-haplotypes is not passed: it keeps strain variants as separate contigs, which binning puts
 # in the same bin and CheckM2 counts as contamination.
 FLYE = "flye {flag} {reads} --meta --out-dir {out} --threads {threads}"
+# metaMDBG and myloasm, `--long-read-assembler metamdbg|myloasm`. Both take several read files as
+# one dataset, and the platform flag again comes from metawrap2.longreads. Neither is given a
+# memory ceiling; neither has an option for one.
+METAMDBG = "metaMDBG asm {flag} {reads} --out-dir {out} --threads {threads}"
+MYLOASM = "myloasm {reads} {flag} -o {out} -t {threads}"
+# metaMDBG writes no graph during `asm`; `metaMDBG gfa` builds one afterwards from its tmp/
+# directory, at one of the k values it kept (`--k 0` lists them). The largest is the resolution
+# the contigs were built at, as with MEGAHIT's largest k.
+METAMDBG_GFA = "metaMDBG gfa --assembly-dir {out} --k {k} --threads {threads}"
 # Flye's default of one polishing round is kept, so the FLYE template passes no --iterations.
 # A constant naming the number used to sit here as if it were a knob, and nothing read it.
 # --keep-graph: the graph each assembler writes, and the name it is kept under.
@@ -166,11 +183,20 @@ FLYE = "flye {flag} {reads} --meta --out-dir {out} --threads {threads}"
 # and metaSPAdes and metaFlye both name their graph assembly_graph.gfa.
 SPADES_GRAPH = "assembly_graph_with_scaffolds.gfa"
 FLYE_GRAPH = "assembly_graph.gfa"
+# myloasm's final graph has one segment per contig in assembly_primary.fa, under the same u<n>ctg
+# names final_assembly.fasta uses. metaMDBG's graph has unitig segments (utg<n>); the
+# assemblyGraph_k<k>_contigPath.tsv beside it maps each contig to its unitigs.
+MYLOASM_GRAPH = "final_contig_graph.gfa"
+#: ``tmp/pass_k<k>/assembly_graph.gfa``: the k values metaMDBG can build a GFA for.
+METAMDBG_PASS_DIR = re.compile(r"^pass_k(\d+)$")
+METAMDBG_TMP = "tmp"
 MEGAHIT_INTERMEDIATES = "intermediate_contigs"
 KEPT_GRAPHS: Dict[str, str] = {
     "megahit": "assembly_graph.megahit.fastg",
     "metaspades": "assembly_graph.metaspades.gfa",
     "flye": "assembly_graph.flye.gfa",
+    "metamdbg": "assembly_graph.metamdbg.gfa",
+    "myloasm": "assembly_graph.myloasm.gfa",
 }
 #: ``k<k>.contigs.fa`` in MEGAHIT's intermediates, the files the FASTG is built from.
 MEGAHIT_K_CONTIGS = re.compile(r"^k(\d+)\.contigs\.fa$")
@@ -180,7 +206,9 @@ MEGAHIT_K_CONTIGS = re.compile(r"^k(\d+)\.contigs\.fa$")
 # directory per k after a successful run; `before_rr.fasta` is the assembly before repeat
 # resolution and `long_scaffolds.fasta` the filtered reference the hybrid path remaps against.
 # MEGAHIT keeps `intermediate_contigs/`, the per-k contigs its final assembly came from. metaFlye
-# keeps its numbered stage directories. The hybrid path writes the reads metaSPAdes could not place
+# keeps its numbered stage directories, myloasm its numbered stage directories and binary_temp/,
+# metaMDBG its tmp/ (which `metaMDBG gfa` reads, as contig2fastg reads MEGAHIT's intermediates). The
+# hybrid path writes the reads metaSPAdes could not place
 # as an uncompressed FASTQ, and --filter-reads writes the thinned pair the assemblers read.
 #
 # Left alone: final_assembly.fasta, each assembler's own assembly (scaffolds.fasta,
@@ -192,6 +220,9 @@ SPADES_SPENT_FILES = ("long_scaffolds.fasta", "before_rr.fasta", "unused_by_meta
 SPADES_K_DIR = re.compile(r"^K\d+$")
 #: metaFlye's numbered stage directories, ``00-assembly`` through ``40-polishing``.
 FLYE_STAGE_DIR = re.compile(r"^\d\d-")
+#: myloasm's stage directories, ``0-cleaning_and_unitigs`` through ``3-mapping``.
+MYLOASM_STAGE_DIR = re.compile(r"^\d-")
+MYLOASM_SPENT_DIRS = ("binary_temp",)
 # ───────────────────────────────────────────────────────────────────────────────────────────
 
 
@@ -209,15 +240,24 @@ def _parse_args(argv: List[str]) -> argparse.Namespace:
         "--long-reads",
         nargs="+",
         metavar="FILE",
-        help="long-read fastq/fasta (gzip accepted), assembled with metaFlye. Several files are "
-        "assembled together as one dataset (a co-assembly); there is no need to concatenate them",
+        help="long-read fastq/fasta (gzip accepted), assembled with metaFlye unless "
+        "--long-read-assembler says otherwise. Several files are assembled together as one "
+        "dataset (a co-assembly); there is no need to concatenate them",
+    )
+    p.add_argument(
+        "--long-read-assembler",
+        choices=sorted(_long.ASSEMBLERS),
+        default=None,
+        help="assembler for -L reads (default %s). metamdbg and myloasm take pacbio-hifi and "
+        "ont-hq reads only, and run in the opt-in env from `metawrap2 install-env longasm`. "
+        "Neither has been benchmarked against metaFlye in MetaWrap2" % _long.DEFAULT_ASSEMBLER,
     )
     p.add_argument(
         "--read-type",
         choices=sorted(_long.READ_TYPES),
         default=_long.DEFAULT_READ_TYPE,
-        help="long-read platform (default: %(default)s). It sets Flye's error model and the "
-        "minimap2 preset used downstream; the run checks the read lengths against it",
+        help="long-read platform (default: %(default)s). It sets the assembler's error model and "
+        "the minimap2 preset used downstream; the run checks the read lengths against it",
     )
     p.add_argument("-o", "--output", required=True, help="output directory")
     memory_arg(p)
@@ -262,8 +302,9 @@ def _parse_args(argv: List[str]) -> argparse.Namespace:
         action="store_true",
         help="keep each assembler's assembly graph as a named file in the output directory, for "
         "tools that need a graph (plasmid-aware and graph-aware binners, Hi-C placement). "
-        "metaSPAdes' and metaFlye's GFA files are hard-linked and use no extra disk (121 MB and "
-        "2.3 MB measured). MEGAHIT writes no graph, so one is built with megahit_toolkit "
+        "metaSPAdes', metaFlye's and myloasm's GFA files are hard-linked and use no extra disk "
+        "(121 MB and 2.3 MB measured for the first two). metaMDBG's is built with `metaMDBG gfa` "
+        "at the largest k it kept. MEGAHIT writes no graph, so one is built with megahit_toolkit "
         "contig2fastg from MEGAHIT's intermediate_contigs: 235 MB and 2 seconds of one core for a "
         "117 MB assembly. Off by default. Nothing is deleted either way, and --resume "
         "--keep-graph adds the graph to a finished assembly",
@@ -293,7 +334,8 @@ def _parse_args(argv: List[str]) -> argparse.Namespace:
     _cleanup.add_cleanup_arg(
         p,
         "the assemblers' intermediate files (metaSPAdes' per-k directories and its corrected "
-        "reads, MEGAHIT's intermediate_contigs, metaFlye's stage directories, the hybrid path's "
+        "reads, MEGAHIT's intermediate_contigs, metaFlye's and myloasm's stage directories, "
+        "metaMDBG's tmp/, the hybrid path's "
         "unused_by_metaspades.fastq, and the thinned pair --filter-reads wrote)",
         kept="Each assembler's own assembly, the assembly graphs and every log are kept.",
     )
@@ -307,7 +349,7 @@ def cleanup_targets(out_dir: str, megahit_out: str, spades_out: str, flye_out: s
     Every path is inside *out_dir*, and none of them is a declared input or output of any step in
     the study driver's plan: `metawrap2.commands.run` declares an assembly step's reads as its
     inputs and ``final_assembly.fasta`` as its output, and no step declares anything under
-    ``metaspades/``, ``megahit/``, ``flye/`` or ``filtered_reads/``. The paths that do not exist
+    ``metaspades/``, ``megahit/``, ``flye/``, ``metamdbg/``, ``myloasm/`` or ``filtered_reads/``. The paths that do not exist
     for a given run are dropped by the cleaner.
     """
     targets = [
@@ -328,6 +370,13 @@ def cleanup_targets(out_dir: str, megahit_out: str, spades_out: str, flye_out: s
     targets += [
         os.path.join(flye_out, name) for name in listdir(flye_out) if FLYE_STAGE_DIR.match(name)
     ]
+    myloasm_out = os.path.join(out_dir, _long.ASSEMBLERS["myloasm"].out_dir)
+    targets += [
+        os.path.join(myloasm_out, name)
+        for name in listdir(myloasm_out)
+        if MYLOASM_STAGE_DIR.match(name) or name in MYLOASM_SPENT_DIRS
+    ]
+    targets.append(os.path.join(out_dir, _long.ASSEMBLERS["metamdbg"].out_dir, METAMDBG_TMP))
     return targets
 
 
@@ -674,14 +723,31 @@ def _run_megahit(args, env, megahit_out, spades_out, hybrid, settings):
 
 def _run_flye(args, env, flye_out, settings):
     """Assemble the long reads with metaFlye, after checking they are what the user said they are."""
-    announcement("ASSEMBLING LONG READS WITH METAFLYE")
-    spec = _long.resolve(args.read_type)
-    comm("%s: %s" % (spec.name, spec.description))
+    _run_long_reads(args, env, flye_out, "metaflye")
+
+
+def long_read_command(assembler: str, read_type: str, reads, out: str, threads) -> str:
+    """The command line that assembles *reads* with *assembler*, with the platform's flag.
+
+    Raises :class:`metawrap2.longreads.UnsupportedPlatform` for a platform the assembler has no
+    mode for.
+    """
+    flag = _long.assembler_flag(assembler, read_type)
+    template = {"metaflye": FLYE, "metamdbg": METAMDBG, "myloasm": MYLOASM}[assembler]
+    return fill_command(template, flag=flag, reads=quoted_words(reads), out=out, threads=threads)
+
+
+def _run_long_reads(args, env, out_dir, assembler: str):
+    """Assemble the long reads with *assembler*, after checking they fit the declared platform."""
+    spec = _long.ASSEMBLERS[assembler]
+    announcement("ASSEMBLING LONG READS WITH %s" % spec.label.upper())
+    platform = _long.resolve(args.read_type)
+    comm("%s: %s" % (platform.name, platform.description))
     reads = _long.coassembly_inputs(args.long_reads)
     if not reads:
         error("none of the long-read files given exist")
     if len(reads) > 1:
-        comm("%d read files, assembled together by Flye as one dataset" % len(reads))
+        comm("%d read files, assembled together by %s as one dataset" % (len(reads), spec.label))
 
     rows = []
     for path in reads:
@@ -699,7 +765,11 @@ def _run_flye(args, env, flye_out, settings):
         )
         for note in notes:
             warning(note)
-        rows.append(_long.read_report_row(os.path.basename(path), args.read_type, stats, notes))
+        rows.append(
+            _long.read_report_row(
+                os.path.basename(path), args.read_type, stats, notes, assembler=assembler
+            )
+        )
 
     report = os.path.join(args.output, "long_read_report" + TSV_SUFFIX)
     if not dry_run():
@@ -713,21 +783,85 @@ def _run_flye(args, env, flye_out, settings):
         comm("-> %s" % report)
 
     run(
-        fill_command(
-            FLYE,
-            flag=spec.flye_flag,
-            reads=quoted_words(reads),
-            out=flye_out,
-            threads=args.threads,
-        ),
+        long_read_command(assembler, args.read_type, reads, out_dir, args.threads),
         env=env,
-        tool="flye",
+        tool={"metaflye": "flye", "metamdbg": "metaMDBG", "myloasm": "myloasm"}[assembler],
     )
+    log = {"metaflye": "flye.log", "metamdbg": "metaMDBG.log", "myloasm": "myloasm_*.log"}
     expect_file(
-        os.path.join(flye_out, "assembly.fasta"),
-        "metaFlye produced no assembly. Its own log is %s/flye.log" % flye_out,
+        os.path.join(out_dir, spec.contigs),
+        "%s produced no assembly. Its own log is %s/%s" % (spec.label, out_dir, log[assembler]),
     )
     comm(_long.LONG_READ_CAVEAT)
+
+
+def long_read_contigs(assembler: str, out_dir: str) -> List[_circular.ContigCall]:
+    """Every contig *assembler* wrote, under its final name, with its circularity call.
+
+    The sequences are not returned; :func:`_format_long_reads` reads them again. A contig with no
+    call (a Flye contig missing from ``assembly_info.txt``, a header without the field) is
+    recorded as not circular with an empty call.
+    """
+    spec = _long.ASSEMBLERS[assembler]
+    flye_calls = (
+        _long.flye_circularity(os.path.join(out_dir, _long.FLYE_INFO))
+        if assembler == "metaflye"
+        else {}
+    )
+    calls = []
+    for header, seq in iter_fasta(os.path.join(out_dir, spec.contigs)):
+        name = _long.contig_name(assembler, header)
+        raw = (
+            flye_calls.get(name)
+            if assembler == "metaflye"
+            else _long.header_circularity(assembler, header)
+        )
+        calls.append(
+            _circular.ContigCall(
+                contig=name,
+                length=len(seq),
+                circular=_long.is_circular(assembler, raw),
+                assembler_call=raw or "",
+                assembler=assembler,
+            )
+        )
+    return calls
+
+
+def _format_long_reads(args, out_dir: str, assembler: str, final_assembly: str) -> str:
+    """Write the long-read assembly as ``final_assembly.fasta`` and its circularity table.
+
+    The same length filter and sort as the short-read paths, so a long-read assembly has the same
+    shape. Headers are reduced to the assembler's contig identifier (:func:`longreads.contig_name`):
+    myloasm's first word otherwise carries the length, depth and circularity call, and metaMDBG's
+    header carries them as fields after it.
+    """
+    spec = _long.ASSEMBLERS[assembler]
+    comm("Reads were assembled with %s. Filtering and sorting the assembly..." % spec.label)
+    calls = {call.contig: call for call in long_read_contigs(assembler, out_dir)}
+    filtered = os.path.join(args.output, "%s_filtered.fasta" % spec.out_dir)
+    kept = []
+    with open(filtered, "w") as out:
+        for header, seq in iter_fasta(os.path.join(out_dir, spec.contigs)):
+            if len(seq) < args.min_len:
+                continue
+            name = _long.contig_name(assembler, header)
+            out.write(">" + name + "\n" + seq + "\n")
+            kept.append(name)
+    if len(set(kept)) != len(kept):
+        error(
+            "%s wrote two contigs that reduce to the same name, so the assembly cannot be "
+            "renamed safely. Its contigs are in %s" % (spec.label, out_dir)
+        )
+    with open(final_assembly, "w") as out:
+        sort_contigs.sort_contigs(filtered, out)
+    os.remove(filtered)
+    if not os.path.getsize(final_assembly):
+        error("%s produced no contigs above %d bp. Exiting." % (spec.label, args.min_len))
+    table = os.path.join(args.output, _circular.TABLE_NAME)
+    circular = _circular.write_table(table, (calls[name] for name in kept))
+    comm("%d of %d contigs called circular by %s -> %s" % (circular, len(kept), spec.label, table))
+    return final_assembly
 
 
 def _link_or_copy(src: str, dest: str) -> None:
@@ -822,6 +956,69 @@ def _build_megahit_graph(
     return [dest]
 
 
+def metamdbg_graph_k(out_dir: str) -> Optional[int]:
+    """The largest k metaMDBG kept a graph for, or None if it kept none.
+
+    ``metaMDBG gfa`` can build a GFA only at a k whose ``tmp/pass_k<k>/assembly_graph.gfa`` is on
+    disk; a 1.4 run on test reads kept every tenth k from 11 to 111.
+    """
+    tmp = os.path.join(out_dir, METAMDBG_TMP)
+    ks = [
+        int(match.group(1))
+        for match in (METAMDBG_PASS_DIR.match(name) for name in listdir(tmp))
+        if match and os.path.isfile(os.path.join(tmp, match.group(0), "assembly_graph.gfa"))
+    ]
+    return max(ks) if ks else None
+
+
+def metamdbg_graph_file(out_dir: str, k: int) -> Optional[str]:
+    """The GFA ``metaMDBG gfa --k <k>`` wrote, with sequences.
+
+    metaMDBG 1.4 names it ``assemblyGraph_k<k>.gfa``; its README shows ``assemblyGraph_k<k>_<n>bps.gfa``
+    from an earlier release. Both are matched, and the ``.noseq.gfa`` copy is not taken.
+    """
+    prefix = "assemblyGraph_k%d" % k
+    for name in sorted(listdir(out_dir)):
+        if (
+            name.startswith(prefix)
+            and name.endswith(".gfa")
+            and not name.endswith(".noseq.gfa")
+            and name[len(prefix)] in "._"
+        ):
+            return os.path.join(out_dir, name)
+    return None
+
+
+def _build_metamdbg_graph(args: argparse.Namespace, env: Optional[str], out_dir: str) -> List[str]:
+    """Build metaMDBG's graph at its largest kept k and keep it. Returns what was kept."""
+    dest = os.path.join(args.output, KEPT_GRAPHS["metamdbg"])
+    k = metamdbg_graph_k(out_dir)
+    if k is None and not dry_run():
+        warning(
+            "metaMDBG left no tmp/pass_k*/assembly_graph.gfa in %s, so its assembly graph cannot "
+            "be built (it is removed by --cleanup). The assembly itself is unaffected." % out_dir
+        )
+        return []
+    label = "<kmax>" if k is None else str(k)
+    rc = run(
+        fill_command(METAMDBG_GFA, out=out_dir, k=label, threads=args.threads),
+        env=env,
+        tool="metaMDBG gfa",
+        check=False,
+    )
+    if dry_run():
+        comm("(dry run) would build metaMDBG's assembly graph as %s" % dest)
+        return [dest]
+    built = metamdbg_graph_file(out_dir, k) if k is not None else None
+    if rc != 0 or not built:
+        warning(
+            "metaMDBG gfa failed at k%s, so no metaMDBG graph was kept. The assembly itself is "
+            "unaffected." % label
+        )
+        return []
+    return _keep_existing_graph(built, dest, "metaMDBG")
+
+
 def _keep_graphs(
     args: argparse.Namespace,
     env: Optional[str],
@@ -831,12 +1028,16 @@ def _keep_graphs(
     do_megahit: bool,
     do_metaspades: bool,
     do_flye: bool,
+    long_assembler: str = _long.DEFAULT_ASSEMBLER,
 ) -> List[str]:
     """Put every assembler's graph at a fixed path in the output directory, and report sizes.
 
     A separate stage, so ``--resume --keep-graph`` can add graphs to a finished assembly:
-    metaSPAdes' and metaFlye's graphs are still in place and MEGAHIT's intermediates can still be
-    converted.
+    metaSPAdes', metaFlye's and myloasm's graphs are still in place, and MEGAHIT's intermediates
+    and metaMDBG's tmp/ can still be converted.
+
+    *flye_out* and *do_flye* name the long-read assembler's directory and whether it ran, for
+    whichever *long_assembler* that is.
     """
     announcement("KEEPING THE ASSEMBLY GRAPHS")
     kept: List[str] = []
@@ -846,12 +1047,20 @@ def _keep_graphs(
             os.path.join(args.output, KEPT_GRAPHS["metaspades"]),
             "metaSPAdes",
         )
-    if do_flye:
+    if do_flye and long_assembler == "metaflye":
         kept += _keep_existing_graph(
             os.path.join(flye_out, FLYE_GRAPH),
             os.path.join(args.output, KEPT_GRAPHS["flye"]),
             "metaFlye",
         )
+    elif do_flye and long_assembler == "myloasm":
+        kept += _keep_existing_graph(
+            os.path.join(flye_out, MYLOASM_GRAPH),
+            os.path.join(args.output, KEPT_GRAPHS["myloasm"]),
+            "myloasm",
+        )
+    elif do_flye and long_assembler == "metamdbg":
+        kept += _build_metamdbg_graph(args, env, flye_out)
     if do_megahit:
         kept += _build_megahit_graph(args, env, megahit_out)
     if not kept:
@@ -865,29 +1074,28 @@ def _keep_graphs(
 
 
 def _format_assembly(
-    args, megahit_out, spades_out, do_megahit, do_metaspades, flye_out=None, do_flye=False
+    args,
+    megahit_out,
+    spades_out,
+    do_megahit,
+    do_metaspades,
+    flye_out=None,
+    do_flye=False,
+    long_assembler=_long.DEFAULT_ASSEMBLER,
 ):
+    """Write ``final_assembly.fasta``. *flye_out*/*do_flye* are the long-read assembler's."""
     announcement("FORMAT THE ASSEMBLY")
     final_assembly = os.path.join(args.output, "final_assembly.fasta")
     if dry_run():
         comm("(dry run) would write the formatted assembly to %s" % final_assembly)
         return final_assembly
+    # A circularity table left by an earlier long-read run in this directory would otherwise be
+    # read as describing the new assembly.
+    stale = os.path.join(args.output, _circular.TABLE_NAME)
+    if os.path.exists(stale):
+        os.remove(stale)
     if do_flye and not (do_megahit or do_metaspades):
-        comm("Reads were assembled with metaFlye. Filtering and sorting the assembly...")
-        # Apply the same length filter and sort as the other paths, so a long-read assembly has the
-        # same shape as a short-read one. Flye's contig names (contig_1, contig_2) need no special
-        # handling downstream.
-        filtered = os.path.join(args.output, "flye_filtered.fasta")
-        with open(filtered, "w") as out:
-            rm_short_contigs.remove_short_contigs(
-                args.min_len, os.path.join(flye_out, "assembly.fasta"), out
-            )
-        with open(final_assembly, "w") as out:
-            sort_contigs.sort_contigs(filtered, out)
-        os.remove(filtered)
-        if not os.path.getsize(final_assembly):
-            error("metaFlye produced no contigs above %d bp. Exiting." % args.min_len)
-        return final_assembly
+        return _format_long_reads(args, flye_out, long_assembler, final_assembly)
     if do_flye:
         error(
             "long and short reads cannot be assembled together in one run: a merged metagenome "
@@ -961,6 +1169,19 @@ def main(argv: List[str]) -> int:
             "nothing to assemble: pass -1/-2 for short reads, or -L for long reads. A "
             "short-read assembly needs both mates"
         )
+    # Decidable from argv, like the refusals below, so no assembler starts on a run that cannot
+    # finish.
+    if args.long_read_assembler and not args.long_reads:
+        error(
+            "--long-read-assembler applies to long reads (-L) only; MEGAHIT and metaSPAdes "
+            "assemble -1/-2"
+        )
+    long_assembler = args.long_read_assembler or _long.DEFAULT_ASSEMBLER
+    if args.long_reads:
+        try:
+            _long.assembler_flag(long_assembler, args.read_type)
+        except _long.UnsupportedPlatform as exc:
+            error(str(exc))
     # Decidable from argv, and the refusal used to come from the format stage instead, after
     # metaFlye and MEGAHIT had each run to completion (77 CPU-hours for one MEGAHIT co-assembly).
     if args.long_reads and args.reads_1:
@@ -993,6 +1214,14 @@ def main(argv: List[str]) -> int:
         args.output,
     )
     env = env_for("assembly", settings)
+    # metaMDBG and myloasm run in their opt-in env, checked now rather than when they are reached.
+    # QUAST and the read scan stay in the module's env.
+    long_spec = _long.ASSEMBLERS[long_assembler]
+    long_env = env
+    if args.long_reads and long_spec.env_key:
+        long_env = optional_env_for(
+            long_spec.env_key, settings, "--long-read-assembler %s" % long_assembler
+        )
     # Kept before the read filter rewrites args.reads_1/args.reads_2, so --cleanup knows which
     # paths are the user's and which are this run's own copies.
     user_reads = [p for p in [args.reads_1, args.reads_2, *(args.long_reads or [])] if p]
@@ -1007,7 +1236,8 @@ def main(argv: List[str]) -> int:
 
         spades_out = os.path.join(args.output, "metaspades")
         megahit_out = os.path.join(args.output, "megahit")
-        flye_out = os.path.join(args.output, "flye")
+        # The long-read assembler's directory: flye/, metamdbg/ or myloasm/.
+        flye_out = os.path.join(args.output, long_spec.out_dir)
 
         # Before any assembler, and only when asked for: the filtered pair replaces the one the
         # assemblers are given. `rec` keeps the raw paths, which is what a later `coverage` reads.
@@ -1024,9 +1254,17 @@ def main(argv: List[str]) -> int:
                 args.reads_1 = os.path.join(filtered, _readfilter.OUT_1)
                 args.reads_2 = os.path.join(filtered, _readfilter.OUT_2)
 
-        if do_flye and ckpt.todo("flye"):
-            _run_flye(args, env, flye_out, settings)
-            ckpt.done("flye")
+        # The format, graph and QUAST stages depend on which long-read assembler ran, so a --resume in the
+        # same directory with another one redoes them. Short-read runs record nothing new.
+        long_params = {"long_read_assembler": long_assembler} if do_flye else None
+        # metaFlye keeps its checkpoint name, so a --resume of an earlier run finds it.
+        long_stage = "flye" if long_assembler == "metaflye" else long_assembler
+        if do_flye and ckpt.todo(long_stage):
+            if long_assembler == "metaflye":
+                _run_flye(args, env, flye_out, settings)
+            else:
+                _run_long_reads(args, long_env, flye_out, long_assembler)
+            ckpt.done(long_stage)
 
         if do_metaspades and ckpt.todo("metaspades"):
             _run_metaspades(args, env, spades_out, settings)
@@ -1039,28 +1277,36 @@ def main(argv: List[str]) -> int:
             ckpt.done("megahit")
 
         # Runs only with --keep-graph; without it the assemblers' output is left as is.
-        if args.keep_graph and ckpt.todo("keep_graph"):
+        if args.keep_graph and ckpt.todo("keep_graph", params=long_params):
             _keep_graphs(
                 args,
-                env,
+                long_env if long_assembler == "metamdbg" else env,
                 megahit_out,
                 spades_out,
                 flye_out,
                 do_megahit,
                 do_metaspades,
                 do_flye,
+                long_assembler=long_assembler,
             )
             ckpt.done("keep_graph")
 
-        if ckpt.todo("format"):
+        if ckpt.todo("format", params=long_params):
             _format_assembly(
-                args, megahit_out, spades_out, do_megahit, do_metaspades, flye_out, do_flye
+                args,
+                megahit_out,
+                spades_out,
+                do_megahit,
+                do_metaspades,
+                flye_out,
+                do_flye,
+                long_assembler=long_assembler,
             )
             ckpt.done("format")
         else:
             comm("skipping assembly formatting (already done; --resume)")
 
-        if ckpt.todo("quast"):
+        if ckpt.todo("quast", params=long_params):
             announcement("RUNNING ASSEMBLY QC WITH QUAST")
             quast_out = os.path.join(args.output, "QUAST_out")
             run(

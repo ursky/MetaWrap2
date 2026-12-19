@@ -23,10 +23,12 @@ forms across the inputs (``bin.1`` in the stats table, ``bin.1.fa`` in the taxon
 from __future__ import annotations
 
 import csv
+import json
 import os
 import re
 from typing import Dict, Iterator, List, Mapping, NamedTuple, Optional, Sequence, Tuple
 
+from . import circular as _circular
 from . import gunc as _gunc
 from . import mimag as _mimag
 from .benchmark.scoring import QUALITY_TIERS
@@ -86,6 +88,11 @@ BASE_COLUMNS: Tuple[str, ...] = (
     "taxonomy",
 )
 
+#: Written after ``quality_tier`` when any bin set's stats table has it, which only a long-read
+#: assembly's bins do (:mod:`metawrap2.circular`). It is a separate column so ``quality_tier`` and
+#: :func:`tier_counts` count every bin as before; a complete circular bin is also near-complete.
+COMPLETE_CIRCULAR_COLUMN = _circular.STATS_COLUMNS[1]
+
 #: Tier order for a distribution plot: best first, with :data:`BLANK` last under its own label,
 #: so unscored genomes are shown.
 TIER_ORDER: Tuple[str, ...] = tuple(name[len("bins_") :] for name, _c, _x in QUALITY_TIERS) + (
@@ -110,6 +117,18 @@ ABUNDANCE_NAME = "bin_abundance_table" + TSV_SUFFIX
 #: deep.
 MAX_DEPTH = 2
 
+#: Joins a bin set's name to a bin name in a study-wide key (``sample_6__bin_001``).
+QUALIFIER = "__"
+
+#: ``reassemble_bins``' output set. When a study ran reassembly it is the bin set of record: the
+#: driver hands it, not the refined set, to ``quant_bins`` and ``classify_bins``.
+REASSEMBLED_STEM = "reassembled_bins"
+
+#: The study driver's directory names for refinement and reassembly, used to pair a reassembled
+#: set with the refined set it was built from when no ``run_config.json`` records it.
+REFINEMENT_DIR = "BIN_REFINEMENT"
+REASSEMBLY_DIR = "BIN_REASSEMBLY"
+
 #: ``bin_refinement``'s scratch directory, skipped when looking for a bin set.
 #:
 #: It holds stats tables for intermediate bin sets (``binsA``, ``binsAB``, ``binsO.to_score``;
@@ -126,6 +145,7 @@ __all__ = [
     "BASE_COLUMNS",
     "BELOW_TIERS",
     "BLANK",
+    "COMPLETE_CIRCULAR_COLUMN",
     "FLAG_COLUMNS",
     "INPUT_KINDS",
     "NOT_MEASURED",
@@ -136,6 +156,7 @@ __all__ = [
     "Inputs",
     "Table",
     "build",
+    "complete_circular_count",
     "discover",
     "find_gunc",
     "find_stats",
@@ -201,6 +222,10 @@ class Table(NamedTuple):
     unjoined: List[Tuple[str, str]]
     #: How many bin sets the rows came from. More than one means :data:`SAMPLE_COLUMN` is present.
     bin_sets: int = 0
+    #: ``(kind, genome)`` for a study-wide taxonomy or abundance row keyed on a bare bin name that
+    #: several bin sets use. It is joined to none of them, and each such bin set is also named in
+    #: :attr:`unjoined`.
+    ambiguous: Tuple[Tuple[str, str], ...] = ()
 
 
 # ── finding the inputs ───────────────────────────────────────────────────────────────────────
@@ -251,6 +276,11 @@ def find_stats(dirs: Sequence[str]) -> List[str]:
 
     A directory with no consolidated set contributes its alphabetically first table (the case for
     a ``binning``-only run).
+
+    A ``reassembled_bins`` table replaces the refined set it was built from
+    (:func:`_reassembly_sources`), because a study that ran ``reassemble_bins`` delivers those
+    bins: reporting the refined set showed pre-reassembly CheckM numbers, and the reassembled bins
+    only as rows from the taxonomy and abundance tables with blank quality.
     """
     by_directory: Dict[str, List[str]] = {}
     for path in _files(dirs):
@@ -266,9 +296,94 @@ def find_stats(dirs: Sequence[str]) -> List[str]:
     }
     # If any consolidated set exists, use only consolidated sets. Mixing in a raw binner's table
     # from another directory would list bins alongside the bins they were consolidated from.
+    reassembled = {
+        directory: path
+        for directory, paths in by_directory.items()
+        for path in paths
+        if _stats_stem(path) == REASSEMBLED_STEM
+    }
+    replaced = {
+        source
+        for directory in reassembled
+        for source in _reassembly_sources(directory, list(by_directory))
+    }
     if any(refined.values()):
-        return [min(paths) for _directory, paths in sorted(refined.items()) if paths]
-    return [min(paths) for _directory, paths in sorted(by_directory.items())]
+        chosen = {directory: min(paths) for directory, paths in refined.items() if paths}
+    else:
+        chosen = {directory: min(paths) for directory, paths in by_directory.items()}
+    chosen.update(reassembled)
+    return [path for directory, path in sorted(chosen.items()) if directory not in replaced]
+
+
+def _reassembly_sources(reassembly_dir: str, directories: Sequence[str]) -> List[str]:
+    """The directories in *directories* holding the refined set *reassembly_dir* was built from.
+
+    Read from ``reassemble_bins``' ``run_config.json`` (its ``bins`` parameter), matched on the
+    trailing path components so a study that was moved or copied still pairs. Without a record, a
+    study driver layout is assumed: ``BIN_REASSEMBLY[/<sample>]`` pairs with
+    ``BIN_REFINEMENT[/<sample>]``.
+    """
+    candidates = [d for d in directories if os.path.abspath(d) != os.path.abspath(reassembly_dir)]
+    best = _matching_dirs(_recorded_bins(reassembly_dir), candidates)
+    if best:
+        return best
+    parts = os.path.abspath(reassembly_dir).split(os.sep)
+    if REASSEMBLY_DIR in parts:
+        at = len(parts) - 1 - parts[::-1].index(REASSEMBLY_DIR)
+        twin = os.sep.join(parts[:at] + [REFINEMENT_DIR] + parts[at + 1 :])
+        return [d for d in candidates if os.path.abspath(d) == twin]
+    return []
+
+
+def _recorded_bins(output_dir: str) -> Optional[str]:
+    """The ``bins`` folder a module's ``run_config.json`` in *output_dir* records, or None."""
+    try:
+        with open(os.path.join(output_dir, "run_config.json")) as fh:
+            recorded = (json.load(fh).get("parameters") or {}).get("bins")
+    except (OSError, ValueError, AttributeError):
+        return None
+    return recorded if isinstance(recorded, str) and recorded else None
+
+
+def _matching_dirs(bins: Optional[str], candidates: Sequence[str]) -> List[str]:
+    """The *candidates* that are the directory holding the *bins* folder, as recorded.
+
+    The recorded path can come from another machine, so directories are compared on their
+    trailing components and the longest match wins.
+    """
+    if not bins:
+        return []
+    wanted = [part for part in os.path.dirname(os.path.normpath(bins)).split("/") if part]
+    best: List[str] = []
+    best_depth = 0
+    for candidate in candidates:
+        parts = [part for part in os.path.abspath(candidate).split(os.sep) if part]
+        depth = 0
+        while depth < min(len(parts), len(wanted)) and parts[-1 - depth] == wanted[-1 - depth]:
+            depth += 1
+        if depth and depth > best_depth:
+            best, best_depth = [candidate], depth
+        elif depth and depth == best_depth:
+            best.append(candidate)
+    return best
+
+
+def _table_scope(path: Optional[str], bin_sets: Sequence[BinSet]) -> Optional[int]:
+    """Which bin set a study-wide table describes, from its module's ``run_config.json``.
+
+    ``quant_bins`` and ``classify_bins`` record the bin folder they read. When that folder is in
+    exactly one bin set's directory, the table describes that bin set; otherwise None.
+    """
+    if not path:
+        return None
+    directories = [
+        os.path.dirname(os.path.abspath(bin_set.stats or bin_set.gunc or ""))
+        for bin_set in bin_sets
+    ]
+    found = _matching_dirs(_recorded_bins(os.path.dirname(os.path.abspath(path))), directories)
+    if len(found) != 1:
+        return None
+    return directories.index(found[0])
 
 
 def _stats_stem(stats_path: str) -> str:
@@ -537,6 +652,13 @@ def build(inputs: Inputs) -> Table:
     Rows are built per bin set and appended, not keyed by genome name across bin sets, because
     every sample numbers its bins from ``bin_001`` (in the reference study, keying by name would
     collapse 62 genomes into 24).
+
+    The taxonomy and abundance tables are study-wide, so with several bin sets a row of theirs is
+    joined only where its key is unambiguous: qualified by the bin set (``<sample>__bin_001``), or
+    a bare name that one bin set alone uses. A bare name several bin sets share is joined to none
+    of them; their cells stay blank, the bin sets are named in :attr:`Table.unjoined` and the
+    names in :attr:`Table.ambiguous`. Joining on the bare name gave every sample's ``bin_001`` the
+    first sample's lineage and abundance.
     """
     taxonomy = read_taxonomy(inputs.taxonomy) if inputs.taxonomy else {}
     abundance_samples, abundance = (
@@ -544,9 +666,14 @@ def build(inputs: Inputs) -> Table:
     )
 
     many = len(inputs.bin_sets) > 1
+    all_stats = [read_stats(bin_set.stats) if bin_set.stats else {} for bin_set in inputs.bin_sets]
+    circular = any(COMPLETE_CIRCULAR_COLUMN in row for stats in all_stats for row in stats.values())
+    base = list(BASE_COLUMNS)
+    if circular:
+        base.insert(base.index("quality_tier") + 1, COMPLETE_CIRCULAR_COLUMN)
     columns = (
         ([SAMPLE_COLUMN] if many else [])
-        + list(BASE_COLUMNS)
+        + base
         + [ABUNDANCE_PREFIX + sample for sample in abundance_samples]
     )
     rows: List[List[str]] = []
@@ -554,15 +681,44 @@ def build(inputs: Inputs) -> Table:
     sources: Dict[str, str] = {}
     placed: set = set()
 
-    for bin_set in inputs.bin_sets:
-        stats = read_stats(bin_set.stats) if bin_set.stats else {}
-        contigs = read_contig_counts(bin_set.contigs) if bin_set.contigs else {}
-        # GUNC keys its report on the bin filenames it was given, which may differ from the stats
-        # table's names (gzipped or other suffixes), so re-key through bin_label.
-        gunc = {
+    contig_tables = [
+        read_contig_counts(bin_set.contigs) if bin_set.contigs else {}
+        for bin_set in inputs.bin_sets
+    ]
+    gunc_tables = [
+        {
             bin_label(name): verdict
             for name, verdict in (_gunc.parse_report(bin_set.gunc) if bin_set.gunc else {}).items()
         }
+        for bin_set in inputs.bin_sets
+    ]
+    names_per_set = [
+        _genomes(stats, contigs, gunc)
+        for stats, contigs, gunc in zip(all_stats, contig_tables, gunc_tables)
+    ]
+    # How many bin sets use each bare name; only a name one set uses can be joined bare.
+    uses: Dict[str, int] = {}
+    for names in names_per_set:
+        for name in set(names):
+            uses[name] = uses.get(name, 0) + 1
+    # A table whose run_config.json names the bin folder it read describes that bin set alone.
+    scopes = {
+        "taxonomy": _table_scope(inputs.taxonomy, inputs.bin_sets) if many else None,
+        "abundance": _table_scope(inputs.abundance, inputs.bin_sets) if many else None,
+    }
+    ambiguous: List[Tuple[str, str]] = []
+    if many:
+        for kind, table in (("taxonomy", taxonomy), ("abundance", abundance)):
+            if scopes[kind] is None:
+                ambiguous.extend((kind, name) for name in sorted(table) if uses.get(name, 0) > 1)
+
+    ambiguous_keys = set(ambiguous)
+
+    for index, (bin_set, stats, contigs, gunc, names) in enumerate(
+        zip(inputs.bin_sets, all_stats, contig_tables, gunc_tables, names_per_set)
+    ):
+        # GUNC keys its report on the bin filenames it was given, which may differ from the stats
+        # table's names (gzipped or other suffixes), so it is re-keyed through bin_label above.
         for kind, path in (
             ("stats", bin_set.stats),
             ("contigs", bin_set.contigs),
@@ -571,16 +727,32 @@ def build(inputs: Inputs) -> Table:
             if path:
                 sources.setdefault(kind, path)
 
-        names = _genomes(stats, contigs, gunc)
-        unjoined.extend(
-            (kind, bin_set.sample)
-            for kind, table in (
-                ("gunc", gunc),
-                ("taxonomy", taxonomy),
-                ("abundance", abundance),
+        sample = bin_set.sample if many else None
+        keys = {
+            kind: {
+                name: _study_key(name, sample, uses, table, scopes[kind], index) for name in names
+            }
+            for kind, table in (("taxonomy", taxonomy), ("abundance", abundance))
+        }
+        set_taxonomy = {
+            name: taxonomy[key] for name, key in keys["taxonomy"].items() if key in taxonomy
+        }
+        set_abundance = {
+            name: abundance[key] for name, key in keys["abundance"].items() if key in abundance
+        }
+        checks: List[Tuple[str, Mapping[str, object], Mapping[str, object]]] = [
+            ("gunc", gunc, gunc),
+            ("taxonomy", taxonomy, set_taxonomy),
+            ("abundance", abundance, set_abundance),
+        ]
+        for kind, source, joined in checks:
+            if not (source and names):
+                continue
+            shared = kind != "gunc" and any(
+                (kind, name) in ambiguous_keys for name in names if name not in joined
             )
-            if table and names and not any(name in table for name in names)
-        )
+            if not joined or shared:
+                unjoined.append((kind, bin_set.sample))
         prefix = [bin_set.sample] if many else []
         for name in names:
             rows.append(
@@ -590,19 +762,21 @@ def build(inputs: Inputs) -> Table:
                     stats.get(name, {}),
                     contigs,
                     gunc,
-                    taxonomy,
+                    set_taxonomy,
                     abundance_samples,
-                    abundance,
+                    set_abundance,
+                    circular=circular,
                 )
             )
         placed.update(names)
+        placed.update(key for by_name in keys.values() for key in by_name.values() if key)
 
     # Genomes only in a study-wide table (e.g. every row of the abundance matrix after cohort
     # dereplication) are kept, with a blank sample cell since their bin set is unknown.
     for name in sorted((set(taxonomy) | set(abundance)) - placed):
         rows.append(
             ([BLANK] if many else [])
-            + _row(name, {}, {}, {}, taxonomy, abundance_samples, abundance)
+            + _row(name, {}, {}, {}, taxonomy, abundance_samples, abundance, circular=circular)
         )
 
     for kind, path in (("taxonomy", inputs.taxonomy), ("abundance", inputs.abundance)):
@@ -616,7 +790,35 @@ def build(inputs: Inputs) -> Table:
         absent=[kind for kind in INPUT_KINDS if kind not in sources],
         unjoined=unjoined,
         bin_sets=len(inputs.bin_sets),
+        ambiguous=tuple(ambiguous),
     )
+
+
+def _study_key(
+    name: str,
+    sample: Optional[str],
+    uses: Mapping[str, int],
+    table: Mapping[str, object],
+    scope: Optional[int],
+    index: int,
+) -> Optional[str]:
+    """The key under which a study-wide *table* describes genome *name* of bin set *sample*.
+
+    ``<sample>__<name>`` when the table has it. Otherwise *name* itself, when the table is known
+    to describe this bin set (*scope* is its *index*), or when no other bin set uses the name.
+    None when the row could belong to another bin set. With one bin set (*sample* None) the bare
+    name is always unambiguous.
+    """
+    if sample is None:
+        return name
+    qualified = "%s%s%s" % (sample, QUALIFIER, name)
+    if qualified in table:
+        return qualified
+    if scope is not None:
+        return name if scope == index else None
+    if uses.get(name, 0) > 1:
+        return None
+    return name
 
 
 def _genomes(*tables: Mapping[str, object]) -> List[str]:
@@ -639,8 +841,12 @@ def _row(
     taxonomy: Dict[str, str],
     samples: Sequence[str],
     abundance: Dict[str, Dict[str, str]],
+    circular: bool = False,
 ) -> List[str]:
-    """One genome's row. Every cell is either copied from an input or :data:`BLANK`."""
+    """One genome's row. Every cell is either copied from an input or :data:`BLANK`.
+
+    With *circular*, the :data:`COMPLETE_CIRCULAR_COLUMN` cell follows ``quality_tier``.
+    """
     completeness = _number(stat.get("completeness"))
     contamination = _number(stat.get("contamination"))
     verdict = gunc.get(name)
@@ -648,7 +854,13 @@ def _row(
     # derived here, so the two files agree. read_stats has normalised that cell, so the column
     # holds yes/no whichever vocabulary the table used.
     gunc_pass = stat.get(FLAG_COLUMNS[0]) or flag_text(None if verdict is None else verdict.passed)
-    gunc_css = stat.get("gunc_css") or (BLANK if verdict is None else "%.4f" % verdict.css)
+    gunc_css = stat.get("gunc_css") or (
+        BLANK if verdict is None or verdict.css is None else "%.4f" % verdict.css
+    )
+    if gunc_css and _number(gunc_css) is None:
+        # A stats table from before 2.1.12 wrote an unassessed bin as gunc_css=nan, gunc_pass=no.
+        # GUNC could not assess it, so it is neither a pass nor a fail.
+        gunc_css = gunc_pass = BLANK
     tag = stat.get(_mimag.STATS_COLUMNS[0]) or _mimag_tag(name, completeness, contamination)
     counted = contigs.get(name)
     row = [
@@ -660,6 +872,10 @@ def _row(
         stat.get("completeness", BLANK),
         stat.get("contamination", BLANK),
         quality_tier(completeness, contamination),
+    ]
+    if circular:
+        row.append(stat.get(COMPLETE_CIRCULAR_COLUMN, BLANK))
+    row += [
         tag,
         gunc_pass,
         gunc_css,
@@ -693,6 +909,14 @@ def tier_counts(table: Table) -> List[Tuple[str, int]]:
         tier = row[at] if row[at] in counts else BLANK
         counts[tier] += 1
     return [(tier or NOT_MEASURED, counts[tier]) for tier in TIER_ORDER]
+
+
+def complete_circular_count(table: Table) -> Optional[int]:
+    """How many genomes are complete circular, or None when the table has no such column."""
+    if COMPLETE_CIRCULAR_COLUMN not in table.columns:
+        return None
+    at = table.columns.index(COMPLETE_CIRCULAR_COLUMN)
+    return sum(1 for row in table.rows if row[at] == _circular.YES)
 
 
 def write(table: Table, path: str) -> str:

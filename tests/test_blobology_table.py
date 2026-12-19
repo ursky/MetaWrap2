@@ -133,21 +133,22 @@ def test_the_gc_fraction_counts_the_same_bases_a_per_base_scan_counted(tmp_path)
     assert float(row["gc"]) == expected_gc / (len(sequence) - expected_nonatgc)
 
 
-def test_a_secondary_or_supplementary_record_is_not_a_second_read(tmp_path):
-    """The blobplot's coverage column excludes them. ``samtools depth`` counts a supplementary
-    record, so the depth table and this column differ by that one bit; see
-    `metawrap2.sam.EXCLUDED_FROM_COVERAGE`. Summing secondary records here put the blobplot on
-    another scale entirely.
+def test_a_secondary_record_is_not_a_second_read_and_a_supplementary_piece_counts(tmp_path):
+    """The coverage column excludes the records the depth table excludes and counts the rest.
+
+    Summing secondary records put the blobplot on another scale entirely. A supplementary record is
+    the part of a chimeric read that the primary record clips, and ``samtools depth`` counts it, so
+    it counts here too: the read below covers 6 + 4 reference bases of a 100 bp contig.
     """
     header, table = _run(
         tmp_path,
         ">c1\n" + "A" * 100 + "\n",
-        "r1\t0\tc1\t1\t60\t10M\t*\t0\t0\tA\tI\n"
-        "r1\t256\tc1\t1\t60\t10M\t*\t0\t0\tA\tI\n"
-        "r1\t2048\tc1\t1\t60\t10M\t*\t0\t0\tA\tI\n"
+        "r1\t0\tc1\t1\t60\t6M4S\t*\t0\t0\tAAAAAAAAAA\tIIIIIIIIII\n"
+        "r1\t256\tc1\t1\t60\t10M\t*\t0\t0\t*\t*\n"
+        "r1\t2048\tc1\t50\t60\t6H4M\t*\t0\t0\tAAAA\tIIII\n"
         "r2\t1024\tc1\t1\t60\t10M\t*\t0\t0\tA\tI\n",
     )
-    assert float(table["c1"][header[3]]) == 0.1, "only the primary, non-duplicate record counts"
+    assert float(table["c1"][header[3]]) == 0.1, "the primary and its supplementary piece count"
 
 
 def test_the_bin_annotator_and_the_table_agree_on_the_contig_id(tmp_path):

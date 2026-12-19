@@ -16,13 +16,13 @@ gold assemblies and the 50-sample gut and 36-sample water datasets, the MetaWrap
 1.3.0's refinement of metaBAT2, MaxBin2 and CONCOCT bins made through MetaWrap2. Except for
 `--preset deep` on the one- and three-sample gut datasets, MetaWrap2 was measured with the 2.1.5
 bin consolidator, now `--mw1-refinement`. The current default is `--consolidator refiner`, which no
-cell above was measured with ([Benchmarks](benchmarks.md#the-refiner)).
+cell above was measured with ([Benchmarks](benchmarks.md#consolidators-given-identical-bin-sets)).
 
 Against four other end-to-end pipelines on six datasets, each arm assembling the same reads,
 MetaWrap2 2.1.2 recovered the most clean high-quality MAGs on all six and had the lowest share of
 chimeric bins on all six, at the highest CPU cost of any arm. VEBA recovered more clean
 near-complete MAGs on four of six
-([Benchmarks](benchmarks.md#3-end-to-end-pipelines)).
+([Benchmarks](benchmarks.md#against-five-other-end-to-end-pipelines)).
 
 ![Synthetic communities: CAMI2 and CAMI3](figures/synthetic_benchmarks.png)
 
@@ -34,8 +34,8 @@ near-complete MAGs on four of six
 
 - One command per module, `metawrap2 <module>`.
 - Conda environments grouped by workflow and built with mamba.
-- The commands each module runs are in a `COMMANDS` block at the top of its file. Edit them there or
-  override them in `metawrap2.toml`.
+- The commands each module runs are in a `COMMANDS` block at the top of its file, where they can be
+  edited.
 - Defaults are chosen by benchmark. `metawrap2 benchmark` runs a declared comparison against a
   dataset with a known answer and commits the result.
 - Whole studies run from a sample sheet with `run` or `cohort`. `group_samples` chooses which

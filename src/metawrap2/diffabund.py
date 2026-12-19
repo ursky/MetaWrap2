@@ -15,10 +15,19 @@ Scope:
   needs one, and the method changes which results pass.
 * **The prevalence filter is explicit and off by default.** Rare features have little power, but
   removing them changes the correction for every other feature.
+* **Every contrast is reported.** With more than two groups ANCOM-BC fits one term per
+  non-reference group (``group[T.B]``, ``group[T.C]``), each against the reference group, which
+  is the first label in alphabetical order. Each row names its term and its contrast
+  (``B vs A``), and the multiple-testing correction is applied within each term, as
+  scikit-bio does. ``--term`` keeps one.
+* **Fold changes are natural logs.** scikit-bio's ``Log(FC)`` is on the natural-log scale (its
+  0.7.4 release renamed the column from ``Log2(FC)`` for that reason). It is written as
+  ``log_fold_change`` and, converted, as ``log2_fold_change``.
 """
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from typing import Dict, List, Mapping, Optional, Tuple
 
@@ -52,10 +61,11 @@ def _require_skbio():
 
 @dataclass(frozen=True)
 class Result:
-    """One feature's test result."""
+    """One feature's test result for one term."""
 
     feature: str
-    #: The coefficient for the term being tested: positive means higher in that group.
+    #: The coefficient for the term being tested, a natural-log fold change: positive means
+    #: higher in that term's group than in the reference group.
     log_fold_change: float
     standard_error: float
     p_value: float
@@ -63,6 +73,30 @@ class Result:
     significant: bool
     prevalence: float
     term: str
+    #: ``<group> vs <reference>``, the comparison *term* stands for.
+    contrast: str = ""
+
+    @property
+    def log2_fold_change(self) -> float:
+        """:attr:`log_fold_change` in base 2."""
+        return self.log_fold_change / math.log(2.0)
+
+
+#: The prefix patsy gives a treatment-coded level of the ``group`` column: ``group[T.B]``.
+_TERM_PREFIX = "group[T."
+
+
+def _level(term: str) -> Optional[str]:
+    """``group[T.B]`` -> ``B``, or None for a term not named after a group level."""
+    if term.startswith(_TERM_PREFIX) and term.endswith("]"):
+        return term[len(_TERM_PREFIX) : -1]
+    return None
+
+
+def contrast_of(term: str, reference: str) -> str:
+    """``group[T.B]`` -> ``B vs <reference>``; any other term is returned as it is."""
+    level = _level(term)
+    return term if level is None else "%s vs %s" % (level, reference)
 
 
 def prevalence(values: Mapping[str, Mapping[str, float]]) -> Dict[str, float]:
@@ -116,8 +150,12 @@ def test_groups(
     *groups* maps sample to group label. The design is ``feature ~ group``; covariates, repeated
     measures and interactions are not supported.
 
+    Every non-intercept term is reported, one result per feature and term, unless *term* names
+    one. With two groups there is one term; with three or more there is one per non-reference
+    group. Keeping only the first, as before, dropped every other contrast without a word.
+
     Returns the per-feature results and the settings used (correction method, prevalence filter,
-    pseudo-count), which are needed to compare adjusted p-values across runs.
+    pseudo-count, reference group), which are needed to compare adjusted p-values across runs.
     """
     ancombc = _require_skbio()
     import pandas as pd
@@ -147,29 +185,41 @@ def test_groups(
     ]
     if not covariates:
         raise ValueError("ANCOM-BC returned only an intercept; there is nothing to compare")
-    chosen = term or covariates[0]
-    if chosen not in covariates:
-        raise ValueError("no such term %r; this design has %r" % (chosen, covariates))
-    rows = table.xs(chosen, level="Covariate")
+    if term is not None and term not in covariates:
+        raise ValueError("no such term %r; this design has %r" % (term, covariates))
+    chosen = [term] if term is not None else [str(name) for name in covariates]
+    # Treatment coding takes the first level in sorted order as the reference, and names a term
+    # after every other level, so the reference is the label no term is named after.
+    named = {_level(str(name)) for name in covariates}
+    unnamed = sorted(label for label in labels if label not in named)
+    reference = unnamed[0] if len(unnamed) == 1 else min(labels)
 
     prevalences = prevalence(subset)
-    results = [
-        Result(
-            feature=str(feature),
-            log_fold_change=float(row["Log(FC)"]),
-            standard_error=float(row["SE"]),
-            p_value=float(row["pvalue"]),
-            q_value=float(row["qvalue"]),
-            significant=bool(row["Signif"]),
-            prevalence=prevalences.get(str(feature), 0.0),
-            term=str(chosen),
+    results: List[Result] = []
+    for name in chosen:
+        rows = table.xs(name, level="Covariate")
+        results.extend(
+            Result(
+                feature=str(feature),
+                log_fold_change=float(row["Log(FC)"]),
+                standard_error=float(row["SE"]),
+                p_value=float(row["pvalue"]),
+                q_value=float(row["qvalue"]),
+                significant=bool(row["Signif"]),
+                prevalence=prevalences.get(str(feature), 0.0),
+                term=str(name),
+                contrast=contrast_of(str(name), reference),
+            )
+            for feature, row in rows.iterrows()
         )
-        for feature, row in rows.iterrows()
-    ]
     settings: Dict[str, object] = {
         "test": "ancom-bc",
         "implementation": "scikit-bio",
-        "term": chosen,
+        "term": ",".join(chosen),
+        "contrasts": ",".join(contrast_of(name, reference) for name in chosen),
+        "reference_group": reference,
+        "log_fold_change_base": "e (natural log); log2_fold_change = log_fold_change / ln 2",
+        "p_adjust_family": "the features of one term",
         "alpha": alpha,
         "p_adjust": p_adjust,
         "min_prevalence": min_prevalence,
@@ -185,7 +235,9 @@ def test_groups(
 RESULT_COLUMNS: Tuple[str, ...] = (
     "feature",
     "term",
+    "contrast",
     "log_fold_change",
+    "log2_fold_change",
     "standard_error",
     "p_value",
     "q_value",
@@ -210,7 +262,9 @@ def result_row(result: Result, settings: Mapping[str, object]) -> Dict[str, obje
     return {
         "feature": result.feature,
         "term": result.term,
+        "contrast": result.contrast,
         "log_fold_change": "%.6g" % result.log_fold_change,
+        "log2_fold_change": "%.6g" % result.log2_fold_change,
         "standard_error": "%.6g" % result.standard_error,
         "p_value": "%.4g" % result.p_value,
         "q_value": "%.4g" % result.q_value,

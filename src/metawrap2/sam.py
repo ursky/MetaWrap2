@@ -5,14 +5,10 @@ hex literals: :mod:`metawrap2.depth`, :mod:`metawrap2.scripts.filter_reads_for_b
 :mod:`metawrap2.scripts.filter_nanopore_reads_for_bin_reassembly`,
 :mod:`metawrap2.scripts.sam_to_fastq` and :mod:`metawrap2.scripts.blobology.gc_cov_annotate`. Two
 of them define a coverage: the depth table excludes a flag set and counts what htslib piles up, and
-the blobplot excludes a flag set and sums a reference span per record. Those two had drifted apart
-once already and were reconciled by hand in 2.1.11, which left the agreement as a comment in each
-file rather than as one value.
+the blobplot excludes a flag set and sums a reference span per record. Both read
+:data:`EXCLUDED_FROM_DEPTH`, so the two coverages count the same records.
 
-The flag sets are here so that a change to one of them is a change to all of them. Where two
-callers need different sets, the difference is written as an expression over these names at the
-call site, so it reads as a choice instead of as two unrelated literals (see
-:data:`EXCLUDED_FROM_COVERAGE`).
+The flag sets are here so that a change to one of them is a change to all of them.
 """
 
 from __future__ import annotations
@@ -47,24 +43,22 @@ SUPPLEMENTARY = 0x800
 #: stream.
 NOT_THE_READ_ITSELF = SECONDARY | SUPPLEMENTARY
 
-#: The flag set the depth table excludes, passed to ``samtools depth -G``.
+#: The flag set the depth table excludes, passed to ``samtools depth -G``, and the set the blobplot's
+#: coverage column excludes.
 #:
 #: The primary record of a multi-mapping read still counts, so each read contributes once.
 #: Supplementary records are not in the set, and ``samtools depth`` counts them: a chimeric read's
 #: two pieces cover two regions of the reference, and each piece is coverage of the region it
-#: aligned to. Measured on a two-record BAM, ``samtools depth -G 1796`` reports depth over both the
-#: primary record's positions and the supplementary record's.
-EXCLUDED_FROM_DEPTH = UNMAPPED | SECONDARY | QC_FAIL | DUPLICATE
-
-#: The flag set the blobplot's coverage column excludes, which is :data:`EXCLUDED_FROM_DEPTH` plus
-#: supplementary.
+#: aligned to. The primary record clips the part of the read that the supplementary record aligns,
+#: so the two records cover different bases of the read.
 #:
-#: The two differ by that one bit, so the blobplot reports slightly less coverage than the depth
-#: table on a chimera-rich alignment. It is written as an expression over the depth set to keep the
-#: difference visible: before 2.1.11 the blobplot excluded only ``UNMAPPED`` and summed every
-#: secondary and supplementary alignment into its contig as another read, and the fix spelled out a
-#: second literal next to a comment claiming the two sets agreed.
-EXCLUDED_FROM_COVERAGE = EXCLUDED_FROM_DEPTH | SUPPLEMENTARY
+#: The blobplot excluded supplementary records as well until 2.1.12. On 40,000 read pairs simulated
+#: from a 400 kb genome cut into 36 contigs and aligned with ``bwa mem``, excluding them put the
+#: blobplot's coverage a median 0.27% and at most 2.6% below ``samtools depth -G 1796`` summed over
+#: each contig (0.8% of records supplementary); with 2% of first mates made chimeric, a median
+#: 0.67% and at most 2.8% (1.8% supplementary). The largest gap was on the shortest contig, 1,571
+#: bp. Counting them, the two agreed on every contig of both alignments.
+EXCLUDED_FROM_DEPTH = UNMAPPED | SECONDARY | QC_FAIL | DUPLICATE
 
 #: CIGAR operations that cover a reference base with a read base: match, equal, mismatch.
 #:
@@ -73,6 +67,25 @@ EXCLUDED_FROM_COVERAGE = EXCLUDED_FROM_DEPTH | SUPPLEMENTARY
 #: scale as the depth table. ``=`` and ``X`` are here because an aligner run with ``--eqx`` writes
 #: no M at all, which gave every contig a span of zero.
 _SPAN_OPERATIONS = re.compile(r"(\d+)[M=X]")
+
+#: Complement of every IUPAC nucleotide code, upper and lower case, for the three converters that
+#: write a reverse-strand record back as the read that was sequenced.
+#:
+#: SAM stores a reverse-strand read as its reverse complement, so a base the table does not know
+#: comes out of the conversion uncomplemented: before 2.1.12 the reassembly filters used a table of
+#: ``ACGTacgtNn`` only, and an ``R`` on a reverse-strand read was written back as ``R`` where the
+#: read had ``Y``. ``S``, ``W`` and ``N`` are their own complements, and are listed so that the table
+#: names every code. ``U`` is complemented to ``A``. Any other character maps to itself.
+COMPLEMENT = str.maketrans(
+    "ACGTURYSWKMBDHVNacgturyswkmbdhvn",
+    "TGCAAYRSWMKVHDBNtgcaayrswmkvhdbn",
+)
+
+
+def reverse_complement(seq: str) -> str:
+    """Reverse complement of *seq* under :data:`COMPLEMENT`."""
+    return seq.translate(COMPLEMENT)[::-1]
+
 
 #: Field positions in an alignment record, counting from zero. The FLAG column is ``FLAG_FIELD`` so
 #: that it does not read as one of the flag bits above.

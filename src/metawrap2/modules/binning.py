@@ -14,6 +14,8 @@ flags there.
 from __future__ import annotations
 
 import argparse
+import glob
+import json
 import os
 import re
 import shutil
@@ -26,10 +28,11 @@ from .. import depth as _depth
 from .. import limits as _limits
 from .. import longreads as _long
 from ..aligners import ALIGNERS, DEFAULT_ALIGNER, INDEX_SUFFIXES
+from ..checkpoint import stage_options
 from ..cliformat import bounded_int, make_parser, percent
-from ..command import THREAD_LIMITS, capture_in_env
+from ..command import THREAD_LIMITS, ToolError, capture_in_env
 from ..config import MODULE_ENVS, load_settings
-from ..constants import BIN_EXTENSION, FASTA_EXTENSIONS, UNBINNED_NAME, bin_filename
+from ..constants import BIN_EXTENSION, FASTA_EXTENSIONS, STATS_SUFFIX, UNBINNED_NAME, bin_filename
 from ..io.seqio import contig_id, is_binnable, iter_fasta
 from ..progress import bar
 from ..scorecache import scorer_name
@@ -190,11 +193,35 @@ VAMB_BIN_DIR = "bins"
 #: VAMB does not guarantee determinism even with a seed, but a seed removes some variation. See
 #: SEMIBIN2_SEED.
 VAMB_SEED = 1337
-#: See SEMIBIN2_SEED. COMEBin sets no seed by default.
+#: See SEMIBIN2_SEED. COMEBin sets no seed by default. ``--comebin-seed`` changes it.
 COMEBIN_SEED = 1337
-#: What ``--device`` accepts. ``cuda:N`` is also accepted and passed through, so this is checked as
-#: a prefix, not as argparse ``choices``.
+#: What ``--device`` accepts, besides ``cuda:N``. Checked by :func:`device_name`, not argparse
+#: ``choices``, because of the card index.
 LEARNED_DEVICES = ("cpu", "cuda", "auto")
+#: Other spellings ``--device`` takes for a GPU. SemiBin2 calls it ``gpu``.
+DEVICE_ALIASES = {"gpu": "cuda"}
+
+
+def device_name(value: str) -> str:
+    """``--device``'s value in canonical form, or an argparse error for one it does not know.
+
+    Case-folded, with ``gpu`` and ``gpu:N`` taken as ``cuda`` and ``cuda:N``. Any string used to be
+    accepted and the binners tested only ``startswith("cuda")``, so ``--device gpu`` or
+    ``--device CUDA`` trained SemiBin2 and VAMB on the CPU with no message, and COMEBin was given
+    ``-d gpu``, which torch rejects after the augmentation stage.
+    """
+    text = str(value).strip().lower()
+    kind, colon, index = text.partition(":")
+    kind = DEVICE_ALIASES.get(kind, kind)
+    if not colon and kind in LEARNED_DEVICES:
+        return kind
+    if colon and kind == "cuda" and index.isdigit():
+        return "cuda:%d" % int(index)
+    raise argparse.ArgumentTypeError(
+        "invalid device %r: use cpu, cuda, cuda:N (a card number) or auto" % value
+    )
+
+
 #: Default device for the three learned binners.
 #:
 #: All three can train on a GPU but default to the CPU: most users do not have a GPU, and a GPU run
@@ -219,8 +246,20 @@ COMEBIN_BIN_DIR = os.path.join("comebin_res", "comebin_res_bins")
 #: so the underlying defaults (1000/1001) always apply. When ``-l`` is higher, the assembly given to
 #: COMEBin is pre-filtered; see _comebin_assembly.
 COMEBIN_MIN_LEN = 1000
-#: Epochs COMEBin trains for, from its own default. Used in the CPU cost note.
+#: Epochs COMEBin trains for, from its own default. Used in the CPU cost note, and as the schedule
+#: length when neither the training log nor ``config.yml`` states one.
 COMEBIN_EPOCHS = 200
+#: COMEBin's training log and the arguments it trained with, under its ``-o`` directory.
+#: ``run_comebin.sh`` always trains with ``--earlystop``, which ends training after three
+#: consecutive epochs above 99% top-1 accuracy from epoch 11 on and writes nothing when it does,
+#: so a converged run and a full 200-epoch run end with the same lines. The epoch lines are the
+#: only record of how far it went; see parse_comebin_training.
+COMEBIN_TRAINING_LOG = os.path.join("comebin_res", "training.log")
+COMEBIN_CONFIG = os.path.join("comebin_res", "config.yml")
+#: Where the summary of COMEBin's training is written, in the module's output directory, and its
+#: key in run_config.json.
+COMEBIN_TRAINING_RECORD = "comebin_training.json"
+COMEBIN_RECORD_KEY = "comebin_training"
 #: One training epoch of the same dataset on a CPU and on one GPU, measured on a deeply sequenced
 #: co-assembly. The CPU run does finish; in an end-to-end comparison over six datasets COMEBin on
 #: CPU was 90% of the pipeline's whole CPU time.
@@ -422,7 +461,22 @@ def _parse_args(argv: List[str]) -> argparse.Namespace:
         "shared by the three learned binners)",
     )
     p.add_argument(
+        "--comebin-seed",
+        type=bounded_int(0),
+        default=COMEBIN_SEED,
+        metavar="N",
+        help="random seed passed to COMEBin (its -s; default %d). The seed, the device and the "
+        "epoch COMEBin stopped at are recorded in %s" % (COMEBIN_SEED, COMEBIN_TRAINING_RECORD),
+    )
+    p.add_argument(
+        "--skip-memory-check",
+        action="store_true",
+        help="start even when the memory estimate says the step will not fit in the budget or "
+        "the machine (it is then a warning). The estimate is printed before the step either way",
+    )
+    p.add_argument(
         "--device",
+        type=device_name,
         default=None,
         metavar="{cpu,cuda,cuda:N,auto}",
         help="where the learned binners (SemiBin2, VAMB, COMEBin) train. 'auto' uses a GPU if "
@@ -845,8 +899,18 @@ def _assembly_contigs(path: str) -> List[str]:
 
 
 def bam_reference_names(bam: str, env: Optional[str]) -> List[str]:
-    """The reference names in *bam*'s header, in order."""
+    """The reference names in *bam*'s header, in order.
+
+    Raises ValueError naming *bam* when ``samtools view -H`` returns nothing. `capture_in_env`
+    returns an empty string when samtools fails (a truncated BAM, samtools missing from the env),
+    and an empty name list read as "no contigs match" sent the user after the wrong assembly.
+    """
     header = capture_in_env(env, ["samtools", "view", "-H", bam])
+    if not header.strip():
+        raise ValueError(
+            "samtools view -H %s returned no header. The BAM may be truncated or unreadable, or "
+            "samtools could not run%s." % (bam, " in %s" % env if env else "")
+        )
     names = []
     for line in header.splitlines():
         if line.startswith("@SQ\t"):
@@ -1082,22 +1146,28 @@ def _run_maxbin2(args, env, work, assembly_copy, depth):
     maxbin_out = os.path.join(work, "maxbin2_out")
     ensure_dir(maxbin_out)
     comm("Starting binning with MaxBin2...")
-    run(
-        fill_command(
-            MAXBIN2,
-            assembly=assembly_copy,
-            markers=markers,
-            threads=args.threads,
-            min_len=args.min_len,
-            maxbin_out=maxbin_out,
-            abund_list=abund_list,
-            max_iteration=getattr(args, "maxbin2_max_iteration", MAXBIN2_MAX_ITERATION),
-        ),
-        env=env,
-        tool="run_MaxBin.pl",
-    )
-
     out_bins = os.path.join(args.output, "maxbin2_bins")
+    try:
+        run(
+            fill_command(
+                MAXBIN2,
+                assembly=assembly_copy,
+                markers=markers,
+                threads=args.threads,
+                min_len=args.min_len,
+                maxbin_out=maxbin_out,
+                abund_list=abund_list,
+                max_iteration=getattr(args, "maxbin2_max_iteration", MAXBIN2_MAX_ITERATION),
+            ),
+            env=env,
+            tool="run_MaxBin.pl",
+        )
+    except ToolError as exc:
+        if not maxbin2_found_too_few_markers(maxbin_out, str(exc)):
+            raise
+        _maxbin2_cannot_bin(out_bins)
+        return
+
     ensure_dir(out_bins)
     if dry_run():
         return
@@ -1107,8 +1177,51 @@ def _run_maxbin2(args, env, work, assembly_copy, depth):
             n += 1
             os.replace(os.path.join(maxbin_out, f), os.path.join(out_bins, bin_filename(n)))
     if n == 0:
-        error("MaxBin2 produced no bins. Exiting.")
+        if maxbin2_found_too_few_markers(maxbin_out):
+            _maxbin2_cannot_bin(out_bins)
+            return
+        # Without that message, no bins means MaxBin2 did not finish its work, which stays
+        # fatal.
+        error(
+            "MaxBin2 produced no bins, and its log (%s) does not say the dataset has too few "
+            "marker genes. Exiting." % os.path.join(maxbin_out, "bin.log")
+        )
     comm("MaxBin2 finished successfully, and found %d bins!" % n)
+
+
+#: What MaxBin2 prints, and writes to ``<out>.log``, when the median number of marker genes per
+#: contig set is 1 or less. It then stops, as it cannot seed its EM step. The assembly has too few
+#: marker genes to bin, which is a result about the sample, not a failure of the run.
+MAXBIN2_TOO_FEW_MARKERS = "Marker gene search reveals that the dataset cannot be binned"
+
+
+def maxbin2_found_too_few_markers(maxbin_out: str, output: str = "") -> bool:
+    """Whether MaxBin2 stopped because the dataset has too few marker genes to bin.
+
+    Looked for in the text of its failure (*output*) and in the log MaxBin2 writes beside its bins
+    (``<maxbin_out>/bin.log``), since which of the two holds the line depends on how it exited.
+    """
+    if MAXBIN2_TOO_FEW_MARKERS in output:
+        return True
+    log = os.path.join(maxbin_out, "bin.log")
+    try:
+        with open(log, errors="replace") as fh:
+            return any(MAXBIN2_TOO_FEW_MARKERS in line for line in fh)
+    except OSError:
+        return False
+
+
+def _maxbin2_cannot_bin(out_bins: str) -> None:
+    """Leave MaxBin2 an empty bin set after it found too few marker genes, and say so."""
+    ensure_dir(out_bins)
+    for name in listdir(out_bins):
+        if name.endswith(FASTA_EXTENSIONS):
+            os.remove(os.path.join(out_bins, name))
+    warning(
+        'MaxBin2 found too few marker genes to bin this assembly ("%s"), so %s is empty. '
+        "The other binners still run, and bin_refinement drops an empty set. This is common for "
+        "a small or low-diversity assembly." % (MAXBIN2_TOO_FEW_MARKERS, out_bins)
+    )
 
 
 def _run_concoct(args, env, work, assembly_copy):
@@ -1246,15 +1359,18 @@ def _semibin2_has_must_link_contig(assembly: str) -> bool:
     return any(len(seq) >= SEMIBIN2_MUST_LINK_LEN for _, seq in iter_fasta(assembly))
 
 
-def _semibin2_multi_bins(out: str) -> str:
+def _semibin2_multi_bins(out: str, separator: str = _binsplit.SEPARATOR) -> str:
     """The directory holding multi_easy_bin's bins, gathering a per-sample layout if that is what
     SemiBin2 wrote.
 
     ``multi_easy_bin`` bins each sample on its own and writes
     ``<out>/samples/<sample>/output_bins``, so looking only in ``<out>/output_bins`` ended every
     ``--binsplit --semibin2`` run at `_adopt_bins`' error after the training had been paid for.
-    The sample name goes on the front of each bin so two samples' bin names stay apart;
-    `_adopt_bins` renumbers them afterwards, as it does for the single-sample layout.
+
+    SemiBin2 writes those bins with the sample prefix taken off each contig name (``k141_1``, not
+    ``S1~k141_1``). The prefix is put back here, so the bins name the same contigs as the
+    catalogue and as the other binners' bins, two samples' ``k141_1`` stay apart, and
+    `_post_split` can split them into ``semibin2_bins_split/<sample>/`` like every other set.
 
     A flat ``<out>/output_bins`` is used as it stands, so a SemiBin2 version that writes one
     directory needs no change here.
@@ -1273,10 +1389,18 @@ def _semibin2_multi_bins(out: str) -> str:
     ensure_dir(flat)
     moved = 0
     for sample, path in per_sample:
+        prefix = sample + separator
         for name in sorted(listdir(path)):
             if not name.endswith(FASTA_EXTENSIONS):
                 continue
-            os.replace(os.path.join(path, name), os.path.join(flat, "%s_%s" % (sample, name)))
+            source = os.path.join(path, name)
+            with open(os.path.join(flat, "%s_%s" % (sample, name)), "w") as fh:
+                for header, seq in iter_fasta(source):
+                    contig = contig_id(header)
+                    if not contig.startswith(prefix):
+                        contig = prefix + contig
+                    fh.write(">%s\n%s\n" % (contig, seq))
+            os.remove(source)
             moved += 1
     comm(
         "SemiBin2 binned each sample separately: %d bin(s) from %d sample(s)"
@@ -1342,27 +1466,31 @@ def _run_semibin2(args, env, work, assembly_copy):
 
     produced = os.path.join(out, SEMIBIN2_BIN_DIR)
     if separator and not dry_run():
-        produced = _semibin2_multi_bins(out)
+        produced = _semibin2_multi_bins(out, separator)
     _adopt_bins(produced, os.path.join(args.output, "semibin2_bins"), "SemiBin2")
 
 
 #: Binners that split bins per sample themselves when given a separator (SemiBin2 via
-#: multi_easy_bin -s, VAMB via -o). The others get the generic split.
+#: multi_easy_bin -s, VAMB via -o). Each of their bins then holds one sample's contigs.
 NATIVE_BINSPLIT: Tuple[str, ...] = ("semibin2", "vamb")
 
 
 def _post_split(args, selected: List[str]) -> None:
-    """Split each bin set that the binner did not split itself, into <bins>_split/<sample>/.
+    """Lay out each bin set per sample, into <bins>_split/<sample>/ and a flat <binner>_split_bins.
 
     The originals are kept: the catalogue-wide bins are what a chimerism check should see, and
     consolidation needs per-sample sets matching per-sample assemblies.
+
+    SemiBin2 and VAMB split by sample themselves, so each of their bins comes out as one piece,
+    but they go through the same layout. They were skipped, which left their bins in one flat
+    directory with no record of which sample each came from.
     """
     if dry_run():
         return
     for binner in selected:
-        if binner in NATIVE_BINSPLIT:
+        native = binner in NATIVE_BINSPLIT
+        if native:
             comm("%s split its own bins by sample (it was given the separator)" % binner)
-            continue
         bins_dir = os.path.join(args.output, "%s_bins" % binner)
         if not os.path.isdir(bins_dir):
             continue
@@ -1390,7 +1518,7 @@ def _post_split(args, selected: List[str]) -> None:
                 "assembly is not a catalogue built by `coverage`, so --binsplit has nothing "
                 "to split" % (binner, report.unprefixed_contigs, args.binsplit)
             )
-        elif not report.worthwhile:
+        elif not report.worthwhile and not native:
             comm(
                 "%s: no bin has contigs from more than one sample; multi-split binning gave "
                 "the same bins per-sample binning would" % binner
@@ -1403,23 +1531,31 @@ def _adopt_bins(produced: str, bins_dir: str, tool: str) -> None:
     The learned binners write bins into their own subdirectory, with their own names, beside other
     files. Bins are moved, not copied, so nothing that walks the output counts them twice.
 
-    No output is an error, because these tools exit 0 when no cluster reaches their minimum bin
-    size.
+    These tools exit 0 and write nothing when no cluster reaches their minimum bin size. That
+    leaves an empty set with a warning, as metaBAT2 finding no bin does, and the other binners'
+    sets are kept; a tool that exits non-zero has already stopped the run. Stopping here instead
+    failed a whole cohort step on one shallow sample after metaBAT2's bins were written.
     """
     ensure_dir(bins_dir)
     if dry_run():
         return
     if not os.path.isdir(produced):
-        error(
-            "%s finished but wrote no %s. Check its log: when no cluster reaches its minimum "
-            "bin size it exits with success and writes nothing." % (tool, produced)
+        warning(
+            "%s finished but wrote no %s, so %s is empty. It exits with success and writes "
+            "nothing when no cluster reaches its minimum bin size; its log says whether that is "
+            "what happened. The other binners' sets are kept." % (tool, produced, bins_dir)
         )
+        return
     for name in sorted(listdir(produced)):
         if name.endswith(FASTA_EXTENSIONS):
             os.replace(os.path.join(produced, name), os.path.join(bins_dir, name))
     n = renumber_bins(bins_dir)
     if n == 0:
-        error("%s produced no bins. Exiting." % tool)
+        warning(
+            "%s found no bins (no cluster reached its minimum bin size), so %s is empty. The "
+            "other binners' sets are kept." % (tool, bins_dir)
+        )
+        return
     comm("%s finished successfully, and found %d bins!" % (tool, n))
 
 
@@ -1498,8 +1634,9 @@ def _run_comebin(args, env, work, assembly_copy):
 
     COMEBin produces Leiden clusterings at several resolutions, scores them on single-copy marker
     genes, and writes the best; only that set is adopted. ``run_comebin.sh`` skips stages whose
-    intermediate files exist, so the output directory is not cleared, which avoids redoing the
-    expensive augmentation stage.
+    intermediate files exist, so a ``--resume`` of an interrupted COMEBin keeps its output
+    directory, which avoids redoing the expensive augmentation stage. A fresh run, or one whose
+    options changed, starts from an empty directory (see :func:`clear_binner`).
     """
     announcement("RUNNING COMEBIN")
     device = resolve_device(args.device, env)
@@ -1514,6 +1651,10 @@ def _run_comebin(args, env, work, assembly_copy):
     pin = gpu_pin(device)
     out = os.path.join(work, "comebin_out")
     ensure_dir(out)
+    seed = getattr(args, "comebin_seed", COMEBIN_SEED)
+    # COMEBin accepts an index, but is pinned like the other two and given plain `cuda`, since an
+    # index other than 0 is out of range in a one-device view.
+    passed_device = "cuda" if pin else device
     comm("Starting binning with COMEBin...")
     run(
         fill_command(
@@ -1522,18 +1663,508 @@ def _run_comebin(args, env, work, assembly_copy):
             out=out,
             bamdir=work,
             threads=args.threads,
-            # COMEBin accepts an index, but is pinned like the other two and given plain `cuda`,
-            # since an index other than 0 is out of range in a one-device view.
-            device="cuda" if pin else device,
-            seed=COMEBIN_SEED,
+            device=passed_device,
+            seed=seed,
         ),
         env=env,
         tool="run_comebin.sh",
         extra_env=pin,
     )
+    training = None
+    if not dry_run():
+        # Before the bins are adopted, so a run that fails there still reports how it trained.
+        training = parse_comebin_training(out, seed=seed, device=passed_device)
+        training["device_requested"] = device
+        comm(describe_comebin_training(training))
+        write_comebin_training(args.output, training)
     _adopt_bins(
         os.path.join(out, COMEBIN_BIN_DIR), os.path.join(args.output, "comebin_bins"), "COMEBin"
     )
+    return training
+
+
+#: An epoch line of COMEBin's training log, ``NN training: epoch=113/200, batches=...``.
+_COMEBIN_EPOCH = re.compile(r"training: epoch=(\d+)/(\d+)")
+#: Lines that open a training session. The log is appended to, so a run resumed after an
+#: interrupted training holds more than one session, and only the last describes the embeddings.
+_COMEBIN_SESSION_START = ("Start SimCLR training for", "NN training preflight:")
+_COMEBIN_FINISHED = ("Training has finished.", "Finish training.")
+
+
+def _comebin_config(path: str) -> Dict[str, object]:
+    """``seed``, ``epochs``, ``earlystop`` and ``device`` from COMEBin's ``config.yml``.
+
+    COMEBin writes it with ``yaml.dump`` of its argparse namespace, so the file carries python
+    tags (``!!python/object:argparse.Namespace``) and the device is a ``torch.device`` written as
+    ``!!python/object/apply:torch.device`` followed by ``- cuda`` and ``- 0``. A safe YAML loader
+    refuses those tags, so the few keys needed are read line by line. Missing keys are left out.
+    """
+    found: Dict[str, object] = {}
+    try:
+        with open(path) as fh:
+            lines = fh.read().splitlines()
+    except OSError:
+        return found
+    for i, line in enumerate(lines):
+        if line[:1] in (" ", "-", "!") or ":" not in line:
+            continue
+        key, _, value = line.partition(":")
+        key, value = key.strip(), value.strip()
+        if key == "device":
+            if value.startswith("!!python/object/apply:torch.device"):
+                parts = []
+                for item in lines[i + 1 :]:
+                    stripped = item.strip()
+                    if not stripped.startswith("- "):
+                        break
+                    parts.append(stripped[2:].strip().strip("'\""))
+                if parts:
+                    found["device"] = ":".join(parts)
+            elif value and not value.startswith("!!"):
+                found["device"] = value.strip("'\"")
+        elif key in ("seed", "epochs"):
+            if value.isdigit():
+                found[key] = int(value)
+            elif value in ("null", "~", ""):
+                found[key] = None
+        elif key == "earlystop":
+            found[key] = value.lower() == "true"
+    return found
+
+
+def parse_comebin_training(out: str, seed: Optional[int], device: str) -> Dict[str, object]:
+    """What COMEBin's training did, read from the files it leaves under its ``-o`` directory *out*.
+
+    The epoch reached is the number on the last ``training: epoch=N/M`` line of
+    ``comebin_res/training.log`` in the last training session, and the schedule is its ``M``
+    (``epochs`` in ``config.yml`` otherwise). Training counts as finished when
+    ``Training has finished.`` follows. A finished run that stopped before its schedule was ended
+    by ``--earlystop``.
+
+    The seed and device are COMEBin's own record of them (``config.yml``, then the preflight line
+    of the log) where it wrote one, and the values MetaWrap2 passed (*seed*, *device*) otherwise;
+    ``seed_source`` and ``device_source`` say which. ``status`` is one of ``early stop``,
+    ``full schedule``, ``unfinished``, ``no epoch lines`` and ``no training log``.
+    """
+    log = os.path.join(out, COMEBIN_TRAINING_LOG)
+    config_path = os.path.join(out, COMEBIN_CONFIG)
+    config = _comebin_config(config_path)
+    summary: Dict[str, object] = {
+        "training_log": log,
+        "epoch_reached": None,
+        "epoch_schedule": config.get("epochs") or None,
+        "epoch_lines": 0,
+        "training_finished": False,
+        "stopped_early": None,
+        "early_stop_enabled": config.get("earlystop"),
+        "training_sessions": 0,
+    }
+    preflight_device = None
+    try:
+        with open(log, errors="replace") as fh:
+            lines = fh.read().splitlines()
+        summary["status"] = "no epoch lines"
+    except OSError:
+        lines = []
+        summary["status"] = "no training log"
+    epochs: List[Tuple[int, int]] = []
+    finished = False
+    sessions = 0
+    for line in lines:
+        if any(marker in line for marker in _COMEBIN_SESSION_START):
+            # "Start SimCLR training" and the preflight line open the same session, so only a
+            # marker after epoch lines or the finish line starts a new one.
+            if epochs or finished or not sessions:
+                sessions += 1
+                epochs, finished = [], False
+            match = re.search(r"\bdevice=([^,\s]+)", line)
+            if match:
+                preflight_device = match.group(1).rstrip(".")
+            match = re.search(r"\bepochs=(\d+)|training for (\d+) epochs", line)
+            if match and not summary["epoch_schedule"]:
+                summary["epoch_schedule"] = int(match.group(1) or match.group(2))
+            continue
+        match = _COMEBIN_EPOCH.search(line)
+        if match:
+            epochs.append((int(match.group(1)), int(match.group(2))))
+            continue
+        if any(marker in line for marker in _COMEBIN_FINISHED) and epochs:
+            finished = True
+    summary["training_sessions"] = sessions
+    if epochs:
+        reached, schedule = epochs[-1]
+        summary["epoch_reached"] = reached
+        summary["epoch_schedule"] = schedule
+        summary["epoch_lines"] = len(epochs)
+        summary["training_finished"] = finished
+        if finished:
+            summary["stopped_early"] = reached < schedule
+            summary["status"] = "early stop" if reached < schedule else "full schedule"
+        else:
+            summary["status"] = "unfinished"
+    if "seed" in config:
+        summary["seed"], summary["seed_source"] = config["seed"], COMEBIN_CONFIG
+    else:
+        summary["seed"], summary["seed_source"] = seed, "command line"
+    if config.get("device"):
+        summary["device"], summary["device_source"] = config["device"], COMEBIN_CONFIG
+    elif preflight_device:
+        summary["device"], summary["device_source"] = preflight_device, COMEBIN_TRAINING_LOG
+    else:
+        summary["device"], summary["device_source"] = device, "command line"
+    return summary
+
+
+def describe_comebin_training(summary: Dict[str, object]) -> str:
+    """One line for the run log: where COMEBin's training stopped, its seed and its device."""
+    reached, schedule = summary.get("epoch_reached"), summary.get("epoch_schedule")
+    status = summary.get("status")
+    if status == "early stop":
+        head = "COMEBin stopped at epoch %s of %s (early stop)" % (reached, schedule)
+    elif status == "full schedule":
+        head = "COMEBin trained the full schedule, epoch %s of %s" % (reached, schedule)
+    elif status == "unfinished":
+        head = (
+            "COMEBin's training log ends at epoch %s of %s with no 'Training has finished.' line"
+            % (reached, schedule)
+        )
+    elif status == "no training log":
+        head = "COMEBin wrote no training log at %s, so the epochs it trained are not known" % (
+            summary.get("training_log")
+        )
+    else:
+        head = (
+            "COMEBin's training log %s has no epoch lines, so the epochs it trained are not "
+            % (summary.get("training_log"))
+            + "known"
+        )
+    seed = summary.get("seed")
+    return "%s; seed %s, device %s" % (
+        head,
+        "not set" if seed is None else seed,
+        summary.get("device"),
+    )
+
+
+def write_comebin_training(output: str, summary: Dict[str, object]) -> None:
+    """Write *summary* to COMEBIN_TRAINING_RECORD in the module's output directory."""
+    try:
+        with open(os.path.join(output, COMEBIN_TRAINING_RECORD), "w") as fh:
+            json.dump(summary, fh, indent=2, sort_keys=True)
+            fh.write("\n")
+    except OSError as exc:
+        warning("could not write %s: %s" % (COMEBIN_TRAINING_RECORD, exc))
+
+
+def read_comebin_training(output: str) -> Optional[Dict[str, object]]:
+    """The summary an earlier run wrote, for a ``--resume`` that skips COMEBin, or None."""
+    try:
+        with open(os.path.join(output, COMEBIN_TRAINING_RECORD)) as fh:
+            data = json.load(fh)
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+# ─── MEMORY ESTIMATE ─────────────────────────────────────────────────────────────────────
+#
+# Peak memory of a step is the largest single process in it (the kernel reports the high-water
+# mark of the biggest child), so the estimate is the largest of the stages below, not their sum.
+# The aligner and its sort run at the same time and are added together.
+#
+# What holds the memory, from the code of the tools this module runs:
+#
+# * SemiBin2 (2.5.0, cluster.run_embed_infomap) with fewer than five BAMs does not use abundance
+#   features. It multiplies its contig graph by a depth-similarity matrix that cal_kl builds
+#   dense, contigs x contigs in float32, one per sample, and keeps up to three alive at once
+#   (the running sum, the previous sample's and the next). It is quadratic in the number of
+#   contigs it bins and does not depend on read depth. With five or more BAMs it skips this.
+# * ``samtools sort`` holds records until its buffer (``-m`` times threads) fills. See
+#   SORT_MEMORY_CEILING_MB in modules/_common.
+# * The depth table keeps two sums per contig per sample (metawrap2.depth), and SemiBin2 computes
+#   coverage one contig at a time, so neither grows with read depth.
+#
+# Fit to the binning step's measured peak at 2.1.8, --preset default (metaBAT2 + SemiBin2), where
+# the sort ran at samtools' default of 768 MB per thread:
+#
+#   dataset                        samples   contigs >= 1 kb   dense matrices   measured peak
+#   one deep gut sample                  1           311,234   1 x 360.9 GiB       365.6 GiB
+#   faecal series                        3            92,227   3 x  31.7 GiB        97.3 GiB
+#   four simulated cohorts           10-20      not recorded   none (combined)    24.1-26.4 GiB
+#
+# Contig counts are those of the published assemblies the runs reused. `deep`, which adds
+# COMEBin, peaked at 369 GiB on the deep sample, so COMEBin does not set the peak there. The
+# dense matrix accounts for all but 2.3-4.7 GiB of the two real datasets. The simulated cohorts'
+# 24-26 GiB is not explained by any mechanism above and is used as an observed figure only. A
+# replica of SemiBin2's loop on 20,000 contigs held 1.0, 2.0, 2.45 and 3.0 matrices at one to four
+# samples. Three datasets is a thin basis, so the parts that are only observed give a warning,
+# and only the dense matrix and the sort buffer, which follow from the inputs, can stop the step.
+
+#: SemiBin2 uses abundance features, and no dense depth matrix, from this many BAMs.
+SEMIBIN2_COMBINED_SAMPLES = 5
+#: Most dense matrices SemiBin2's depth loop keeps alive at once, and their element size.
+SEMIBIN2_DENSE_COPIES = 3
+SEMIBIN2_DENSE_ITEM_BYTES = 4
+#: The step's peak beyond the dense matrices on the two real datasets: 2.3 to 4.7 GiB at
+#: `default`, and up to 8.1 GiB at `deep` (369 GiB on the deep sample).
+SEMIBIN2_OTHER_GIB = 9.0
+#: Observed binning-step peak with SemiBin2 in combined mode (five or more samples), not explained.
+SEMIBIN2_COMBINED_OBSERVED_GIB = 27.0
+#: COMEBin's peak resident memory when it trained on a CPU, on a 10-sample simulated cohort.
+COMEBIN_OBSERVED_GIB = 12.0
+#: The observed figures above come from assemblies of 0.43 to 1.24 Gbp of contigs >= 1 kb. For a
+#: smaller assembly they are scaled down in proportion to this size, to no less than the floor.
+OBSERVED_ASSEMBLY_BP = 434_000_000
+OBSERVED_FLOOR_GIB = 2.0
+#: samtools sort's resident memory over its buffer once it spills: 1.17-1.23 on a 4-million-record
+#: synthetic fixture at 96, 128 and 160 MB per thread over eight threads.
+SORT_RSS_FACTOR = 1.25
+#: Bytes a sorted record holds beyond its FASTQ record. The fixture held about 400 bytes per 150 bp
+#: read with an 18-character name and four tags, about 80 bytes over the FASTQ record; real
+#: aligner output carries more tags and secondary alignments, so this is set higher.
+SORT_RECORD_EXTRA_BYTES = 200
+#: Resident memory of the aligner per assembly base, for the mapping that runs beside the sort.
+#: Taken from index sizes (bwa 1.7 GB and bwa-mem2 5.3 GB on a 228 Mbp assembly) with an
+#: allowance for minimap2's ``-x sr`` index; not measured as resident memory in a MetaWrap2 run.
+ALIGNER_BYTES_PER_BP: Dict[str, float] = {"minimap2": 8.0, "bwa": 8.0, "bwa-mem2": 30.0}
+ALIGNER_BASE_GIB = 1.0
+#: ``-l`` values the refusal message tries, to say which would bring SemiBin2's matrix within the
+#: budget.
+SUGGESTED_MIN_LENGTHS: Tuple[int, ...] = (1500, 2000, 2500, 3000, 4000, 5000)
+
+_GIB = 1024**3
+
+
+def semibin2_dense_bytes(contigs: int, samples: int) -> int:
+    """Bytes of the dense depth matrices SemiBin2 holds at once, binning *contigs* over *samples*.
+
+    0 from SEMIBIN2_COMBINED_SAMPLES samples on, where SemiBin2 uses abundance features instead.
+    """
+    if samples <= 0 or samples >= SEMIBIN2_COMBINED_SAMPLES or contigs <= 0:
+        return 0
+    copies = min(samples, SEMIBIN2_DENSE_COPIES)
+    return copies * contigs * contigs * SEMIBIN2_DENSE_ITEM_BYTES
+
+
+def _observed(gib: float, assembly_bp: int) -> int:
+    """An observed figure in bytes, scaled down for an assembly smaller than the observed ones."""
+    scale = min(1.0, assembly_bp / float(OBSERVED_ASSEMBLY_BP)) if assembly_bp > 0 else 1.0
+    return int(max(OBSERVED_FLOOR_GIB, gib * scale) * _GIB)
+
+
+class BinningMemory:
+    """The binning step's estimated peak memory, by stage.
+
+    *firm* holds the parts that follow from the inputs (SemiBin2's dense matrices, the sort
+    buffer); *conservative* adds the parts only observed on the runs in the table above.
+    """
+
+    def __init__(self) -> None:
+        self.firm: Dict[str, int] = {}
+        self.conservative: Dict[str, int] = {}
+
+    @property
+    def firm_bytes(self) -> int:
+        return max(self.firm.values(), default=0)
+
+    @property
+    def conservative_bytes(self) -> int:
+        return max(self.conservative.values(), default=0)
+
+    def breakdown(self) -> str:
+        return ", ".join(
+            "%s %s" % (stage, _limits.human(size))
+            for stage, size in sorted(self.conservative.items(), key=lambda item: -item[1])
+        )
+
+
+def estimate_binning_memory(
+    *,
+    binners: Sequence[str],
+    samples: int,
+    semibin2_contigs: int,
+    assembly_bp: int,
+    largest_sample_reads: int = 0,
+    read_record_bytes: float = 0.0,
+    aligner: Optional[str] = None,
+    sort_buffer_bytes: int = 0,
+) -> BinningMemory:
+    """Estimate the binning step's peak memory from what is known before it starts.
+
+    *semibin2_contigs* is the number of contigs SemiBin2 will bin (those of at least ``-l``; with
+    ``--binsplit``, the most any one sample has). *aligner* is None when nothing is aligned
+    (``--depth`` or ``--bams``). *sort_buffer_bytes* is ``samtools sort -m`` times its threads.
+    See the table above for the data the constants were fitted to.
+    """
+    memory = BinningMemory()
+    if aligner:
+        # The buffer fills and spills, so the sort holds the smaller of the buffer and the
+        # largest sample's records; with no read count, the whole buffer.
+        sort = int(sort_buffer_bytes * SORT_RSS_FACTOR)
+        records = largest_sample_reads * (read_record_bytes + SORT_RECORD_EXTRA_BYTES)
+        if records:
+            sort = int(min(sort, records))
+        mapper = int(
+            ALIGNER_BASE_GIB * _GIB + assembly_bp * ALIGNER_BYTES_PER_BP.get(aligner, 30.0)
+        )
+        memory.firm["alignment sort"] = sort
+        memory.conservative["alignment and sort"] = sort + mapper
+    if "semibin2" in binners:
+        dense = semibin2_dense_bytes(semibin2_contigs, samples)
+        if dense:
+            memory.firm["SemiBin2 depth matrices"] = dense
+            memory.conservative["SemiBin2"] = dense + int(SEMIBIN2_OTHER_GIB * _GIB)
+        else:
+            memory.conservative["SemiBin2"] = _observed(SEMIBIN2_COMBINED_OBSERVED_GIB, assembly_bp)
+    if "comebin" in binners:
+        memory.conservative["COMEBin"] = _observed(COMEBIN_OBSERVED_GIB, assembly_bp)
+    return memory
+
+
+def _scan_assembly(path: str, min_len: int, separator: str = "") -> Tuple[int, Dict[str, list]]:
+    """Total bases of *path* and the lengths of its contigs of at least *min_len*, by sample.
+
+    The sample is the label before *separator* in a ``--binsplit`` catalogue, and ``""``
+    otherwise. Sequence lines are measured without being joined.
+    """
+    from ..io.seqio import smart_open
+
+    total = 0
+    lengths: Dict[str, list] = {}
+    label = ""
+    current = -1
+
+    def close() -> None:
+        if current >= min_len:
+            lengths.setdefault(label, []).append(current)
+
+    with smart_open(path, "rt") as fh:
+        for line in fh:
+            if line.startswith(">"):
+                close()
+                name = line[1:].split(None, 1)[0] if line[1:].strip() else ""
+                label = name.split(separator, 1)[0] if separator and separator in name else ""
+                current = 0
+            elif current >= 0:
+                size = len(line.rstrip("\r\n"))
+                current += size
+                total += size
+        close()
+    return total, lengths
+
+
+def _read_sets(args) -> List[tuple]:
+    """The read sets binning will align, one per sample, as the aligner groups them."""
+    from ._common import collect_read_pairs, collect_reads
+
+    try:
+        if args.single_end or args.interleaved:
+            return collect_reads(list(args.reads))
+        return collect_read_pairs(list(args.reads))
+    except ValueError:
+        # Reported with its own message when the alignment starts.
+        return [(os.path.basename(r), r) for r in args.reads]
+
+
+def check_memory(args, supplied_bams: Sequence[str]) -> Optional[_limits.MemoryPreflight]:
+    """Estimate the binning step's peak memory and compare it with the budget, before it starts.
+
+    Prints the estimate, warns when the conservative figure does not fit, and stops the run when
+    the firm figure does not, unless ``--skip-memory-check``. A dry run only reports. Returns the
+    preflight, or None when the inputs could not be read (their own checks report that).
+    """
+    from ._common import SORT_THREADS, sort_memory_per_thread
+
+    binners = [b for b in BINNERS if getattr(args, b, False)]
+    separator = getattr(args, "binsplit", "") or ""
+    try:
+        assembly_bp, lengths = _scan_assembly(args.assembly, args.min_len, separator)
+    except (OSError, ValueError, UnicodeDecodeError):
+        return None
+    per_sample = max((len(v) for v in lengths.values()), default=0)
+
+    aligner: Optional[str] = None
+    largest_reads, record_bytes = 0, 0.0
+    if supplied_bams:
+        samples = len(supplied_bams)
+    elif args.depth:
+        try:
+            samples = check_depth_table_samples(args.depth)
+        except (OSError, ValueError):
+            samples = 1
+    else:
+        sets = _read_sets(args)
+        samples = len(sets)
+        aligner = args.aligner
+        for entry in sets:
+            counted = [_limits.estimate_fastq_reads(path) for path in entry[1:]]
+            reads = sum(count for count, _size in counted)
+            if reads > largest_reads:
+                largest_reads = reads
+                sizes = [size for count, size in counted if count]
+                record_bytes = sum(sizes) / len(sizes) if sizes else 0.0
+    sort_threads = min(args.threads, SORT_THREADS)
+    per_thread_mb = int(sort_memory_per_thread(args.memory, sort_threads).rstrip("M"))
+    memory = estimate_binning_memory(
+        binners=binners,
+        samples=samples,
+        semibin2_contigs=per_sample,
+        assembly_bp=assembly_bp,
+        largest_sample_reads=largest_reads,
+        read_record_bytes=record_bytes,
+        aligner=aligner,
+        sort_buffer_bytes=per_thread_mb * 1024 * 1024 * sort_threads,
+    )
+    budget = int(args.memory * _GIB)
+    report = _limits.memory_preflight(
+        "binning",
+        memory.firm_bytes,
+        memory.conservative_bytes,
+        budget,
+        machine_bytes=_limits.machine_memory_bytes(),
+        available_bytes=_limits.available_memory_bytes(),
+        breakdown=memory.breakdown(),
+        override=bool(getattr(args, "skip_memory_check", False)) or dry_run(),
+        override_flag=(
+            "--dry-run"
+            if dry_run() and not getattr(args, "skip_memory_check", False)
+            else "--skip-memory-check"
+        ),
+    )
+    dense = memory.firm.get("SemiBin2 depth matrices", 0)
+    advice = ""
+    if dense and dense >= memory.firm_bytes and (report.warn or not report.ok):
+        advice = _semibin2_advice(lengths, samples, budget)
+    if not report.ok:
+        error(report.message + advice)
+    (warning if report.warn else comm)(report.message + advice)
+    return report
+
+
+def check_depth_table_samples(path: str) -> int:
+    """The number of per-sample mean columns in the depth table *path*."""
+    with open(path) as fh:
+        return len(depth_means(fh.readline().rstrip("\n").split("\t")))
+
+
+def _semibin2_advice(lengths: Dict[str, list], samples: int, budget: int) -> str:
+    """What would bring SemiBin2's dense matrices within *budget*, as text for the message."""
+    per_sample = max((len(v) for v in lengths.values()), default=0)
+    fits = None
+    for floor in SUGGESTED_MIN_LENGTHS:
+        kept = max((sum(1 for n in v if n >= floor) for v in lengths.values()), default=0)
+        if semibin2_dense_bytes(kept, samples) <= budget:
+            fits = (floor, kept)
+            break
+    text = (
+        "\nSemiBin2 bins %d contig(s) over %d sample(s). Below %d samples it builds a dense "
+        "contigs x contigs depth matrix per sample, so its memory grows with the square of the "
+        "contig count and not with read depth." % (per_sample, samples, SEMIBIN2_COMBINED_SAMPLES)
+    )
+    if fits:
+        text += " -l %d leaves %d contig(s), which fits." % fits
+    text += " Binning without --semibin2 (for example --metabat2 alone) avoids it."
+    return text
 
 
 def copy_assembly(assembly: str, destination: str) -> Tuple[int, int]:
@@ -1564,6 +2195,107 @@ def copy_assembly(assembly: str, destination: str) -> Tuple[int, int]:
                 continue
             out.write(">%s\n%s\n" % (header, seq))
     return empty, uninformative
+
+
+#: Each binner's own working files under ``work_files/`` (glob patterns). Cleared with its bins
+#: before it runs, except on a ``--resume`` of the same stage with the same options, where they let
+#: an interrupted binner continue (COMEBin skips the stages whose files exist; CONCOCT reuses its
+#: fragment coverage table).
+BINNER_WORK: Dict[str, Tuple[str, ...]] = {
+    "metabat2": (),
+    "maxbin2": ("maxbin2_out", "mb2_abund_list.txt", "mb2_*.txt"),
+    "concoct": ("concoct_out", "concoct_depth.txt", "assembly_10K.bed", "assembly_10K.fa"),
+    "semibin2": ("semibin2_out",),
+    "vamb": ("vamb_out",),
+    "comebin": ("comebin_out", "assembly_comebin.fa"),
+}
+
+
+def binner_outputs(output: str, binner: str) -> List[str]:
+    """What *binner* delivers under the module's ``-o``: its bins, their split and score files."""
+    bins = os.path.join(output, "%s_bins" % binner)
+    paths = [
+        bins,
+        bins + "_split",
+        os.path.join(output, "%s_split_bins" % binner),
+        bins + ".checkm",
+        bins + STATS_SUFFIX,
+    ]
+    if binner == "metabat2":
+        paths.append(os.path.join(output, "metabat2_extra"))
+    return paths
+
+
+def clear_binner(output: str, work: str, binner: str, keep_work: bool = False) -> List[str]:
+    """Remove *binner*'s previous bins (and, unless *keep_work*, its work files) before it runs.
+
+    Returns what was removed. Every binner wrote into a directory that could still hold an earlier
+    run's bins, and the renumbering then numbered old and new together into one set, so a re-run
+    with ``--force`` (which the study driver uses for every redo) delivered a mixture. Only VAMB
+    cleared its own tree. Does nothing under ``--dry-run``.
+    """
+    if dry_run():
+        return []
+    removed = []
+    targets = binner_outputs(output, binner)
+    if not keep_work:
+        for pattern in BINNER_WORK.get(binner, ()):
+            targets += sorted(glob.glob(os.path.join(work, pattern)))
+    for path in targets:
+        if os.path.isdir(path) and not os.path.islink(path):
+            shutil.rmtree(path, ignore_errors=True)
+        elif os.path.lexists(path):
+            os.remove(path)
+        else:
+            continue
+        removed.append(path)
+    if removed:
+        comm(
+            "cleared %d earlier %s output(s) before running it: %s"
+            % (len(removed), binner, ", ".join(os.path.basename(p) for p in removed))
+        )
+    return removed
+
+
+def _device_kind(device: Optional[str]) -> Optional[str]:
+    """``cuda`` for any ``cuda:N``: the card a step was given does not change what it computes."""
+    if device and device.startswith("cuda"):
+        return "cuda"
+    return device
+
+
+def stage_parameters(args) -> Dict[str, Dict[str, object]]:
+    """The options each checkpointed stage's output depends on, for ``Checkpoint.todo``.
+
+    The coverage options are part of every stage, since a binner reads what the alignment and the
+    depth table produced. Threads, memory and the GPU card are left out: they change how fast a
+    stage runs, not what it writes.
+    """
+    coverage = stage_options(
+        args,
+        "assembly",
+        "reads",
+        "bams",
+        "depth",
+        "aligner",
+        "min_identity",
+        "long_read_type",
+        "single_end",
+        "interleaved",
+    )
+    learned = stage_options(args, "min_len", "binsplit", device=_device_kind(args.device))
+    return {
+        "align_reads": coverage,
+        "depth_table": coverage,
+        "metabat2": dict(coverage, **stage_options(args, "min_len")),
+        "maxbin2": dict(
+            coverage, **stage_options(args, "min_len", "universal", "maxbin2_max_iteration")
+        ),
+        "concoct": dict(coverage, **stage_options(args, "min_len")),
+        "semibin2": dict(coverage, **learned),
+        "vamb": dict(coverage, **learned),
+        "comebin": dict(coverage, **learned, **stage_options(args, "comebin_seed")),
+    }
 
 
 def _count_bins(path: str) -> int:
@@ -1704,6 +2436,9 @@ def main(argv: List[str]) -> int:
         if not supplied_bams:
             error("--bams %s holds no .bam files" % args.bams)
         comm("%d BAM(s) supplied with --bams; nothing will be aligned" % len(supplied_bams))
+    # Before any env is resolved or anything is written: a step that cannot fit is refused here
+    # instead of being killed hours in, after the alignment.
+    check_memory(args, supplied_bams)
     env = env_for("binning", settings)
     # Resolved now, not when the binner runs after alignment, so a missing env fails early.
     learned_envs = {
@@ -1722,6 +2457,7 @@ def main(argv: List[str]) -> int:
     rec = start_run("binning", args, env, settings, inputs=inputs)
 
     ckpt = make_checkpoint(args.output)
+    params = stage_parameters(args)
     try:
         announcement(
             "BINNING FROM AN EXISTING DEPTH TABLE"
@@ -1764,7 +2500,7 @@ def main(argv: List[str]) -> int:
                 comm("using the depth table given with --depth; no reads are aligned")
             elif args.bams:
                 pass  # the alignments are the supplied ones; the depth table is built from them
-            elif ckpt.todo("align_reads"):
+            elif ckpt.todo("align_reads", params=params["align_reads"]):
                 _align_reads(args, env, work, assembly_copy)
                 ckpt.done("align_reads")
             else:
@@ -1772,28 +2508,49 @@ def main(argv: List[str]) -> int:
             # Built outside the metaBAT2 and MaxBin2 checkpoints, so a --resume adding MaxBin2
             # after metaBAT2 reuses it.
             depth = args.depth or os.path.join(work, DEPTH_TABLE)
-            if not args.depth and (args.metabat2 or args.maxbin2) and ckpt.todo("depth_table"):
+            if (
+                not args.depth
+                and (args.metabat2 or args.maxbin2)
+                and ckpt.todo("depth_table", params=params["depth_table"])
+            ):
                 # Also used with --bams: the table is measured from the supplied alignments.
                 depth = _depth_table(args, env, work)
                 ckpt.done("depth_table")
-            if args.metabat2 and ckpt.todo("metabat2"):
+
+            def starts(binner: str) -> bool:
+                """Whether *binner* runs now; if so, its earlier output is cleared first."""
+                if not (getattr(args, binner) and ckpt.todo(binner, params=params[binner])):
+                    return False
+                keep_work = ckpt.resume and not ckpt.changed_parameters(binner)
+                clear_binner(args.output, work, binner, keep_work=keep_work)
+                return True
+
+            if starts("metabat2"):
                 _run_metabat2(args, env, work, assembly_copy, depth)
                 ckpt.done("metabat2")
-            if args.maxbin2 and ckpt.todo("maxbin2"):
+            if starts("maxbin2"):
                 _run_maxbin2(args, env, work, assembly_copy, depth)
                 ckpt.done("maxbin2")
-            if args.concoct and ckpt.todo("concoct"):
+            if starts("concoct"):
                 _run_concoct(args, env, work, assembly_copy)
                 ckpt.done("concoct")
-            if args.semibin2 and ckpt.todo("semibin2"):
+            if starts("semibin2"):
                 _run_semibin2(args, learned_envs["semibin2"], work, assembly_copy)
                 ckpt.done("semibin2")
-            if args.vamb and ckpt.todo("vamb"):
+            if starts("vamb"):
                 _run_vamb(args, learned_envs["vamb"], work, assembly_copy)
                 ckpt.done("vamb")
-            if args.comebin and ckpt.todo("comebin"):
-                _run_comebin(args, learned_envs["comebin"], work, assembly_copy)
+            if starts("comebin"):
+                training = _run_comebin(args, learned_envs["comebin"], work, assembly_copy)
+                if training is not None:
+                    rec.extra[COMEBIN_RECORD_KEY] = training
                 ckpt.done("comebin")
+            elif args.comebin and not dry_run():
+                # Skipped on --resume: carry the earlier run's summary into this run's record.
+                earlier = read_comebin_training(args.output)
+                if earlier is not None:
+                    rec.extra[COMEBIN_RECORD_KEY] = earlier
+                    comm(describe_comebin_training(earlier))
             if args.binsplit:
                 _post_split(args, [b for b in BINNERS if getattr(args, b, False)])
             if args.bams:

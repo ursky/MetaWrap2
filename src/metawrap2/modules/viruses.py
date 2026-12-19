@@ -27,6 +27,7 @@ from ..cliformat import make_parser
 from ..config import MODULE_ENVS, env_prefix, load_settings
 from ..constants import FASTA_EXTENSIONS, TSV_SUFFIX
 from ..io.seqio import contig_id, iter_fasta
+from ..outputs import require_some_succeeded
 from ..progress import bar
 from ._common import (
     Raw,
@@ -494,7 +495,7 @@ def main(argv: List[str]) -> int:
 
         score = "--min-score %g" % args.min_virus_score if args.min_virus_score is not None else ""
         if ckpt.todo("genomad"):
-            failed = 0
+            failed: List[str] = []
             for name, path in bar(todo, desc="genomad", unit=" input", total=len(todo)):
                 rc = run(
                     fill_command(
@@ -510,16 +511,17 @@ def main(argv: List[str]) -> int:
                     check=False,
                 )
                 if rc != 0:
-                    failed += 1
+                    failed.append(name)
                     warning("geNomad failed on %s. Proceeding with the rest." % name)
             # One failing input is skipped; all of them failing has a common cause (usually the
             # database) and leaves no output, so the run stops instead of announcing success and
             # recording the step as done for a later --resume.
-            if failed and failed >= len(todo):
-                error(
-                    "geNomad failed on all %d input(s); no viral calls were produced. Check the "
-                    "database at %s" % (len(todo), genomad_db)
-                )
+            require_some_succeeded(
+                "geNomad",
+                len(todo),
+                failed,
+                cause="No viral calls were produced. Check the database at %s." % genomad_db,
+            )
             ckpt.done("genomad")
         else:
             comm("skipping geNomad (already done; --resume)")
@@ -587,7 +589,12 @@ def main(argv: List[str]) -> int:
         checkv_rows: Dict[str, Dict[str, str]] = {}
         if not args.skip_checkv:
             checkv_out = os.path.join(args.output, CHECKV_DIR)
+            quality = os.path.join(checkv_out, "quality_summary.tsv")
             if ckpt.todo("checkv"):
+                # A summary left by an earlier run (another viral set or --min-length) would be
+                # joined by name onto this run's calls if CheckV now failed before writing one.
+                if os.path.lexists(quality):
+                    os.remove(quality)
                 rc = run(
                     fill_command(
                         CHECKV,
@@ -600,15 +607,18 @@ def main(argv: List[str]) -> int:
                     tool="checkv",
                     check=False,
                 )
-                if rc != 0:
-                    warning(
-                        "CheckV failed. The viral set is still written, but every contig will be "
-                        "tier `undetermined` because nothing estimated its completeness."
-                    )
+                # CheckV runs once over the whole viral set, so its failing leaves every contig
+                # without a tier. That is a failed step, not a set of `undetermined` viruses.
+                require_some_succeeded(
+                    "CheckV",
+                    1,
+                    [] if rc == 0 and os.path.isfile(quality) else [VIRAL_FASTA],
+                    cause="Check the database at %s, or pass --skip-checkv to keep the viral set "
+                    "without quality tiers." % checkv_db,
+                )
                 ckpt.done("checkv")
             else:
                 comm("skipping CheckV (already done; --resume)")
-            quality = os.path.join(checkv_out, "quality_summary.tsv")
             if os.path.isfile(quality):
                 checkv_rows = _viruses.parse_checkv(quality)
 

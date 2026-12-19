@@ -69,8 +69,9 @@ def _parse_args(argv: List[str]) -> argparse.Namespace:
     )
     p.add_argument(
         "--term",
-        help="which model term to report (default: the first non-intercept term, which for a "
-        "two-group comparison is the only one)",
+        help="report only this model term, such as group[T.B] (default: every non-intercept "
+        "term). With three or more groups there is one term per group, each compared with the "
+        "reference group, the first in alphabetical order",
     )
     p.add_argument(
         "--alpha",
@@ -202,7 +203,7 @@ def main(argv: List[str]) -> int:
                 fh, fieldnames=_da.RESULT_COLUMNS, delimiter="\t", lineterminator="\n"
             )
             writer.writeheader()
-            for result in sorted(results, key=lambda r: (r.q_value, r.feature)):
+            for result in sorted(results, key=lambda r: (r.contrast, r.q_value, r.feature)):
                 writer.writerow(_da.result_row(result, used))
 
         with open(os.path.join(args.output, SETTINGS_FILE), "w", newline="") as fh:
@@ -212,24 +213,30 @@ def main(argv: List[str]) -> int:
                 settings_writer.writerow([key, value])
 
         significant = [r for r in results if r.significant]
-        # The settings dict is untyped (it is written to a provenance file), so narrow this field.
-        compared = used.get("groups")
-        group_names = [str(g) for g in compared] if isinstance(compared, list) else []
+        contrasts = sorted({r.contrast for r in results})
         comm(
-            "tested %d feature(s) across %s; %d significant at alpha %s after %s correction"
-            % (
-                len(results),
-                " vs ".join(group_names),
-                len(significant),
-                args.alpha,
-                args.p_adjust,
-            )
+            "reference group %s; %d contrast(s), each corrected (%s) over its own features"
+            % (used.get("reference_group"), len(contrasts), args.p_adjust)
         )
-        for result in sorted(significant, key=lambda r: r.q_value)[:5]:
+        for contrast in contrasts:
+            tested = [r for r in results if r.contrast == contrast]
+            hits = [r for r in tested if r.significant]
             comm(
-                "  %s  log2FC %+.2f  q %.3g"
-                % (result.feature, result.log_fold_change, result.q_value)
+                "%s: tested %d feature(s); %d significant at alpha %s"
+                % (contrast, len(tested), len(hits), args.alpha)
             )
+            for result in sorted(hits, key=lambda r: r.q_value)[:5]:
+                # ANCOM-BC's fold change is a natural log; the base-2 value is printed beside it.
+                comm(
+                    "  %s  lnFC %+.2f (log2FC %+.2f)  q %.3g"
+                    % (
+                        result.feature,
+                        result.log_fold_change,
+                        result.log2_fold_change,
+                        result.q_value,
+                    )
+                )
+        comm("%d significant feature-contrast pair(s) in total" % len(significant))
         comm(_da.COMPOSITIONAL_CAVEAT)
         comm("-> %s" % table)
 

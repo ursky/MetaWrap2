@@ -58,10 +58,11 @@ def test_from_lock_installs_the_committed_lockfile(envs_dir, monkeypatch):
     """--from-lock passes the environment's lockfile to the build.
 
     Tested through the command, since --from-lock was once parsed but never used: naming the module
-    (`binning`) must find the environment's lockfile (`bins.linux-64.lock`).
+    (`dereplicate`) must find the environment's lockfile (`bins.linux-64.lock`). `dereplicate` is
+    used because its default run needs no separate env, which `binning` would add.
     """
     built = _queue_bins(envs_dir, monkeypatch, with_lock=True)
-    assert ie.main(["binning", "--from-lock", "--no-test"]) == 0
+    assert ie.main(["dereplicate", "--from-lock", "--no-test"]) == 0
     assert built == [("metawrap2-bins", ie.lock_path("bins", "linux-64"))]
 
 

@@ -86,3 +86,26 @@ def test_a_long_read_secondary_alignment_is_not_turned_back_into_a_fastq_record(
     # An unmapped read placed at a contig has an RNAME; only the FLAG marks it unmapped.
     sam = ["r1\t%d\tc1\t100\t0\t*\t*\t0\t0\tACGT\tJJJJ" % 0x4]
     assert nano.filter_reads(iter(sam), bins, str(tmp_path / "unmapped"))["recruited"] == 0
+
+
+def test_a_reverse_strand_pair_with_iupac_codes_is_written_back_as_it_was_sequenced(tmp_path):
+    """The short-read filter complemented only ``ACGTacgtNn``, so an ``R`` on a reverse-strand
+    record came out as ``R`` where the read had ``Y``."""
+    stream = [
+        _COLS % ("a", 0x40, "ACRT", "JJJK") + "\tNM:i:0",
+        _COLS % ("a", 0x80 | 0x10, "AKRy", "IJKL") + "\tNM:i:0",
+    ]
+    out = str(tmp_path / "out")
+    counts = short.filter_reads(iter(stream), _bins(tmp_path), out, strict=2, permissive=5)
+    assert counts["recruited"] == 1
+    assert _read(os.path.join(out, "bin_001.strict_1.fastq")) == "@a/1\nACRT\n+\nJJJK\n"
+    assert _read(os.path.join(out, "bin_001.strict_2.fastq")) == "@a/2\nrYMT\n+\nLKJI\n"
+
+
+def test_a_reverse_strand_long_read_with_iupac_codes_is_written_back_as_it_was_sequenced(
+    tmp_path,
+):
+    sam = ["r1\t%d\tc1\t100\t60\t4M\t*\t0\t0\tGBDS\tIJKL\tNM:i:0" % 0x10]
+    out = str(tmp_path / "out")
+    assert nano.filter_reads(iter(sam), _bins(tmp_path), out)["recruited"] == 1
+    assert _read(os.path.join(out, "bin_001.nanopore.fastq")) == "@r1/1\nSHVC\n+\nLKJI\n"

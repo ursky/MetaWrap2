@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "metawrap2"
-version = "2.1.11"
+version = "2.1.12"
 description = "MetaWrap2: a benchmarked pipeline for genome-resolved metagenomics, from reads to MAGs and their functions"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -75,12 +75,16 @@ stats = ["scikit-bio>=0.7.1"]
 # `commands.run` raises, which previously named no extra because there was none.
 yaml = ["PyYAML>=6,<7"]
 dev = [
-    "pytest>=7.0",
-    "pytest-cov>=4.0",
+    # The test stack is bounded to one major of each, so CI (which installs the newest release
+    # these allow) and dev/check_release.sh (which refuses an interpreter whose pytest is another
+    # major) run the same pytest. An open `pytest>=7.0` let the local gate pass on 7.4 while CI
+    # failed on 9. Move a bound when the whole suite has passed on the new major.
+    "pytest>=9.0,<10",
+    "pytest-cov>=7.0,<8",
     # The suite is CPU-bound and process-parallel: `-n auto` runs it in about half the time on a
     # CI runner and in a third of it on a workstation. tests/run_on_small_machine.py resolves
     # `auto` against the real host, since it has already told this process the machine is small.
-    "pytest-xdist>=3.0",
+    "pytest-xdist>=3.8,<4",
     # Lint/type tools are pinned so CI, the pre-push hooks and local runs use the same versions
     # (a newer tool with new rules can break CI).
     "ruff==0.16.8",
