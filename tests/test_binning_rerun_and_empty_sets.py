@@ -343,3 +343,28 @@ def test_a_bin_set_with_no_bin_in_the_accepted_size_range_is_dropped(tmp_path, c
     text = capsys.readouterr()
     assert "refining without it" in (text.out + text.err)
     assert any(name.startswith("metawrap_") for name in os.listdir(out))
+
+
+# --- B13: long reads are one file per sample --------------------------------------------------
+
+
+def test_long_reads_need_no_single_end_flag(tmp_path):
+    """`--long-read-type ont-hq reads.fastq` asked for _1/_2 pairs unless --single-end was given."""
+    from metawrap2.modules._common import collect_read_pairs, collect_reads
+
+    reads = tmp_path / "nanopore.fastq"
+    reads.write_text("@r1\nACGT\n+\nIIII\n")
+    args = binning._parse_args(
+        ["-a", "a.fa", "-o", str(tmp_path), "--long-read-type", "ont-hq", str(reads)]
+    )
+    with pytest.raises(ValueError):
+        collect_read_pairs([str(reads)])
+    binning._imply_single_end(args)
+    assert args.single_end
+    assert binning._read_sets(args) == collect_reads([str(reads)])
+
+
+def test_short_reads_still_pair_by_default(tmp_path):
+    args = binning._parse_args(["-a", "a.fa", "-o", str(tmp_path), "r_1.fastq", "r_2.fastq"])
+    binning._imply_single_end(args)
+    assert not args.single_end

@@ -491,3 +491,27 @@ def test_division_keeps_splitting_past_a_sample_that_is_over_budget_on_its_own()
     assert [0] in groups
     assert all(grouping.group_hashes(counts, g) <= 2 for g in groups if g != [0])
     assert sorted(i for g in groups for i in g) == [0, 1, 2, 3]
+
+
+def test_a_pairwise_table_without_average_containment_has_it_derived(tmp_path):
+    """branchwater before 0.9.14 writes no average_containment; it was zero-filled to distance 1."""
+    # a holds 100 hashes, b 400, 50 shared: containments 0.5 and 0.125, union 450
+    path = tmp_path / "pairwise.csv"
+    path.write_text(
+        "query_name,query_md5,match_name,match_md5,containment,max_containment,jaccard,"
+        "intersect_hashes,ksize,scaled,moltype\n"
+        "a,x,b,y,0.5,0.5,%r,50,31,1000,DNA\n" % (50 / 450)
+    )
+    pairs = grouping.read_pairwise(str(path))
+    assert pairs[("a", "b")]["average_containment"] == pytest.approx(0.3125)
+    distance = grouping.distance_matrix(pairs, ["a", "b"])
+    assert distance[0][1] == pytest.approx(1 - 0.3125)
+
+
+def test_a_similarity_the_table_does_not_have_is_named_not_zero_filled(tmp_path):
+    path = tmp_path / "pairwise.csv"
+    path.write_text("query_name,match_name,containment\na,b,0.5\n")
+    pairs = grouping.read_pairwise(str(path))
+    assert pairs[("a", "b")] == {"containment": 0.5}
+    with pytest.raises(ValueError, match="average_containment"):
+        grouping.distance_matrix(pairs, ["a", "b"])

@@ -688,3 +688,32 @@ def test_an_unassessed_gunc_bin_is_blank_in_the_table(tmp_path):
     assert (rows["bin_001"]["gunc_pass"], rows["bin_001"]["gunc_css"]) == (M.BLANK, M.BLANK)
     assert rows["bin_002"]["gunc_pass"] == "yes"
     assert (rows["bin_003"]["gunc_pass"], rows["bin_003"]["gunc_css"]) == (M.BLANK, M.BLANK)
+
+
+# ── the gated set ────────────────────────────────────────────────────────────────────────────
+
+
+def test_the_drivers_gated_set_is_listed_instead_of_the_ungated_refined_set(tmp_path):
+    """``metawrap2 run`` hands ``passing_70_10_bins`` on, so that is the set the table lists.
+
+    The default consolidator applies no completeness gate, and listing ``metawrap_70_10_bins``
+    counted a 55% bin that no later step used. The gated copy has no contig table of its own, so
+    the refined set's is used for its bins.
+    """
+    root = tmp_path / "study" / "BIN_REFINEMENT"
+    root.mkdir(parents=True)
+    (root / "metawrap_70_10_bins.stats.tsv").write_text(
+        STATS_HEADER
+        + "bin_001\t95.0\t1.0\t0.41\troot\t40000\t2500000\n"
+        + "bin_002\t55.0\t2.0\t0.41\troot\t40000\t2500000\n"
+    )
+    (root / "metawrap_70_10_bins.contigs.tsv").write_text("c1\tbin_001\nc2\tbin_001\nc3\tbin_002\n")
+    (root / "passing_70_10_bins.stats.tsv").write_text(
+        STATS_HEADER + "bin_001\t95.0\t1.0\t0.41\troot\t40000\t2500000\n"
+    )
+    study = [str(tmp_path / "study")]
+    stats = M.find_stats(study)
+    assert [os.path.basename(path) for path in stats] == ["passing_70_10_bins.stats.tsv"]
+    rows = _by_genome(M.build(M.discover(study)))
+    assert list(rows) == ["bin_001"]
+    assert rows["bin_001"]["contigs"] == "2"

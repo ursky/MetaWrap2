@@ -38,7 +38,8 @@ families.
 
 The fourth row is `5_8S_rRNA` (RF00002), a eukaryotic family. A parser that matched "5S" as a
 substring would count it as a 5S hit, so the row tests exact family matching. Coordinates, scores
-and E-values are invented and not read.
+and E-values are invented and not read. The `inc` column is read (only `!` hits count), and
+every row has `!`.
 
 ## `rna/bin_003.trnascan.tsv`
 

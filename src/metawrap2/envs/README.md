@@ -100,5 +100,5 @@ since the last refresh get a lockfile on the next run.
 ## No Python in the environments
 
 The environments hold only external tools. MetaWrap2's helper scripts (`metawrap2.scripts.*`,
-`metawrap2.vendor.*`) run in the Python that MetaWrap2 was installed into (see
+`metawrap2.intersect_bins`) run in the Python that MetaWrap2 was installed into (see
 `metawrap2/pyrun.py`), so no environment needs a copy of MetaWrap2 or its plotting stack.

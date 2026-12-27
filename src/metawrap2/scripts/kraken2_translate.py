@@ -13,6 +13,8 @@ import os
 import re
 import sys
 
+from ..io.stream import stream_file
+
 
 class TaxonomyMismatch(Exception):
     """The taxdump does not describe a taxid the Kraken2 output uses."""
@@ -85,8 +87,8 @@ def load_kraken_db_metadata(kraken2_db, taxdump_dirs=()):
     print("Loading NCBI node names")
     names_path = find_taxdump_file(kraken2_db, "names.dmp", taxdump_dirs)
     names_map = {}
-    with open(names_path) as handle:
-        for line in handle:
+    with stream_file(names_path, desc="loading names.dmp") as fh:
+        for line in fh:
             cut = line.rstrip().split("\t")
             taxid = cut[0]
             name = cut[2]
@@ -97,8 +99,8 @@ def load_kraken_db_metadata(kraken2_db, taxdump_dirs=()):
     print("Loading NCBI taxonomic ranks")
     ranks_path = find_taxdump_file(kraken2_db, "nodes.dmp", taxdump_dirs)
     ranks_map = {}
-    with open(ranks_path) as handle:
-        for line in handle:
+    with stream_file(ranks_path, desc="loading nodes.dmp") as fh:
+        for line in fh:
             cut = line.rstrip().split("\t")
             taxid = cut[0]
             parent_taxid = cut[2]
@@ -131,7 +133,8 @@ def translate_kraken2_annotations(
 
     names_map, ranks_map = load_kraken_db_metadata(kraken2_db, taxdump_dirs)
     print("Writing translated taxonomy names to %s" % output)
-    with open(output, "w") as out_handle, open(annotation_file) as handle:
+    desc = "translating %s" % os.path.basename(annotation_file)
+    with open(output, "w") as out_handle, stream_file(annotation_file, desc=desc) as handle:
         for number, line in enumerate(handle, start=1):
             cut = line.rstrip().split("\t")
             if len(cut) < 2:

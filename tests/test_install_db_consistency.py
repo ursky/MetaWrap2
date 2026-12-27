@@ -14,6 +14,7 @@ Nothing here touches the network.
 
 from __future__ import annotations
 
+import fnmatch
 import inspect
 import os
 
@@ -172,7 +173,8 @@ def test_install_db_requires_everything_dbcheck_requires(name):
     missed = [
         required
         for required in spec["required"]
-        if required not in markers and not any(required in marker for marker in markers)
+        if required not in markers
+        and not any(required in marker or fnmatch.fnmatch(marker, required) for marker in markers)
     ]
     assert not missed, (
         "dbcheck requires %s for %s, and install-db does not check for it, so an incomplete "
@@ -328,3 +330,38 @@ def test_a_database_path_with_a_quote_in_it_is_written_as_valid_toml(tmp_path):
     with open(config, "rb") as fh:
         loaded = toml.load(fh)
     assert loaded["databases"]["KRAKEN2_DB"] == awkward
+
+
+@pytest.mark.parametrize("header", ["[databases]  # my paths", "[ databases ]", "  [databases]"])
+def test_a_databases_header_with_a_comment_or_spaces_is_found(tmp_path, header):
+    """An exact-string match appended a second [databases] table, which TOML refuses."""
+    try:
+        import tomllib as toml
+    except ModuleNotFoundError:  # pragma: no cover
+        import tomli as toml  # type: ignore[no-redef]
+
+    config = tmp_path / "metawrap2.toml"
+    config.write_text('%s\nCHECKM_DB = "/db/checkm"\n\n[settings]\nthreads = 4\n' % header)
+    install_db._set_config_keys(str(config), {"KRAKEN2_DB": "/db/k2", "CHECKM_DB": "/db/c2"})
+
+    with open(config, "rb") as fh:
+        loaded = toml.load(fh)
+    assert loaded["databases"] == {"KRAKEN2_DB": "/db/k2", "CHECKM_DB": "/db/c2"}
+    assert loaded["settings"] == {"threads": 4}
+
+
+def test_a_config_that_is_not_valid_toml_is_a_config_error(tmp_path):
+    from metawrap2.config import ConfigError, load_settings
+
+    config = tmp_path / "metawrap2.toml"
+    config.write_text("[databases]\nA = 1\n[databases]\nB = 2\n")
+    with pytest.raises(ConfigError, match="not valid TOML"):
+        load_settings(str(config))
+
+
+def test_a_bmtagger_index_needs_its_srprism_index_as_well_as_its_bitmask(tmp_path):
+    """`srprism mkindex` is the slow step and runs last; a bitmask alone is an unfinished build."""
+    (tmp_path / "hg38.bitmask").write_bytes(b"\0")
+    assert dbcheck.describe(str(tmp_path), "BMTAGGER_DB")["status"] == dbcheck.INCOMPLETE
+    (tmp_path / "hg38.srprism.idx").write_bytes(b"\0")
+    assert dbcheck.describe(str(tmp_path), "BMTAGGER_DB")["status"] == dbcheck.OK

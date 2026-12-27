@@ -13,7 +13,10 @@ Everything about executing a tool goes through :class:`CommandRunner`:
   and others; see :data:`metawrap2.config.DB_ENV_VARS`);
 * recording each command into the active provenance recorder;
 * checking the exit code and raising a clear :class:`ToolError` on failure;
-* cleaning up the child process group on Ctrl-C.
+* cleaning up the child process group on Ctrl-C;
+* telling MetaWrap2's own child scripts whether to report progress (``METAWRAP2_PROGRESS``), and
+  handing a tool's output lines to an observer (:func:`observe_lines`), which is how
+  :mod:`metawrap2.toolprogress` follows an assembler's stages.
 
 Modules never call subprocess directly - they call :func:`run` (re-exported via
 ``modules._common``). There is one module-level :data:`runner` instance; the CLI and
@@ -29,9 +32,22 @@ import signal
 import subprocess
 import sys
 import threading
+from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Dict, List, Optional, Protocol, Sequence, TextIO, Tuple, Union
+from typing import (
+    Callable,
+    Dict,
+    Iterator,
+    List,
+    Optional,
+    Protocol,
+    Sequence,
+    TextIO,
+    Tuple,
+    Union,
+)
 
+from . import progress
 from .logfilter import HEARTBEAT_SECONDS, Heartbeat, LogFilter
 from .logging import log_tool_output
 
@@ -49,6 +65,7 @@ __all__ = [
     "CommandRunner",
     "EnvManagerMissing",
     "ToolError",
+    "observe_lines",
     "run",
     "runner",
     "set_dry_run",
@@ -63,6 +80,56 @@ __all__ = [
     "set_verbose_logs",
     "tool_path_in_env",
 ]
+
+#: A function given each line a tool prints, on either stream, before any filtering.
+LineObserver = Callable[[str], None]
+
+_observers = threading.local()
+
+
+@contextmanager
+def observe_lines(observer: LineObserver) -> Iterator[None]:
+    """Hand every line of the commands this thread runs inside the block to *observer*.
+
+    Per thread, so commands run at the same time from other threads (``--parallel``) are not
+    seen. The observer runs in the runner's reader threads; an exception from it is dropped and
+    the observer is not called again for that command, so it can never fail the command.
+    """
+    stack = getattr(_observers, "stack", None)
+    if stack is None:
+        stack = _observers.stack = []
+    stack.append(observer)
+    try:
+        yield
+    finally:
+        stack.remove(observer)
+
+
+def _current_observers() -> List[LineObserver]:
+    return list(getattr(_observers, "stack", None) or [])
+
+
+def _echo(screen: TextIO, text: str) -> None:
+    """Write tool output (or a heartbeat) to the screen, around a progress bar if one is drawn."""
+    if progress.drawing() and screen in (sys.stderr, sys.stdout):
+        progress.write(text, stream=screen)
+    else:
+        screen.write(text)
+        screen.flush()
+
+
+def child_progress_env() -> Dict[str, str]:
+    """``METAWRAP2_PROGRESS`` for a child process, or nothing to leave it as inherited.
+
+    A child's stderr is a pipe to this runner, so a MetaWrap2 script started by a module would
+    report no progress by itself (see :func:`metawrap2.progress.mode`). When this process would
+    show progress, the child is told to (``1``), and reports in plain lines that the runner
+    echoes. When this process already has a bar running, the child is told not to (``0``), so
+    the outer bar stays the only one. With progress off here nothing is set.
+    """
+    if progress.mode() == "off":
+        return {}
+    return {progress.ENV_VAR: "0" if progress.busy() else "1"}
 
 
 @dataclass
@@ -268,8 +335,7 @@ def _beat(heartbeat: Heartbeat, screen: Optional[TextIO], stop: threading.Event)
             return
         line = heartbeat.due()
         if line and screen is not None:
-            screen.write(line)
-            screen.flush()
+            _echo(screen, line)
 
 
 def _pump(
@@ -279,25 +345,32 @@ def _pump(
     tail: Optional[list],
     log_filter: Optional[LogFilter] = None,
     stream_name: str = "stdout",
+    observers: Optional[List[LineObserver]] = None,
 ) -> None:
     """Read *pipe* line by line, echoing to *screen* and appending to *logfile*/*tail*.
 
     *log_filter* collapses progress-bar redraws and caps runaway repeated messages (see
     :mod:`metawrap2.logfilter`). The error *tail* always gets the unfiltered line, so a ToolError
-    shows what the tool last printed.
+    shows what the tool last printed. *observers* get every line unfiltered (see
+    :func:`observe_lines`).
     """
+    watching = list(observers or [])
     try:
         for line in iter(pipe.readline, ""):
             if tail is not None:
                 tail.append(line)
                 if len(tail) > 25:
                     tail.pop(0)
+            for observer in list(watching):
+                try:
+                    observer(line)
+                except Exception:  # noqa: BLE001 - an observer must never stop the output
+                    watching.remove(observer)
             shown = log_filter.feed(line) if log_filter is not None else line
             if shown is None:
                 continue
             if screen is not None:
-                screen.write(shown)
-                screen.flush()
+                _echo(screen, shown)
             if logfile is not None:
                 logfile.write(shown)
                 logfile.flush()
@@ -490,14 +563,17 @@ class CommandRunner:
         is then the one the user meant.
 
         Every tool also gets the configured database paths it reads from the environment (see
-        :func:`database_env`). *extra* is for a tool that needs a variable set for it
+        :func:`database_env`), and ``METAWRAP2_PROGRESS`` when this process shows progress (see
+        :func:`child_progress_env`). *extra* is for a tool that needs a variable set for it
         specifically; see THREAD_LIMITS. It is applied last, so it wins.
         """
         databases = database_env(self._databases())
-        if not isolate_user_site and not extra and not databases:
+        reporting = child_progress_env()
+        if not isolate_user_site and not extra and not databases and not reporting:
             return None
         child = dict(os.environ)
         child.update(databases)
+        child.update(reporting)
         if isolate_user_site:
             child["PYTHONNOUSERSITE"] = "1"
         child.update(extra or {})
@@ -548,6 +624,7 @@ class CommandRunner:
         )
         tail: list = []
         threads: List[threading.Thread] = []
+        observers = _current_observers()
         proc = None
         try:
             proc = subprocess.Popen(
@@ -568,7 +645,15 @@ class CommandRunner:
             threads.append(
                 threading.Thread(
                     target=_pump,
-                    args=(proc.stderr, sys.stderr, run_err, tail, err_filter, "stderr"),
+                    args=(
+                        proc.stderr,
+                        sys.stderr,
+                        run_err,
+                        tail,
+                        err_filter,
+                        "stderr",
+                        observers,
+                    ),
                     daemon=True,
                 )
             )
@@ -577,7 +662,15 @@ class CommandRunner:
                 threads.append(
                     threading.Thread(
                         target=_pump,
-                        args=(proc.stdout, sys.stdout, run_out, None, out_filter, "stdout"),
+                        args=(
+                            proc.stdout,
+                            sys.stdout,
+                            run_out,
+                            None,
+                            out_filter,
+                            "stdout",
+                            observers,
+                        ),
                         daemon=True,
                     )
                 )
@@ -606,7 +699,7 @@ class CommandRunner:
                 for line in filt.summary():
                     fh.write(line)
             for line in err_filter.summary():
-                sys.stderr.write(line)
+                _echo(sys.stderr, line)
             for fh in (run_out, run_err, data_out):
                 if fh is not None:
                     fh.close()

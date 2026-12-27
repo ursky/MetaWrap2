@@ -53,11 +53,21 @@ def _preset(argv: List[str]) -> str:
     return resolved if resolved in _binning.PRESETS else "default"
 
 
+def _filter_reads_on(argv: List[str]) -> bool:
+    """Whether an `assembly` argv ends with the read filter on."""
+    from ..readfilter import FLAG, OFF_FLAG
+
+    switches = [token for token in argv if token in (FLAG, OFF_FLAG)]
+    return bool(switches) and switches[-1] == FLAG
+
+
 def envs_for_command(module: str, argv: List[str]) -> List[str]:
     """The conda envs one invocation of *module* runs in: its own, and any opt-in env it selects.
 
-    An opt-in env is selected by the flag of the same name (``classify_bins --gtdbtk``). CheckM2's
-    env is needed exactly when the command reads CHECKM2DB, so its flags are taken from there.
+    An opt-in env is selected by the flag of the same name (``classify_bins --gtdbtk``), except
+    the read filter's (``assembly --filter-reads``, and ``filter_reads`` always) and TRACS's
+    (``strains --backend tracs``). CheckM2's env is needed exactly when the command reads
+    CHECKM2DB, so its flags are taken from there.
     """
     envs: List[str] = []
     own = resolve_env_name(module)
@@ -72,6 +82,13 @@ def envs_for_command(module: str, argv: List[str]) -> List[str]:
     assembler = _dbcheck._flags(argv).get("--long-read-assembler")
     if module == "assembly" and assembler in OPTIONAL_ENVS:
         envs.append(OPTIONAL_ENVS[str(assembler)])
+    # Two more opt-in envs whose selecting flag is not named after them. mw2norm is the filter:
+    # `filter_reads` always runs it, `assembly` with --filter-reads (the later of it and
+    # --no-filter-reads wins, as the driver relies on).
+    if module == "filter_reads" or (module == "assembly" and _filter_reads_on(argv)):
+        envs.append(OPTIONAL_ENVS["mw2norm"])
+    if module == "strains" and _dbcheck._flags(argv).get("--backend") in ("tracs", "both"):
+        envs.append(OPTIONAL_ENVS["tracs"])
     if module == "binning" and not given & {"--" + b for b in _binning.BINNERS}:
         # No binner named, so the preset decides, and the default preset includes SemiBin2.
         envs += [OPTIONAL_ENVS[b] for b in _binning.PRESETS[_preset(argv)] if b in OPTIONAL_ENVS]

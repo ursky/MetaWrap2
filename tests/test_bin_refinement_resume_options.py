@@ -129,3 +129,39 @@ def test_a_finished_run_recorded_without_options_is_reselected_when_its_set_is_m
             fh.write('{"dry_run": false, "status": "done"}\n')
     _run(tmp_path, "-c", "70", "-x", "5", resume=True)
     _final(out, 70, 5)
+
+
+def test_a_resume_after_a_stop_part_way_through_the_final_layout_finishes(tmp_path, capsys):
+    """finalize moves the working sets into work_files before it writes the final set, the input
+    copies and the contig tables. A run stopped in between (a scheduler time limit) left out/binsO
+    missing, so every later --resume stopped with "Consolidation produced no bins"."""
+    from metawrap2.checkpoint import Checkpoint
+
+    out = _run(tmp_path, "-c", "50", "-x", "10")
+    first = _final(out, 50, 10)
+    # The state of a run stopped while it restored the input copies: finalize not marked done,
+    # the working sets in work_files, the final set written, one input copy half written.
+    ckpt = Checkpoint(out, resume=True)
+    ckpt.clear("finalize")
+    ckpt.clear("gunc")
+    copy = os.path.join(out, "binner_A")
+    assert os.path.isdir(copy)
+    for name in sorted(os.listdir(copy))[1:]:
+        os.remove(os.path.join(copy, name))
+    assert not os.path.isdir(os.path.join(out, "binsO"))
+    capsys.readouterr()
+
+    _run(tmp_path, "-c", "50", "-x", "10", resume=True)
+    assert "laying out the final bins again" in capsys.readouterr().out
+    assert _final(out, 50, 10) == first
+    assert sorted(f for f in os.listdir(copy) if f.endswith(BIN_EXTENSION)) == [
+        "bin.1" + BIN_EXTENSION,
+        "bin.2" + BIN_EXTENSION,
+        "bin.3" + BIN_EXTENSION,
+    ]
+
+
+def test_the_interrupted_layout_check(tmp_path):
+    out = _run(tmp_path, "-c", "50", "-x", "10")
+    assert not bin_refinement.layout_was_interrupted(str(tmp_path / "missing"))
+    assert bin_refinement.layout_was_interrupted(out), "a finished layout has its sets moved"

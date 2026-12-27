@@ -1,11 +1,12 @@
-"""Clean MAGs per end-to-end pipeline, the figure the README carries.
+"""Clean MAGs per end-to-end pipeline, at MetaWrap2 2.1.8.
 
-Five pipelines from reads to a final bin set on six datasets, every arm assembling the same reads
-with MEGAHIT as one co-assembly and otherwise running at its own defaults, every output bin set
+No page embeds this figure any more; docs/benchmarks.md and the README show figure_2.png instead.
+Seven arms (two MetaWrap2 presets and five other pipelines) from reads to a final bin set on six
+datasets, every arm assembling the same reads with MEGAHIT as one co-assembly and otherwise running at its own defaults, every output bin set
 rescored with one CheckM2 1.1.0 and GUNC 1.1.1 pass and counted per bin. A clean MAG is >=70%
 complete, <=10% contaminated and a GUNC pass; the near-complete subset is >=90% / <=5%.
 
-The counts are the same measurements the table in docs/benchmarks.md carries, at MetaWrap2 2.1.8.
+The counts are the 2.1.8 measurements; the MetaWrap2 rows of docs/benchmarks.md are a later run.
 Run this file to regenerate docs/figures/e2e_pipelines_clean_hq.png.
 """
 
@@ -17,7 +18,6 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
 #: (clean high-quality MAGs, the clean near-complete MAGs among them) per arm per dataset.
-#: nf-core/mag has no Hadza run, so that cell is a gap and not a zero.
 COUNTS = {
     "MetaWrap2 `deep`": {
         "Hadza": (244, 98),

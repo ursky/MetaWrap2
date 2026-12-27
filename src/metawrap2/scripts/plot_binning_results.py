@@ -11,8 +11,24 @@ import matplotlib.pyplot as plt
 
 plt.switch_backend("agg")
 
-max_contamination = int(sys.argv[2])
-min_completion = int(sys.argv[1])
+# Floats, so -c 72.5 -x 5.5 draws the bins bin_refinement kept rather than those at 72 and 5.
+max_contamination = float(sys.argv[2])
+min_completion = float(sys.argv[1])
+
+
+def _ticks(start: float, stop: float, step: float) -> List[float]:
+    """Tick positions from *start* up to *stop* (exclusive), *step* apart; floats allowed."""
+    out = []
+    value = start
+    while value < stop:
+        out.append(value)
+        value += step
+    return out
+
+
+def _percent(value: float) -> str:
+    return "%g%%" % value
+
 
 ####################################################################################################################################
 ############################################         MAKE THE COMPLETION PLOT           ############################################
@@ -70,6 +86,7 @@ for file_name in sys.argv[3:]:
         # save the completion value of each bin into a list
         data[bin_set].append(float(line.split("\t")[1]))
     max_x = max(max_x, len(data[bin_set]))
+    print("%s: %d bins within the thresholds" % (bin_set, len(data[bin_set])))
 
 # sort the completion data sets
 for values in data.values():
@@ -134,14 +151,14 @@ plt.xlim(0, max_x)
 
 # Tick label size.
 plt.yticks(
-    range(min_completion, 105, 10),
-    [str(x) + "%" for x in range(min_completion, 105, 10)],
+    _ticks(min_completion, 105, 10),
+    [_percent(x) for x in _ticks(min_completion, 105, 10)],
     fontsize=14,
 )
 plt.xticks(fontsize=14)
 
 # Grid lines.
-for y in range(min_completion, 105, 10):
+for y in _ticks(min_completion, 105, 10):
     plt.axhline(y=y, linestyle="--", lw=0.5, color="black", alpha=0.3)
 for x in range(0, 1000, 20):
     plt.axvline(x=x, linestyle="--", lw=0.5, color="black", alpha=0.3)
@@ -246,14 +263,14 @@ plt.xlim(0, max_x)
 
 # Tick label size.
 plt.yticks(
-    range(-0, max_contamination + 1, 1),
-    [str(x) + "%" for x in range(-0, max_contamination + 1, 1)],
+    _ticks(0, max_contamination + 1, 1),
+    [_percent(x) for x in _ticks(0, max_contamination + 1, 1)],
     fontsize=14,
 )
 plt.xticks(fontsize=14)
 
 # Grid lines.
-for y in range(0, max_contamination + 1, 1):
+for y in _ticks(0, max_contamination + 1, 1):
     plt.axhline(y=y, linestyle="--", lw=0.5, color="black", alpha=0.3)
 for x in range(0, 1000, 20):
     plt.axvline(x=x, linestyle="--", lw=0.5, color="black", alpha=0.3)

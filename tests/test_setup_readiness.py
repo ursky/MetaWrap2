@@ -206,3 +206,24 @@ def test_check_for_binning_follows_the_preset():
     assert learned in check.envs_for_command("binning", ["--preset=gpu"])
     assert learned not in check.envs_for_command("binning", ["--preset", "very-fast"])
     assert learned not in check.envs_for_command("binning", ["--metabat2", "--maxbin2"])
+
+
+def test_the_read_filter_and_tracs_envs_are_listed_for_the_flags_that_select_them():
+    """Both are selected by a flag not named after them, so `check --for` used to leave them out."""
+    norm, tracs = "metawrap2-norm", "metawrap2-tracs"
+    assert norm in check.envs_for_command("filter_reads", ["-1", "a", "-2", "b", "-o", "x"])
+    assert norm in check.envs_for_command("assembly", ["--filter-reads", "-1", "a", "-2", "b"])
+    assert norm not in check.envs_for_command("assembly", ["-1", "a", "-2", "b"])
+    # the later switch wins, as it does on the command line
+    assert norm not in check.envs_for_command("assembly", ["--filter-reads", "--no-filter-reads"])
+    assert tracs in check.envs_for_command("strains", ["--backend", "tracs"])
+    assert tracs in check.envs_for_command("strains", ["--backend=both"])
+    assert tracs not in check.envs_for_command("strains", ["--backend", "instrain"])
+
+
+def test_doctor_names_the_env_filter_reads_runs_in():
+    from metawrap2.commands import doctor
+
+    row = doctor._check_any("filter_reads")
+    assert row["env"] == doctor.OPT_IN_ENVS
+    assert "metawrap2-norm" in row["detail"]

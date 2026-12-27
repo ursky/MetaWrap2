@@ -774,6 +774,12 @@ EGGNOG_FILES: Tuple[str, ...] = (
     "eggnog.taxa.tar.gz",
     "eggnog_proteins.dmnd.gz",
 )
+#: What each of EGGNOG_FILES leaves in the install directory once unpacked.
+EGGNOG_UNPACKED: Dict[str, str] = {
+    "eggnog.db.gz": "eggnog.db",
+    "eggnog.taxa.tar.gz": "eggnog.taxa.db",
+    "eggnog_proteins.dmnd.gz": "eggnog_proteins.dmnd",
+}
 #: The release EukCC 2.3.1's `eukcc download_db` fetches. Fetched here instead, for the resumable
 #: download and retries that `_fetch` gives a 6.2 GB file.
 EUKCC_URL = "https://ftp.ebi.ac.uk/pub/databases/metagenomics/eukcc/eukcc2_db_ver_2026-11.tar.gz"
@@ -1256,6 +1262,17 @@ def _install_eggnog(target: str, small: bool, jobs: int = 8) -> bool:
     os.makedirs(target, exist_ok=True)
     for name in EGGNOG_FILES:
         archive = os.path.join(target, name)
+        # A re-run after an interrupted install skips a file an earlier run finished: `_gunzip`
+        # renames its output into place only when complete, and the taxonomy tarball is removed
+        # only after it unpacked. The 7 GB SQLite used to be fetched again every time.
+        unpacked = os.path.join(target, EGGNOG_UNPACKED[name])
+        if _exists_nonempty(unpacked) and (
+            not name.endswith(".tar.gz") or not os.path.exists(archive)
+        ):
+            print("  %s already unpacked" % EGGNOG_UNPACKED[name])
+            if os.path.exists(archive):
+                os.remove(archive)
+            continue
         if not _fetch("%s/%s" % (EGGNOG_BASE_URL, name), archive):
             return False
         if name.endswith(".tar.gz"):
@@ -1263,6 +1280,7 @@ def _install_eggnog(target: str, small: bool, jobs: int = 8) -> bool:
                 return False
             # emapper expects `eggnog.taxa.db` beside the other files, not in a subdirectory.
             _flatten_into(target, os.path.splitext(os.path.splitext(name)[0])[0])
+            os.remove(archive)
             continue
         if not _gunzip(archive, archive[: -len(".gz")]):
             return False
@@ -1984,6 +2002,12 @@ def _toml_string(value: str) -> str:
     return '"%s"' % value.replace("\\", "\\\\").replace('"', '\\"')
 
 
+#: The ``[databases]`` table header as TOML allows it: spaces inside the brackets, a trailing
+#: comment. An exact-string match missed ``[databases]  # paths`` and appended a second table,
+#: which TOML rejects, so every later command failed on the config.
+_DATABASES_HEADER = re.compile(r"^\s*\[\s*databases\s*\]\s*(#.*)?$")
+
+
 def _set_config_keys(path: str, values: Dict[str, str]) -> None:
     """Set ``key = "value"`` under [databases] in *path*, creating the file/section if needed.
 
@@ -1996,12 +2020,12 @@ def _set_config_keys(path: str, values: Dict[str, str]) -> None:
         with open(path) as fh:
             lines = fh.read().splitlines()
 
-    if not any(ln.strip() == "[databases]" for ln in lines):
+    if not any(_DATABASES_HEADER.match(ln) for ln in lines):
         if lines and lines[-1].strip():
             lines.append("")
         lines.append("[databases]")
 
-    start = next(i for i, ln in enumerate(lines) if ln.strip() == "[databases]")
+    start = next(i for i, ln in enumerate(lines) if _DATABASES_HEADER.match(ln))
     end = len(lines)
     for i in range(start + 1, len(lines)):
         if lines[i].strip().startswith("["):

@@ -91,6 +91,51 @@ def read_clusters(path: str) -> Dict[str, List[Tuple[str, bool]]]:
     return out
 
 
+def recorded_paths(path: str) -> Dict[str, str]:
+    """Return genome -> FASTA path from the ``path`` column of `dereplicate`'s clusters.tsv.
+
+    Empty for a table written before the column existed, or made by hand without it.
+    """
+    out: Dict[str, str] = {}
+    with open(path) as handle:
+        for row in csv.DictReader(handle, delimiter="\t"):
+            genome = (row.get("genome") or "").strip()
+            recorded = (row.get("path") or "").strip()
+            if genome and recorded:
+                out[genome] = recorded
+    return out
+
+
+def resolve_genome_paths(
+    labelled: Mapping[str, str], recorded: Mapping[str, str]
+) -> Tuple[Dict[str, str], List[str]]:
+    """Genome -> path, taking the file clusters.tsv recorded over the label from ``--bins``.
+
+    *labelled* comes from :func:`genome_paths` over ``--bins``. Its labels repeat dereplicate's
+    only when folders sharing a basename are given in the same order, so a label can name another
+    sample's bin. A recorded path is used when the file is one of the ``--bins`` genomes; a
+    recorded file that exists but is not among them was not given, so the genome is left out. A
+    recorded path that no longer exists (the data moved) falls back to the label.
+
+    Returns the paths and the genomes whose ``--bins`` label named a different file.
+    """
+    given = {os.path.realpath(path): path for path in labelled.values()}
+    out = dict(labelled)
+    moved: List[str] = []
+    for genome, path in recorded.items():
+        if not os.path.isfile(path):
+            continue
+        actual = given.get(os.path.realpath(path))
+        current = out.get(genome)
+        if current is not None and os.path.realpath(current) != os.path.realpath(path):
+            moved.append(genome)
+        if actual is None:
+            out.pop(genome, None)
+        else:
+            out[genome] = actual
+    return out, sorted(moved)
+
+
 def groups_from_clusters(
     clusters: Mapping[str, Sequence[Tuple[str, bool]]],
     genome_paths: Mapping[str, str],

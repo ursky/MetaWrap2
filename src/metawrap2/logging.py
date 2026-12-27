@@ -135,6 +135,18 @@ class ConsoleHandler(logging.StreamHandler):
         # StreamHandler.__init__ assigns to self.stream; ignore it and stay dynamic.
         pass
 
+    def emit(self, record: logging.LogRecord) -> None:
+        """Write *record*; above a progress bar drawn on the terminal, without tearing it."""
+        from . import progress
+
+        if not progress.drawing():
+            super().emit(record)
+            return
+        try:
+            progress.write(self.format(record), stream=self.stream)
+        except Exception:  # noqa: BLE001 - logging's own contract: report, never raise
+            self.handleError(record)
+
 
 class BannerFormatter(logging.Formatter):
     """Console formatter: draws the banner box when a record carries a delimiter."""

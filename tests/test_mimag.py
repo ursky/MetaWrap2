@@ -169,6 +169,35 @@ def test_infernal_does_not_mistake_the_eukaryotic_5_8s_family_for_5s(tmp_path):
     assert mimag.parse_infernal_tblout(str(only_5_8s)).rrna_5s is False
 
 
+def test_infernal_hits_below_the_inclusion_threshold_are_not_counted(tmp_path):
+    """cmscan --tblout lists every hit to E <= 10 and marks the weak ones `?`.
+
+    Every listed family used to count as present, so a spurious 5S-like hit at E = 3 could make a
+    bin high quality.
+    """
+    source = os.path.join(FIXTURES, "rna", "bin_003.infernal.tblout")
+    with open(source) as fh:
+        lines = fh.readlines()
+    weak = [line.replace("  !   *", "  ?   *") if "5S_rRNA " in line else line for line in lines]
+    fmt2 = tmp_path / "weak5s.infernal.tblout"
+    fmt2.write_text("".join(weak))
+    assert mimag.parse_infernal_tblout(str(fmt2)).rrna == (False, True, True)
+
+    # The default (--fmt 1) layout: no index column, inc is the 17th field.
+    rows = [
+        "#target name accession query name accession mdl mdl from mdl to seq from seq to strand "
+        + "trunc pass gc bias score E-value inc description of target",
+        "5S_rRNA RF00001 contig_1 - cm 1 119 10 128 + no 1 0.55 0.0 14.1 3.0 ? 5S ribosomal RNA",
+        "SSU_rRNA_bacteria RF00177 contig_1 - cm 1 1533 200 1700 + no 1 0.53 0.0 1200.0 0 ! "
+        + "Bacterial small subunit ribosomal RNA",
+        "LSU_rRNA_bacteria RF02541 contig_1 - cm 1 2925 9000 11900 + no 1 0.53 0.0 2400.0 0 ? "
+        + "Bacterial large subunit ribosomal RNA",
+    ]
+    fmt1 = tmp_path / "fmt1.infernal.tblout"
+    fmt1.write_text("\n".join(rows) + "\n")
+    assert mimag.parse_infernal_tblout(str(fmt1)).rrna == (False, True, False)
+
+
 def test_a_bare_trna_product_is_read_from_the_gene_column_on_every_row(tmp_path):
     """Bakta names the amino acid only in Gene for some tRNA features.
 

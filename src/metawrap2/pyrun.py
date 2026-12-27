@@ -2,7 +2,7 @@
 
 The per-module conda envs hold only that module's external tools (metabat2, spades, checkm, ...)
 and have no Python with metawrap2 and its plotting stack. MetaWrap2's own helpers
-(``metawrap2.scripts.*`` and ``metawrap2.vendor.*``) therefore run in the host interpreter that
+(``metawrap2.scripts.*`` and modules such as ``metawrap2.intersect_bins``) therefore run in the host interpreter that
 metawrap2 was installed into.
 
 Build the argv with :func:`py_module` and pass ``env=None`` to ``run()``. ``sys.executable`` is

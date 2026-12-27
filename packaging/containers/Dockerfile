@@ -1,6 +1,6 @@
 # MetaWrap2 container image.
 #
-# Ships the lightweight MetaWrap2 core (python3 + biopython + the metawrap2
+# Ships the lightweight MetaWrap2 core (python3 + the metawrap2
 # package). Heavy per-module tools live in the per-module conda environments
 # under src/metawrap2/envs/ and can be layered on top as needed (see the build
 # args below), which keeps the base image small for users who only need part of
@@ -31,7 +31,7 @@ COPY --chown=$MAMBA_USER:$MAMBA_USER . /opt/metawrap2
 # fetch; pyrodigal and pyhmmer were missing, and pip pulled them from PyPI as wheels built against
 # a different stack than the rest. Keep in step with [project].dependencies in pyproject.toml.
 RUN micromamba install -y -n base -c conda-forge -c bioconda \
-        "python>=3.10" "biopython>=1.79,<2" "numpy>=1.20,<3" "pandas>=1.3,<4" \
+        "python>=3.10" "numpy>=1.20,<3" "pandas>=1.3,<4" \
         "matplotlib-base>=3.5,<4" "seaborn>=0.11,<0.14" "scipy>=1.7,<2" "tqdm>=4.60,<5" \
         "pyrodigal>=3.0,<4" "pyhmmer>=0.10,<0.13" pip && \
     micromamba clean --all --yes

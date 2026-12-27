@@ -19,9 +19,8 @@ its bases are already covered by a bin kept before it, so two kept bins may shar
 
 ## Features
 
-- **More genomes.** `--preset deep` recovers more near-complete genomes than MetaWrap1 on every
-  dataset tested: 23% to 95% more on CAMI2 and CAMI3, and 8% to 69% more clean MAGs on four real
-  datasets.
+- **More genomes.** On a shared assembly `--preset deep` recovers 25% to 93% more near-complete
+  genomes than MetaWrap1 on CAMI2 and CAMI3, and 8% to 69% more clean MAGs on four real datasets.
 - **Faster.** On the MetaWrap1 paper's own gut samples the default recovers 17% more clean genomes
   in 1.5 hours instead of 36.5 hours.
 - **Cleaner bins.** Every final bin is checked for chimeras with GUNC and tagged with its MIMAG
@@ -177,7 +176,7 @@ Measured memory per step, GPU memory per binner and the full database table are 
 - [Modules](docs/modules.md): every module's options
 - [Benchmarks](docs/benchmarks.md): every measurement behind the defaults
 - [Coming from MetaWrap1](docs/metawrap1.md): changed defaults and how to restore each, file renames
-- [Release notes](releases/index.md): the current release is [2.1.12](releases/2.1.12.md)
+- [Release notes](releases/index.md): the current release is [2.1.13](releases/2.1.13.md)
 
 ## Help and contributing
 

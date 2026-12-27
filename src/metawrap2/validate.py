@@ -21,14 +21,18 @@ FASTA truncation is detected from the tail of the file. Compressed files are rea
 from __future__ import annotations
 
 import gzip
+import io
 import os
 import shutil
 import subprocess
 import tempfile
 import zlib
-from typing import List, Optional, Sequence
+from contextlib import ExitStack
+from typing import Any, Callable, List, Optional, Sequence
 
+from . import progress
 from .io.seqio import detect_compression, smart_open
+from .io.stream import open_measured
 
 #: How much of the end of a file to read when checking for truncation.
 TAIL_BYTES = 128 * 1024
@@ -108,13 +112,33 @@ def _tail_text(path: str) -> str:
             data = fh.read()
         return data.decode("utf-8", errors="replace")
     chunk = ""
-    with smart_open(path, "rt") as fh:
+    with (
+        open_measured(path) as (binary, position, on_disk),
+        _file_counter("checking the end of %s" % os.path.basename(path), on_disk) as count,
+    ):
+        # The decoding smart_open(path, "rt") uses.
+        text = io.TextIOWrapper(binary)
+        done = 0
         while True:
-            block = fh.read(TAIL_BYTES)
+            block = text.read(TAIL_BYTES)
             if not block:
                 break
             chunk = (chunk + block)[-TAIL_BYTES:]
+            now = position()
+            count.update(now - done)
+            done = now
     return chunk
+
+
+def _file_counter(desc: str, size: Optional[int]):
+    """A byte counter for reading a whole file of *size* bytes, quiet below the stream threshold."""
+    return progress.counter(
+        desc,
+        total=size,
+        unit="B",
+        unit_scale=True,
+        quiet=size is None or size < progress.MIN_STREAM_BYTES,
+    )
 
 
 #: Read size when counting a FASTQ's lines. Large enough for one memchr per chunk, small enough to
@@ -136,11 +160,37 @@ def _scan_lines(path: str):
 
     Without pigz it falls back to a streaming read, still several times faster than a line loop.
     The whole stream is read in both cases, so a partial member raises.
+
+    Progress is the offset reached in the file on disk. pigz reads the file as its standard
+    input, which shares the open file (and its offset) with this process.
     """
+    with ExitStack() as stack:
+        size = os.path.getsize(path)
+        pigz = shutil.which("pigz") if detect_compression(path) == "gzip" else None
+        if pigz:
+            source = stack.enter_context(open(path, "rb", buffering=0))
+            fd = source.fileno()
+
+            def position() -> int:
+                return os.lseek(fd, 0, os.SEEK_CUR)
+
+            return _scan_stream(path, pigz, source, position, None, size)
+        stream, measured, _size = stack.enter_context(open_measured(path))
+        return _scan_stream(path, None, None, measured, stream, size)
+
+
+def _scan_stream(
+    path: str,
+    pigz: Optional[str],
+    source: Any,
+    position: Callable[[], int],
+    stream: Any,
+    size: int,
+):
+    """The scan of :func:`_scan_lines` over pigz's output or over *stream*."""
     first = b""
     count = 0
     last_byte = b""
-    pigz = shutil.which("pigz") if detect_compression(path) == "gzip" else None
     process = None
     errors = None
     if pigz:
@@ -151,21 +201,26 @@ def _scan_lines(path: str):
         # no output.
         errors = tempfile.TemporaryFile()  # noqa: SIM115 - closed in the finally below
         # The resolved path, so the binary found by `which` is the one that runs.
-        process = subprocess.Popen([pigz, "-dc", path], stdout=subprocess.PIPE, stderr=errors)
+        process = subprocess.Popen(
+            [pigz, "-dc"], stdin=source, stdout=subprocess.PIPE, stderr=errors
+        )
         assert process.stdout is not None
         stream = process.stdout
-    else:
-        stream = smart_open(path, "rb")
     try:
-        while True:
-            chunk = stream.read(SCAN_CHUNK)
-            if not chunk:
-                break
-            if not first:
-                head, _nl, _rest = chunk.partition(b"\n")
-                first = head
-            count += chunk.count(b"\n")
-            last_byte = chunk[-1:]
+        with _file_counter("checking %s" % os.path.basename(path), size) as progressed:
+            done = 0
+            while True:
+                chunk = stream.read(SCAN_CHUNK)
+                if not chunk:
+                    break
+                if not first:
+                    head, _nl, _rest = chunk.partition(b"\n")
+                    first = head
+                count += chunk.count(b"\n")
+                last_byte = chunk[-1:]
+                now = position()
+                progressed.update(now - done)
+                done = now
     finally:
         stream.close()
         if process is not None:

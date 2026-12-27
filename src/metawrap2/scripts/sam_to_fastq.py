@@ -29,10 +29,11 @@ CPU-second, and it would add samtools to an env that does not otherwise need it.
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 from typing import IO, Iterable
 
-from ..io.seqio import smart_open
+from ..io.stream import stream_file
 from ..sam import (
     FIRST_IN_PAIR,
     MANDATORY_FIELDS,
@@ -120,10 +121,8 @@ def records(lines: Iterable[str], out: IO, unmapped_only: bool = False) -> None:
 
 def sam_to_fastq(sam_path: str, out: IO, unmapped_only: bool = False) -> None:
     """Write QNAME/SEQ/QUAL records from *sam_path* to *out*; ``-`` reads standard input."""
-    if sam_path == "-":
-        records(sys.stdin, out, unmapped_only)
-        return
-    with smart_open(sam_path, "rt") as fh:
+    source = "standard input" if sam_path == "-" else os.path.basename(sam_path)
+    with stream_file(sam_path, desc="sam_to_fastq: reading %s" % source) as fh:
         records(fh, out, unmapped_only)
 
 

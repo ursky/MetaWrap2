@@ -401,6 +401,12 @@ def main(argv: List[str]) -> int:
             "is skipped"
         )
         args.skip_compare = True
+    if args.bam and not args.skip_compare:
+        # Checked before anything runs: two BAMs with one file name compare as one sample.
+        try:
+            _strains.compare_labels([(sample, files[0]) for sample, files in samples])
+        except ValueError as problem:
+            error(str(problem))
 
     env = env_for("strains", settings)
     rec = start_run("strains", args, env, settings, inputs=[args.bins])
@@ -545,9 +551,14 @@ def main(argv: List[str]) -> int:
             announcement("STRAINS PIPELINE SUCCESSFULLY FINISHED!!!")
             return 0
 
-        # inStrain labels rows with the profile directory name; relabel with the pipeline's sample
-        # names so the table joins with the rest of the output.
+        # inStrain labels rows with each profile's BAM name, which is the sample name only when
+        # this module mapped the reads (work/<sample>.bam). Relabel with the pipeline's sample
+        # names so the table joins with populations.tsv and the rest of the output.
+        profiled = {sample for sample, _outdir in profile_dirs}
         labels = {os.path.basename(outdir): sample for sample, outdir in profile_dirs}
+        labels.update(
+            _strains.compare_labels([(sample, bam) for sample, bam in bams if sample in profiled])
+        )
         comparisons = _strains.relabel(_strains.parse_comparison(table), labels)
         path = os.path.join(args.output, COMPARE_TABLE)
         with open(path, "w", newline="") as fh:

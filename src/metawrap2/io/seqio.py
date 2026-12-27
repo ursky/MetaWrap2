@@ -9,9 +9,10 @@ from __future__ import annotations
 import bz2
 import gzip
 import os
-from typing import IO, Sequence, cast
+from typing import IO, Optional, Sequence, cast
 
 from ..constants import BZIP2_MAGIC, FASTA_EXTENSIONS_WITH_GZ, GZIP_MAGIC, is_unbinned_name
+from .stream import stream_file
 
 #: Bases that carry composition signal for a binner. A record with none of them (only N, IUPAC
 #: ambiguity codes or gaps) has an all-zero tetranucleotide vector and no read aligns to it.
@@ -109,16 +110,19 @@ def fasta_files(folder: str, extensions: Sequence[str] = FASTA_EXTENSIONS_WITH_G
     )
 
 
-def iter_fasta(path: str):
+def iter_fasta(path: str, *, desc: Optional[str] = None, quiet: bool = False):
     """Yield ``(header, sequence)`` tuples from a (optionally compressed) FASTA file.
 
     ``header`` excludes the leading ``>`` and trailing newline but is otherwise the exact
     identifier line. No field is parsed out of it (the legacy code assumed SPAdes-style
     ``NODE_x_length_...`` headers, which broke results from other assemblers).
+
+    Lines come from :func:`stream_file`, which shows progress for a large file unless *quiet* is
+    true or another bar is active. *desc* labels that bar.
     """
     header = None
     seq_parts: list[str] = []
-    with smart_open(path, "rt") as fh:
+    with stream_file(path, desc=desc, quiet=quiet) as fh:
         for line in fh:
             line = line.rstrip("\n")
             if line.startswith(">"):

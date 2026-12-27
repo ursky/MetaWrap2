@@ -19,10 +19,11 @@ from typing import List
 from .. import blastdb as _blastdb
 from ..cliformat import make_parser
 from ..config import MODULE_ENVS, load_settings
-from ..constants import BIN_EXTENSION, FASTA_EXTENSIONS, FASTA_EXTENSIONS_WITH_GZ, TSV_SUFFIX
+from ..constants import FASTA_EXTENSIONS, FASTA_EXTENSIONS_WITH_GZ, TSV_SUFFIX
 from ..io.seqio import contig_id, iter_fasta
 from ..scripts import classify_bins as _classify_helper
 from ..scripts import prune_blast_hits
+from ..utils import bin_name_from_filename
 from ._common import (
     ToolError,
     absolutize_paths,
@@ -73,11 +74,14 @@ TAXKNIFE = (
     + " taxknife -f 2 --mode annotate -s path < {binned} | grep -v 'Could not' | cut -f1,2 > {output}"
 )
 # --gtdbtk path: one call replaces the whole megablast -> taxator -> binner -> taxknife chain.
+# The bins are listed in a --batchfile, not found with --genome_dir and -x: -x takes one extension,
+# so .fa/.fna/.fas bins in a .fasta folder were skipped without a message, and a CONCOCT
+# unbinned.fasta was classified as a bin.
 GTDBTK = (
-    "gtdbtk classify_wf --genome_dir {bins} --out_dir {out} -x "
-    + BIN_EXTENSION.lstrip(".")
-    + " --cpus {threads} --skip_ani_screen"
+    "gtdbtk classify_wf --batchfile {batchfile} --out_dir {out} --cpus {threads} --skip_ani_screen"
 )
+#: GTDB-Tk's --batchfile: one bin per line, path then genome name, tab separated.
+GTDBTK_BATCHFILE = "gtdbtk_genomes" + TSV_SUFFIX
 # GTDB-Tk logs this line once it has found its reference data. A failure after it is in the
 # environment, not the database.
 GTDBTK_DATA_LOADED = "Using GTDB-Tk reference data version"
@@ -170,6 +174,22 @@ def _gtdbtk_hint(log_tail: str, gtdb_out: str, log_offset: int = 0) -> str:
     return GTDBTK_ENV_HINT if GTDBTK_DATA_LOADED in text else GTDBTK_DB_HINT
 
 
+def write_gtdbtk_batchfile(bin_folder: str, path: str) -> int:
+    """Write GTDB-Tk's ``--batchfile`` for the bins in *bin_folder*; return how many.
+
+    The bins are the ones every other path classifies (:func:`list_bins`, any FASTA extension, the
+    unbinned file left out), named as GTDB-Tk names them from ``--genome_dir``: the file name
+    without its extension.
+    """
+    names = list_bins(bin_folder, FASTA_EXTENSIONS)
+    with open(path, "w") as out:
+        out.writelines(
+            "%s\t%s\n" % (os.path.join(bin_folder, name), bin_name_from_filename(name))
+            for name in names
+        )
+    return len(names)
+
+
 def _classify_with_gtdbtk(args, settings, ckpt) -> None:
     """Classify bins with GTDB-Tk, writing the same bin_taxonomy.tab contract.
 
@@ -181,13 +201,18 @@ def _classify_with_gtdbtk(args, settings, ckpt) -> None:
     gtdb_out = os.path.join(args.output, "gtdbtk_out")
 
     announcement("CLASSIFYING BINS WITH GTDB-TK")
+    batchfile = os.path.join(args.output, GTDBTK_BATCHFILE)
     if ckpt.todo("gtdbtk"):
-        comm("running gtdbtk classify_wf on %s" % args.bins)
+        if not dry_run():
+            n_bins = write_gtdbtk_batchfile(args.bins, batchfile)
+            if not n_bins:
+                error("no bins to classify in %s" % args.bins)
+            comm("running gtdbtk classify_wf on %d bin(s) from %s" % (n_bins, args.bins))
         log = _gtdbtk_log(gtdb_out)
         log_offset = os.path.getsize(log) if os.path.isfile(log) else 0
         try:
             run(
-                fill_command(GTDBTK, bins=args.bins, out=gtdb_out, threads=args.threads),
+                fill_command(GTDBTK, batchfile=batchfile, out=gtdb_out, threads=args.threads),
                 env=env,
                 tool="gtdbtk",
                 hint=GTDBTK_DB_HINT,

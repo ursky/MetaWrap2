@@ -482,9 +482,15 @@ def _check_any(module: str) -> dict:
     extra = MODULE_EXTRAS.get(module)
     if extra:
         return _check_extra(module, extra)
-    from ..config import OPTIONAL_ENV_OWNERS, OPTIONAL_ENVS
+    from ..config import DEFAULT_OPTIONAL_ENVS, OPTIONAL_ENV_OWNERS, OPTIONAL_ENVS
 
     owned = [OPTIONAL_ENVS[k] for k, owner in OPTIONAL_ENV_OWNERS.items() if owner == module]
+    # `filter_reads` has no env of its own and runs mw2norm from the norm env it uses by default.
+    owned += [
+        OPTIONAL_ENVS[k]
+        for k, users in DEFAULT_OPTIONAL_ENVS.items()
+        if module in users and OPTIONAL_ENVS[k] not in owned
+    ]
     if resolve_env_name(module) is None and owned:
         # Reported OK here because the module is opt-in; the envs themselves are probed below.
         return {

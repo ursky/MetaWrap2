@@ -53,8 +53,10 @@ DB_CONTENTS: Dict[str, Dict[str, Sequence[str]]] = {
         "any_of": ("hmms", "genome_tree", "pfam"),
     },
     "BMTAGGER_DB": {
-        "required": (),
-        "any_of": ("*.bitmask",),
+        # Both indexes: bmtool writes the bitmask first and `srprism mkindex` (the slow step)
+        # writes its index last, so a bitmask alone is an install interrupted half way.
+        "required": ("*.bitmask", "*.srprism.idx"),
+        "any_of": (),
     },
     "BLASTDB": {
         "required": (),

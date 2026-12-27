@@ -81,6 +81,10 @@ def test_a_lock_file_something_keeps_recreating_is_reported_not_spun_on(tmp_path
     real_remove = os.remove
 
     def remove_then_recreate(path):
+        if path != runlock.lock_path(out):
+            # The temporary file each create attempt writes and removes.
+            real_remove(path)
+            return
         calls.append(path)
         real_remove(path)
         with open(path, "w") as fh:

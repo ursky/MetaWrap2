@@ -26,14 +26,15 @@ Spearman weights all bins equally, so noise on low-coverage bins lowers Spearman
 magnitudes matter and the depth table already exists.
 
 Methods: salmon quantifies reads against a pseudo-transcriptome of the bins' contigs and collapses
-per-contig counts to a length-weighted median coverage per bin. CoverM, in genome mode, maps
+per-contig TPM to a length-weighted median per bin. CoverM, in genome mode, maps
 against the bins and reports per-genome coverage directly. sylph builds k-mer sketches of the bins
 and the reads and profiles one against the other, so its cost grows little with sequencing depth
 and it needs 1.3 GB where CoverM needs 11.6. ``depth`` reads no reads: it is one pass over an
 existing TSV, on the same scale the binner clustered on.
 
 Downstream steps accept the table from any quantifier, but **the values are not interchangeable**:
-salmon gives a length-weighted median contig coverage, CoverM (default method) a relative
+salmon gives a length-weighted median of contig TPM (normalised within each sample over every
+contig, binned or not, so not a coverage), CoverM (default method) a relative
 abundance as a percentage of the sample, and sylph a k-mer-derived sequence abundance, also a
 percentage. Rows of a CoverM or sylph table sum to at most 100; rows of a salmon table do not.
 
@@ -52,6 +53,7 @@ import os
 import shutil
 from typing import Dict, List, TextIO
 
+from ..checkpoint import stage_options
 from ..cliformat import make_parser, percent
 from ..config import MODULE_ENVS, load_settings
 from ..constants import FASTA_EXTENSIONS_WITH_GZ, TSV_SUFFIX, bin_label
@@ -72,6 +74,8 @@ from ._common import (
     error,
     fill_command,
     finish_run,
+    input_bytes,
+    item_progress,
     make_checkpoint,
     quoted_words,
     require_nonempty_dir,
@@ -200,7 +204,7 @@ def _parse_args(argv: List[str]) -> argparse.Namespace:
         choices=tuple(QUANTIFIERS),
         default="sylph",
         help="sylph (default): sequence abundance from k-mer sketches, no alignment. salmon: "
-        "length-weighted median contig coverage per bin. coverm: per-genome relative abundance, "
+        "length-weighted median contig TPM per bin. coverm: per-genome relative abundance, "
         "mapping against the bins directly. The three give different numbers; see the "
         "module docstring",
     )
@@ -333,9 +337,17 @@ def _concat_bins_into_assembly(bin_folder: str, assembly: str) -> None:
     """Concatenate every bin's contigs into a single assembly fasta (supports .gz bins)."""
     if os.path.isfile(assembly):
         os.remove(assembly)
-    with open(assembly, "w") as out:
-        for f in fasta_files(bin_folder):
+    bins = fasta_files(bin_folder)
+    # Each bin is small, so the count is over all of them, in bytes.
+    with (
+        open(assembly, "w") as out,
+        item_progress(
+            "quant_bins: combining bins", input_bytes(bins), unit="B", unit_scale=True
+        ) as combined,
+    ):
+        for f in bins:
             out.writelines(">%s\n%s\n" % (contig_id(header), seq) for header, seq in iter_fasta(f))
+            combined.done(input_bytes([f]))
 
 
 def _table_rows(table: str) -> int:
@@ -373,6 +385,28 @@ def _heatmap(table: str, output: str, samples: int) -> None:
     )
 
 
+def stage_parameters(args) -> Dict[str, Dict]:
+    """The options each checkpointed stage's output depends on, for ``Checkpoint.todo``.
+
+    A stage includes the options of the stages it reads from, so a change re-runs everything
+    downstream. Without them a ``--resume --min-ani 97`` after a run at 99 kept the 99% profile while
+    ``run_config.json`` said 97. Threads change how fast a stage runs, not what it writes.
+    """
+    genomes = stage_options(args, "bins")
+    reads = stage_options(args, "reads")
+    index = stage_options(args, "assembly", "bins")
+    quant = dict(index, **reads)
+    return {
+        "index": index,
+        "quant": quant,
+        "summarize": quant,
+        "coverm": dict(genomes, **reads),
+        "sketch_genomes": genomes,
+        "sketch_reads": reads,
+        "profile": dict(genomes, **reads, **stage_options(args, "min_ani")),
+    }
+
+
 def _quantify_salmon(args: argparse.Namespace, pairs: list, table: str, env, ckpt) -> None:
     """Index a pseudo-transcriptome, quantify every sample against it, and collapse to bins."""
     announcement("SETTING UP OUTPUT AND INDEXING ASSEMBLY")
@@ -386,7 +420,7 @@ def _quantify_salmon(args: argparse.Namespace, pairs: list, table: str, env, ckp
         error("Assembly file %s does not exist. Exiting..." % assembly)
 
     index = os.path.join(args.output, "assembly_index")
-    if ckpt.todo("index"):
+    if ckpt.todo("index", params=stage_parameters(args)["index"]):
         comm("Indexing assembly file with salmon. Ignore any warnings")
         run(
             fill_command(SALMON_INDEX, threads=args.threads, assembly=assembly, index=index),
@@ -403,7 +437,7 @@ def _quantify_salmon(args: argparse.Namespace, pairs: list, table: str, env, ckp
 
     align_dir = os.path.join(args.output, "alignment_files")
     ensure_dir(align_dir)
-    if ckpt.todo("quant"):
+    if ckpt.todo("quant", params=stage_parameters(args)["quant"]):
         for sample, r1, r2 in bar(
             pairs, desc="quantifying samples", unit=" sample", total=len(pairs)
         ):
@@ -422,7 +456,7 @@ def _quantify_salmon(args: argparse.Namespace, pairs: list, table: str, env, ckp
         comm("skipping salmon quant (already done; --resume)")
 
     quant_dir = os.path.join(args.output, "quant_files")
-    if ckpt.todo("summarize") and not dry_run():
+    if ckpt.todo("summarize", params=stage_parameters(args)["summarize"]) and not dry_run():
         comm("summarize salmon files...")
         summarize_salmon_files.summarize(align_dir)
         ensure_dir(quant_dir)
@@ -474,7 +508,7 @@ def _quantify_coverm(args: argparse.Namespace, pairs: list, table: str, env, ckp
     comm("%d bins to quantify" % n_bins)
 
     raw = os.path.join(args.output, "coverm_genome" + TSV_SUFFIX)
-    if ckpt.todo("coverm"):
+    if ckpt.todo("coverm", params=stage_parameters(args)["coverm"]):
         run(
             fill_command(
                 COVERM_GENOME,
@@ -558,7 +592,7 @@ def _quantify_sylph(args: argparse.Namespace, pairs: list, table: str, env, ckpt
     # `sylph sketch -o bins` writes bins.syldb; sylph adds the suffix.
     db = os.path.join(args.output, "sylph_bins")
     sketch_dir = os.path.join(args.output, "sylph_read_sketches")
-    if ckpt.todo("sketch_genomes"):
+    if ckpt.todo("sketch_genomes", params=stage_parameters(args)["sketch_genomes"]):
         comm("sketching bins with sylph")
         run(
             fill_command(
@@ -572,7 +606,7 @@ def _quantify_sylph(args: argparse.Namespace, pairs: list, table: str, env, ckpt
     else:
         comm("skipping sylph genome sketch (already done; --resume)")
 
-    if ckpt.todo("sketch_reads"):
+    if ckpt.todo("sketch_reads", params=stage_parameters(args)["sketch_reads"]):
         comm("sketching reads from %d sample(s) with sylph" % len(pairs))
         ensure_dir(sketch_dir)
         run(
@@ -588,7 +622,7 @@ def _quantify_sylph(args: argparse.Namespace, pairs: list, table: str, env, ckpt
         comm("skipping sylph read sketches (already done; --resume)")
 
     raw = os.path.join(args.output, "sylph_profile" + TSV_SUFFIX)
-    if ckpt.todo("profile"):
+    if ckpt.todo("profile", params=stage_parameters(args)["profile"]):
         # sylph names the sketches (forward read name + .paired.sylsp), so collect them from the
         # directory. Check the count: a sample sylph did not sketch would otherwise become a column
         # of zeroes.

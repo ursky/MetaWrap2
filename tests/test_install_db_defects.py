@@ -513,3 +513,43 @@ def test_every_database_has_a_plan():
         assert steps, name
         assert steps != ["install %s" % name], name
         assert any("http" in step or "conda env" in step for step in steps), name
+
+
+def test_a_resumed_eggnog_install_does_not_fetch_what_it_already_unpacked(tmp_path, monkeypatch):
+    """The SQLite's .gz is deleted once unpacked, so a re-run used to download its 7 GB again."""
+    import gzip
+
+    taxa = tmp_path / "taxa.tar.gz"
+    payload = b"sqlite"
+    with tarfile.open(taxa, "w:gz") as tf:
+        member = tarfile.TarInfo("eggnog.taxa/eggnog.taxa.db")
+        member.size = len(payload)
+        tf.addfile(member, io.BytesIO(payload))
+    fetched = []
+    fail_on = {"eggnog_proteins.dmnd.gz"}
+
+    def fetch(url, dest):
+        name = os.path.basename(dest)
+        fetched.append(name)
+        if name in fail_on:
+            return False  # the interruption
+        if name.endswith(".tar.gz"):
+            shutil.copy(taxa, dest)
+        else:
+            with gzip.open(dest, "wb") as fh:
+                fh.write(b"data")
+        return True
+
+    monkeypatch.setattr(install_db, "_fetch", fetch)
+    target = str(tmp_path / "EGGNOG")
+    assert install_db._install_eggnog(target, small=False) is False
+    assert fetched == ["eggnog.db.gz", "eggnog.taxa.tar.gz", "eggnog_proteins.dmnd.gz"]
+    # the taxonomy tarball is removed once unpacked, as the other archives are
+    assert not os.path.exists(os.path.join(target, "eggnog.taxa.tar.gz"))
+
+    del fetched[:]
+    fail_on.clear()
+    assert install_db._install_eggnog(target, small=False) is True
+    assert fetched == ["eggnog_proteins.dmnd.gz"]
+    for name in ("eggnog.db", "eggnog.taxa.db", "eggnog_proteins.dmnd"):
+        assert os.path.getsize(os.path.join(target, name)) > 0

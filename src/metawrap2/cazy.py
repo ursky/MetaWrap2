@@ -7,8 +7,10 @@ overlap little for these enzymes.
 dbCAN runs three methods (a DIAMOND search of CAZy, the dbCAN family HMMs and the dbCAN-sub
 subfamily HMMs) and reports each one's call per gene. On one bin, 65 of 1,772 proteins got a
 CAZyme call and a third of those were supported by one method only. dbCAN recommends trusting a
-call supported by at least two, so every row carries the number of agreeing methods and a
-confident call needs two.
+call supported by at least two, so every row carries the number of methods that agree on a family
+and a confident call needs two. dbCAN's own ``#ofTools`` counts the methods that returned any
+family, so a gene where DIAMOND says GH5 and the HMMs say GT2 has ``#ofTools`` 2 and no agreement;
+it is kept in its own column.
 
 A CBM is a carbohydrate-binding module, not a catalytic domain: a protein with one binds a
 polysaccharide and may or may not cut it. The class summary counts CBMs separately from the
@@ -110,14 +112,24 @@ class CazymeCall:
     diamond: Tuple[str, ...]
     hmm: Tuple[str, ...]
     subfamily: Tuple[str, ...]
-    #: dbCAN's count of agreeing methods. The tests check it against a recomputed count.
+    #: dbCAN's ``#ofTools``: how many methods returned any family, agreeing or not.
     tools: int
     ec: str
     substrate: str
 
     @property
+    def methods_agreeing(self) -> int:
+        """The most methods that proposed one family, compared at base-family level."""
+        votes: Dict[str, int] = {}
+        for group in (self.diamond, self.hmm, self.subfamily):
+            for family in {_base(name) for name in group}:
+                votes[family] = votes.get(family, 0) + 1
+        return max(votes.values(), default=0)
+
+    @property
     def is_confident(self) -> bool:
-        return self.tools >= MIN_TOOLS
+        """At least `MIN_TOOLS` methods proposed the same family."""
+        return bool(self.families_agreed)
 
     @property
     def classes(self) -> Tuple[str, ...]:
@@ -255,6 +267,7 @@ CAZYME_COLUMNS: Tuple[str, ...] = (
     "cazy_class",
     "dbcan_recommended",
     "methods_agreeing",
+    "dbcan_tools",
     "confident",
     "catalytic",
     "ec",
@@ -273,7 +286,8 @@ def cazyme_row(call: CazymeCall) -> Dict[str, str]:
         "cazy_families_agreed": ";".join(call.families_agreed),
         "cazy_class": ";".join(call.classes),
         "dbcan_recommended": call.recommended,
-        "methods_agreeing": str(call.tools),
+        "methods_agreeing": str(call.methods_agreeing),
+        "dbcan_tools": str(call.tools),
         "confident": "yes" if call.is_confident else "no",
         # Per row, so CBM-only proteins (binding, not necessarily catalytic) can be told apart.
         "catalytic": "yes" if call.is_catalytic else "no",

@@ -64,8 +64,6 @@ def _literals_in_the_package() -> Set[str]:
     """
     literals: Set[str] = set()
     for path in PACKAGE.rglob("*.py"):
-        if "vendor" in path.parts:
-            continue
         tree = ast.parse(path.read_text(errors="replace"))
         for node in ast.walk(tree):
             if isinstance(node, ast.Constant) and isinstance(node.value, str):
@@ -130,3 +128,13 @@ def test_the_env_specs_and_lockfiles_are_still_shipped(packaged_files):
     assert env_files, "src/metawrap2/envs/ is empty; this test is checking nothing"
     missing = sorted(str(f) for f in env_files - packaged_files)
     assert not missing, "env specs/lockfiles absent from the wheel: %s" % missing
+
+
+def test_bundled_third_party_licenses_are_shipped(packaged_files):
+    """A third-party license in the package tree is in the wheel with the code it covers."""
+    licenses = {
+        p.relative_to(PACKAGE) for p in PACKAGE.rglob("LICENSE*") if "target" not in p.parts
+    }
+    assert licenses, "no bundled license found; this test is checking nothing"
+    missing = sorted(str(f) for f in licenses - packaged_files)
+    assert not missing, "bundled licenses absent from the wheel: %s" % missing

@@ -1,0 +1,20 @@
+2026-11-03 11:02:19 - MEGAHIT v1.2.9
+2026-11-03 11:02:19 - Using megahit_core with POPCNT and BMI2 support
+2026-11-03 11:02:19 - Convert reads to binary library
+2026-11-03 11:02:19 - Start assembly. Number of CPU threads 16 
+2026-11-03 11:02:19 - k list: 21,29,39,59,79,99,119 
+2026-11-03 11:02:19 - Memory used: 96000000000
+2026-11-03 11:02:20 - Extract iterative edges from k = 59 to 79 
+2026-11-03 11:03:06 - Build graph for k = 79 
+2026-11-03 11:03:50 - Assemble contigs from SdBG for k = 79
+2026-11-03 11:05:21 - Local assembly for k = 79
+2026-11-03 11:07:24 - Extract iterative edges from k = 79 to 99 
+2026-11-03 11:08:00 - Build graph for k = 99 
+2026-11-03 11:08:35 - Assemble contigs from SdBG for k = 99
+2026-11-03 11:09:48 - Local assembly for k = 99
+2026-11-03 11:11:30 - Extract iterative edges from k = 99 to 119 
+2026-11-03 11:11:58 - Build graph for k = 119 
+2026-11-03 11:12:26 - Assemble contigs from SdBG for k = 119
+2026-11-03 11:13:20 - Merging to output final contigs 
+2026-11-03 11:13:31 - 412305 contigs, total 618440213 bp, min 200 bp, max 212854 bp, avg 1500 bp, N50 2216 bp
+2026-11-03 11:13:32 - ALL DONE. Time elapsed: 673.402118 seconds 

@@ -114,5 +114,7 @@ def test_the_crate_building_env_ships_a_python():
     )
     # The lookup itself, so a rewrite of _build_crate that drops the dependency makes this test
     # fail loudly rather than leaving a stale requirement pinned.
-    source = inspect.getsource(install_env._build_crate)
+    source = inspect.getsource(install_env._build_crate) + inspect.getsource(
+        install_env._build_crate_in
+    )
     assert "sys.executable" in source and "python" in source

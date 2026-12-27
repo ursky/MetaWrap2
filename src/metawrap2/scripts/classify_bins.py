@@ -16,7 +16,7 @@ import os
 import sys
 from typing import Dict, Iterator, List, Tuple
 
-from ..io.seqio import contig_id, fasta_files, iter_fasta
+from ..io.seqio import contig_id, fasta_files, iter_fasta, stream_file
 
 
 def add_to_tree(tree: dict, tax_list: List[str], length: int) -> dict:
@@ -67,7 +67,7 @@ def load_contig_taxonomy(path: str) -> Dict[str, str]:
     join cannot disagree about where a header ends.
     """
     taxonomy = {}
-    with open(path) as fh:
+    with stream_file(path) as fh:
         for line in fh:
             cut = line.strip().split("\t")
             if len(cut) < 2:

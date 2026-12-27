@@ -252,7 +252,9 @@ def filter_reads(
         # Reads every alignment in the library from a pipe, which can take a long time with no
         # other output, so show a progress bar.
         for forward, reverse in bar(
-            iter_pairs(sam_stream, unpaired), desc="recruiting reads to bins", unit=" pair"
+            iter_pairs(sam_stream, unpaired),
+            desc="reassemble_bins: recruiting reads to bins",
+            unit=" pair",
         ):
             counts["pairs"] += 1
             bin_name = bin_for_pair(forward, reverse, contig_bins)

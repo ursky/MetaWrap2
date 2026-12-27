@@ -5,8 +5,9 @@ same logs and race on the manifest, leaving output from two runs with different 
 without an error. Common causes are a resubmitted cluster job, a forgotten background run, or a
 `--resume` started while the original is still running.
 
-:class:`RunLock` writes a small JSON file (PID, host, user, command, start time) created with
-``O_EXCL``, so creation is atomic. A second run finds it, reports the holder and stops.
+:class:`RunLock` writes a small JSON file (PID, host, user, command, start time), written in full
+to a temporary file and hard-linked into place, so the lock never exists without its content. A
+second run finds it, reports the holder and stops.
 
 A lock whose process is gone (same host, PID not alive) is stale and is taken over, which is the
 usual case after a reboot mid-run. A lock from a different host cannot be checked and is honoured;
@@ -33,6 +34,10 @@ LOCK_NAME = ".metawrap2.lock"
 #: How many times to retry the atomic create after taking over a stale or forced lock, before
 #: reporting that something keeps re-creating the file.
 TAKEOVER_ATTEMPTS = 20
+
+#: How old an unreadable lock file must be before it is replaced, in seconds. Younger, it may be
+#: a lock another run is still writing.
+UNREADABLE_GRACE_SECONDS = 2.0
 
 
 class LockHeld(Exception):
@@ -150,9 +155,9 @@ class RunLock:
         note = None
         for _attempt in range(TAKEOVER_ATTEMPTS):
             try:
-                fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+                self._create(payload)
             except FileExistsError:
-                record = read(self.output_dir)
+                record = self._read_settled()
                 if record is None:
                     # Unreadable or half-written lock file: replace it.
                     note = "replaced an unreadable lock file at %s" % self.path
@@ -164,8 +169,6 @@ class RunLock:
                     raise LockHeld(_held_message(self.output_dir, record, self.path))
                 self._remove_if_still(record)
                 continue
-            with os.fdopen(fd, "w") as fh:
-                fh.write(payload)
             self.acquired = True
             self.token = identity["token"]
             return note
@@ -176,6 +179,53 @@ class RunLock:
             "Check for a loop of MetaWrap2 runs on this directory."
             % (self.output_dir, TAKEOVER_ATTEMPTS, self.path)
         )
+
+    def _create(self, payload: str) -> None:
+        """Create the lock file already holding *payload*. Raises FileExistsError if it exists.
+
+        The payload is written to a temporary file first and hard-linked into place, which
+        either fails because the lock exists or creates it complete. Creating the file with
+        ``O_EXCL`` and writing it afterwards left a moment when it existed empty; a second run
+        that read it then took it as unreadable, removed it and created its own, and both runs
+        went ahead. Filesystems without hard links fall back to that create-then-write, and
+        :meth:`_read_settled` covers the moment there.
+        """
+        temporary = "%s.%d.%s.tmp" % (self.path, os.getpid(), uuid.uuid4().hex[:8])
+        with open(temporary, "w") as fh:
+            fh.write(payload)
+        try:
+            os.link(temporary, self.path)
+        except FileExistsError:
+            raise
+        except OSError:
+            # No hard links here (some network and FUSE filesystems).
+            fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+            with os.fdopen(fd, "w") as fh:
+                fh.write(payload)
+        finally:
+            try:
+                os.remove(temporary)
+            except OSError:
+                pass
+
+    def _read_settled(self) -> Optional[Dict[str, Any]]:
+        """The lock record on disk, waiting a little for one that may still be being written.
+
+        An unreadable file is only taken as broken once it is :data:`UNREADABLE_GRACE_SECONDS`
+        old, so a lock another run created a moment ago (on a filesystem where :meth:`_create`
+        could not write it in one step) is not removed before its owner has written it.
+        """
+        while True:
+            record = read(self.output_dir)
+            if record is not None:
+                return record
+            try:
+                age = time.time() - os.path.getmtime(self.path)
+            except OSError:
+                return None  # gone; the next create attempt decides
+            if age >= UNREADABLE_GRACE_SECONDS or age < 0:
+                return None
+            time.sleep(0.05)
 
     def _remove_if_still(self, record: Optional[Dict[str, Any]]) -> None:
         """Remove the lock file only while it still holds *record*.

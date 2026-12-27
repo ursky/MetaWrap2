@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import json
 import os
 import re
 import shutil
@@ -44,6 +45,7 @@ from .. import cleanup as _cleanup
 from .. import limits as _limits
 from .. import longreads as _long
 from .. import readfilter as _readfilter
+from .. import toolprogress
 from ..aligners import ALIGNERS, INDEX_SUFFIXES, index_path, with_index_batch
 from ..cliformat import make_parser
 from ..config import MODULE_ENVS, load_settings
@@ -113,10 +115,13 @@ MEGAHIT_LEFTOVERS = "megahit -r {reads} -o {out} -t {threads} -m {mem} --tmp-dir
 MEGAHIT_PAIRED = "megahit -1 {r1} -2 {r2} -o {out} --tmp-dir {tmp} -t {threads} -m {mem}"
 #: ``--continue`` resumes from MEGAHIT's own checkpoints, and is added only when the output
 #: directory can actually be resumed (:func:`megahit_resumable`). It used to be unconditional,
-#: which makes one interrupted attempt a permanent failure: MEGAHIT in continue mode reads
-#: ``checkpoints.txt``, finds the k-step contigs the interrupted attempt never finished writing,
-#: and exits in seconds with ``Cannot open .../intermediate_contigs/...``, and every later attempt
-#: on that directory repeats it. The mechanism is MEGAHIT's own and is what the guard is for.
+#: which makes one interrupted attempt a permanent failure: MEGAHIT in continue mode skips the
+#: steps ``checkpoints.txt`` logs as done and reads their files back from its temporary
+#: directory, so when those files are gone it exits in seconds with ``Cannot open ...``, and every
+#: later attempt on that directory repeats it. The mechanism is MEGAHIT's own and is what the
+#: guard is for. Before 2.1.13 the guard looked for an ``opts.txt`` and read the checkpoint
+#: numbers as k values; MEGAHIT 1.2.9 writes ``options.json`` and numbers its steps 0, 1, 2, ...,
+#: so no directory ever counted as resumable and every interrupted MEGAHIT started over.
 #:
 #: A benchmark that lost a day to repeated assembly failures first reported this as the cause and
 #: then withdrew it: bypassing MetaWrap2 and calling MEGAHIT directly failed the same way, so
@@ -448,28 +453,34 @@ def _run_metaspades(args, env, spades_out, settings):
             "--force: clearing %s so metaspades assembles again rather than restarting" % spades_out
         )
         shutil.rmtree(spades_out, ignore_errors=True)
-    if not dry_run() and os.path.isfile(os.path.join(spades_out, "spades.log")):
-        run(
-            fill_command(
-                METASPADES_RESTART, out=spades_out, threads=args.threads, mem=args.memory, tmp=tmp
-            ),
-            env=env,
-            tool="metaspades.py",
-        )
-    else:
-        run(
-            fill_command(
-                with_assembler_args(METASPADES, getattr(args, "metaspades_args", None)),
-                tmp=tmp,
-                threads=args.threads,
-                mem=args.memory,
-                out=spades_out,
-                r1=args.reads_1,
-                r2=args.reads_2,
-            ),
-            env=env,
-            tool="metaspades.py",
-        )
+    # The stage counter reads the lines metaSPAdes prints; the command line is unchanged.
+    with toolprogress.spades(spades_out, "assembly: metaSPAdes"):
+        if not dry_run() and os.path.isfile(os.path.join(spades_out, "spades.log")):
+            run(
+                fill_command(
+                    METASPADES_RESTART,
+                    out=spades_out,
+                    threads=args.threads,
+                    mem=args.memory,
+                    tmp=tmp,
+                ),
+                env=env,
+                tool="metaspades.py",
+            )
+        else:
+            run(
+                fill_command(
+                    with_assembler_args(METASPADES, getattr(args, "metaspades_args", None)),
+                    tmp=tmp,
+                    threads=args.threads,
+                    mem=args.memory,
+                    out=spades_out,
+                    r1=args.reads_1,
+                    r2=args.reads_2,
+                ),
+                env=env,
+                tool="metaspades.py",
+            )
     expect_file(
         os.path.join(spades_out, "scaffolds.fasta"),
         "Something went wrong with metaSPAdes assembly. Exiting.",
@@ -613,36 +624,73 @@ def warn_if_memory_unavailable(mem_gb: int) -> None:
     )
 
 
+#: Written into the MEGAHIT directory before a ``--continue`` attempt, holding the last checkpoint
+#: that attempt started from. A later call that finds no newer checkpoint knows the continue made
+#: no progress and clears the directory, so a directory MEGAHIT cannot resume fails once, not on
+#: every attempt.
+MEGAHIT_CONTINUE_MARKER = ".metawrap2_continue"
+
+
+def _megahit_last_checkpoint(out_dir: str) -> Optional[int]:
+    """The last checkpoint MEGAHIT logged in *out_dir*, or None when it logged none.
+
+    MEGAHIT 1.2.x numbers its checkpoints in the order its steps run (``0\tdone``, ``1\tdone``,
+    ...) and parses them the same way: a line of two fields, an integer and ``done``.
+    """
+    last = None
+    try:
+        with open(os.path.join(out_dir, "checkpoints.txt")) as handle:
+            for line in handle:
+                fields = line.split()
+                if len(fields) == 2 and fields[1] == "done" and fields[0].isdigit():
+                    last = int(fields[0])
+    except OSError:
+        return None
+    return last
+
+
 def megahit_resumable(out_dir: str) -> bool:
     """Whether MEGAHIT's ``--continue`` can resume *out_dir*, rather than dying on it.
 
-    MEGAHIT resumes from ``opts.txt`` and ``checkpoints.txt`` and reads back the per-k contigs of
-    the checkpoints it finds. A directory is resumable only when both files are there and every
-    checkpointed k has its ``intermediate_contigs/k*.contigs.fa`` on disk; an attempt that was
-    killed between writing a checkpoint and finishing its contigs leaves a directory that continue
-    mode cannot use and will not repair.
+    Continue mode reloads the options from ``options.json``, skips every step ``checkpoints.txt``
+    logs as done, and runs the rest from the files the done steps left in the temporary directory
+    those options name. A directory is resumable only when both files are there, a step past
+    writing the read library (checkpoint 1) is logged, and the temporary directory still holds
+    ``reads.lib.bin``. MetaWrap2 removes its scratch when a run stops on an error or a signal, so
+    usually only a killed run (SIGKILL, a lost node) leaves a directory that can be resumed. One
+    that a previous ``--continue`` attempt left without a newer checkpoint is not resumable.
     """
     if not os.path.isdir(out_dir):
         return False
-    checkpoints = os.path.join(out_dir, "checkpoints.txt")
-    if not os.path.isfile(os.path.join(out_dir, "opts.txt")) or not os.path.isfile(checkpoints):
+    options = os.path.join(out_dir, "options.json")
+    last = _megahit_last_checkpoint(out_dir)
+    if not os.path.isfile(options) or last is None or last < 1:
         return False
     try:
-        with open(checkpoints) as handle:
-            done = [line.split()[0] for line in handle if line.strip()]
-    except OSError:
+        with open(options) as handle:
+            temp_dir = json.load(handle).get("temp_dir")
+    except (OSError, ValueError, AttributeError):
         return False
-    if not done:
-        return False
-    contigs = os.path.join(out_dir, MEGAHIT_INTERMEDIATES)
-    for step in done:
-        # a checkpoint line starts with the k-step, e.g. "k79 done" or "k79,...": take the digits
-        k = "".join(ch for ch in step if ch.isdigit())
-        if not k:
-            continue
-        if not os.path.isfile(os.path.join(contigs, "k%s.contigs.fa" % k)):
+    final = os.path.join(out_dir, "final.contigs.fa")
+    finished = (
+        os.path.isfile(os.path.join(out_dir, "done"))
+        and os.path.isfile(final)
+        and os.path.getsize(final) > 0
+    )
+    if not finished:
+        # every step but the last needs the temporary files; a finished run removed them
+        if not isinstance(temp_dir, str) or not temp_dir:
             return False
-    return True
+        if not os.path.isabs(temp_dir):
+            temp_dir = os.path.join(out_dir, temp_dir)
+        if not os.path.isfile(os.path.join(temp_dir, "reads.lib.bin")):
+            return False
+    try:
+        with open(os.path.join(out_dir, MEGAHIT_CONTINUE_MARKER)) as handle:
+            tried_from = int(handle.read().strip())
+    except (OSError, ValueError):
+        return True
+    return last > tried_from
 
 
 def megahit_restart(command, megahit_out):
@@ -651,24 +699,47 @@ def megahit_restart(command, megahit_out):
     MEGAHIT refuses to start on a non-empty output directory, so an interrupted attempt is a
     permanent failure unless it is either resumed or cleared. Both MEGAHIT calls go through this:
     the leftover assembly of a hybrid run used to have neither, so a hybrid run killed during
-    MEGAHIT could not be resumed and the user had to delete `OUT/megahit` by hand.
+    MEGAHIT could not be resumed and the user had to delete `OUT/megahit` by hand. ``--force``
+    always clears the directory: continue mode would skip every completed step and return the
+    previous run's contigs.
     """
-    if megahit_resumable(megahit_out):
+    if not force() and megahit_resumable(megahit_out):
         comm("megahit resumes from its own checkpoints in %s" % megahit_out)
+        if not dry_run():
+            with open(os.path.join(megahit_out, MEGAHIT_CONTINUE_MARKER), "w") as handle:
+                # resumable means a checkpoint was logged, so this is never -1 in practice
+                last = _megahit_last_checkpoint(megahit_out)
+                handle.write("%d\n" % (-1 if last is None else last))
         return command + MEGAHIT_CONTINUE
     if os.path.isdir(megahit_out) and not dry_run():
-        # Not resumable and no finished assembly: continue mode would read the interrupted
-        # attempt's checkpoints and exit on its missing per-k contigs, and would do so again on
-        # every later attempt. The directory is MetaWrap2's own output, so it is cleared and
-        # the assembly starts over rather than failing forever.
-        comm(
-            "clearing %s: it holds an interrupted megahit attempt that continue mode cannot "
-            "resume, so the assembly starts over" % megahit_out
-        )
+        # Not resumable, or --force: continue mode would either fail on the missing temporary
+        # files, again on every later attempt, or reproduce the previous assembly. The directory
+        # is MetaWrap2's own output, so it is cleared and the assembly starts over.
+        if force():
+            comm("--force: clearing %s so megahit assembles again" % megahit_out)
+        else:
+            comm(
+                "clearing %s: it holds an interrupted megahit attempt that continue mode cannot "
+                "resume, so the assembly starts over" % megahit_out
+            )
         # rmtree, not fs_remove: fs_remove only unlinks files, so the directory the whole guard
         # exists to clear survived it and MEGAHIT refused to start on it anyway.
         shutil.rmtree(megahit_out, ignore_errors=True)
     return command
+
+
+def _start_over(ckpt, stage: str, out_dir: str, fresh_reads: bool) -> None:
+    """Clear *out_dir* when *stage* is about to assemble reads other than its last attempt's.
+
+    That is when its recorded options changed (the read filter was added, dropped or changed) or a
+    stage in this process rewrote its reads. Left in place, the directory sends MEGAHIT into
+    continue mode and metaSPAdes into restart mode, and both return the earlier assembly.
+    """
+    if dry_run() or not os.path.isdir(out_dir):
+        return
+    if fresh_reads or ckpt.changed_parameters(stage):
+        comm("clearing %s: its reads changed since it was last assembled" % out_dir)
+        shutil.rmtree(out_dir, ignore_errors=True)
 
 
 def _run_megahit(args, env, megahit_out, spades_out, hybrid, settings):
@@ -682,18 +753,19 @@ def _run_megahit(args, env, megahit_out, spades_out, hybrid, settings):
             with_assembler_args(MEGAHIT_LEFTOVERS, getattr(args, "megahit_args", None)),
             megahit_out,
         )
-        run(
-            fill_command(
-                command,
-                reads=unused_fastq,
-                out=megahit_out,
-                threads=args.threads,
-                mem=mem,
-                tmp=tmp,
-            ),
-            env=env,
-            tool="megahit",
-        )
+        with toolprogress.megahit("assembly: MEGAHIT"):
+            run(
+                fill_command(
+                    command,
+                    reads=unused_fastq,
+                    out=megahit_out,
+                    threads=args.threads,
+                    mem=mem,
+                    tmp=tmp,
+                ),
+                env=env,
+                tool="megahit",
+            )
         fs_move(unused_fastq, os.path.join(spades_out, "unused_by_metaspades.fastq"))
     else:
         comm("assembling %s and %s with megahit" % (args.reads_1, args.reads_2))
@@ -701,19 +773,20 @@ def _run_megahit(args, env, megahit_out, spades_out, hybrid, settings):
         command = megahit_restart(
             with_assembler_args(MEGAHIT_PAIRED, getattr(args, "megahit_args", None)), megahit_out
         )
-        run(
-            fill_command(
-                command,
-                r1=args.reads_1,
-                r2=args.reads_2,
-                out=megahit_out,
-                tmp=tmp,
-                threads=args.threads,
-                mem=mem,
-            ),
-            env=env,
-            tool="megahit",
-        )
+        with toolprogress.megahit("assembly: MEGAHIT"):
+            run(
+                fill_command(
+                    command,
+                    r1=args.reads_1,
+                    r2=args.reads_2,
+                    out=megahit_out,
+                    tmp=tmp,
+                    threads=args.threads,
+                    mem=mem,
+                ),
+                env=env,
+                tool="megahit",
+            )
     expect_file(
         os.path.join(megahit_out, "final.contigs.fa"),
         "Something went wrong with reassembling with Megahit. Exiting.",
@@ -809,7 +882,8 @@ def long_read_contigs(assembler: str, out_dir: str) -> List[_circular.ContigCall
         else {}
     )
     calls = []
-    for header, seq in iter_fasta(os.path.join(out_dir, spec.contigs)):
+    contigs = os.path.join(out_dir, spec.contigs)
+    for header, seq in iter_fasta(contigs, desc="assembly: reading %s contigs" % spec.label):
         name = _long.contig_name(assembler, header)
         raw = (
             flye_calls.get(name)
@@ -842,7 +916,9 @@ def _format_long_reads(args, out_dir: str, assembler: str, final_assembly: str) 
     filtered = os.path.join(args.output, "%s_filtered.fasta" % spec.out_dir)
     kept = []
     with open(filtered, "w") as out:
-        for header, seq in iter_fasta(os.path.join(out_dir, spec.contigs)):
+        for header, seq in iter_fasta(
+            os.path.join(out_dir, spec.contigs), desc="assembly: filtering %s contigs" % spec.label
+        ):
             if len(seq) < args.min_len:
                 continue
             name = _long.contig_name(assembler, header)
@@ -1241,6 +1317,10 @@ def main(argv: List[str]) -> int:
 
         # Before any assembler, and only when asked for: the filtered pair replaces the one the
         # assemblers are given. `rec` keeps the raw paths, which is what a later `coverage` reads.
+        filter_params = None
+        # Whether a stage in this process wrote the reads the next stage assembles; that stage's
+        # directory from an earlier attempt then describes other reads and is cleared.
+        fresh_reads = False
         if args.filter_reads:
             filtered = os.path.join(args.output, FILTERED_READS_DIR)
             # The stage records what the filtered pair depends on, so a --resume at a different
@@ -1249,6 +1329,7 @@ def main(argv: List[str]) -> int:
             if ckpt.todo("filter_reads", params=filter_params):
                 args.reads_1, args.reads_2 = _filter_reads(args, env, filtered, settings)
                 ckpt.done("filter_reads")
+                fresh_reads = True
             else:
                 comm("skipping the read filter (already done; --resume)")
                 args.reads_1 = os.path.join(filtered, _readfilter.OUT_1)
@@ -1266,15 +1347,28 @@ def main(argv: List[str]) -> int:
                 _run_long_reads(args, long_env, flye_out, long_assembler)
             ckpt.done(long_stage)
 
-        if do_metaspades and ckpt.todo("metaspades"):
+        # The short-read stages record whether and how the reads were filtered, so a --resume that
+        # adds, drops or changes the filter assembles again instead of keeping the earlier
+        # assembly. A stage that runs makes every later stage's marker stale.
+        reads_params = {"reads_filter": filter_params}
+        assembled = False
+        if do_metaspades and ckpt.todo("metaspades", params=reads_params):
+            _start_over(ckpt, "metaspades", spades_out, fresh_reads)
             _run_metaspades(args, env, spades_out, settings)
             ckpt.done("metaspades")
-        if hybrid and ckpt.todo("extract_leftovers"):
+            fresh_reads = assembled = True
+        if hybrid and ckpt.todo("extract_leftovers", params=reads_params):
             _extract_unmapped(args, env, spades_out)
             ckpt.done("extract_leftovers")
-        if do_megahit and ckpt.todo("megahit"):
+            fresh_reads = assembled = True
+        if do_megahit and ckpt.todo("megahit", params=reads_params):
+            _start_over(ckpt, "megahit", megahit_out, fresh_reads)
             _run_megahit(args, env, megahit_out, spades_out, hybrid, settings)
             ckpt.done("megahit")
+            assembled = True
+        if assembled:
+            for stage in ("keep_graph", "format", "quast"):
+                ckpt.clear(stage)
 
         # Runs only with --keep-graph; without it the assemblers' output is left as is.
         if args.keep_graph and ckpt.todo("keep_graph", params=long_params):

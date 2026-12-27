@@ -375,6 +375,15 @@ def parse_trnascan(path: str) -> Optional[int]:
     return count if count else None
 
 
+def _infernal_inclusion(fields: List[str]) -> Optional[str]:
+    """The ``inc`` field (``!`` or ``?``) of a split ``--tblout`` line, or None if it has none.
+
+    It is the 17th column in the default layout and the 19th in ``--fmt 2``. No column before it
+    can be a lone ``!`` or ``?``, so the first such field is it, whichever layout the file uses.
+    """
+    return next((field for field in fields[2:] if field in ("!", "?")), None)
+
+
 def parse_infernal_tblout(path: str) -> RnaEvidence:
     """Return rRNA presence from an Infernal ``cmscan --tblout`` table.
 
@@ -383,6 +392,11 @@ def parse_infernal_tblout(path: str) -> RnaEvidence:
 
     ``--tblout`` is space-padded, so lines are split on whitespace. The target name is the first
     field, or the second in the ``--fmt 2`` layout.
+
+    Only hits that meet Infernal's inclusion threshold (``!`` in the ``inc`` column) count. The
+    table also lists every hit above the looser reporting threshold (E <= 10 by default), marked
+    ``?``, and one such weak hit could otherwise satisfy the rRNA criterion. A line with no ``inc``
+    field is not counted.
     """
     found: set[str] = set()
     with open(path) as fh:
@@ -390,6 +404,8 @@ def parse_infernal_tblout(path: str) -> RnaEvidence:
             if line.startswith("#") or not line.strip():
                 continue
             cut = line.split()
+            if _infernal_inclusion(cut) != "!":
+                continue
             candidates = cut[:2] if len(cut) > 1 else cut[:1]
             for gene, families in _RFAM_FAMILIES.items():
                 if any(field in families for field in candidates):

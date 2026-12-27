@@ -13,7 +13,7 @@ import json
 import os
 import shutil
 import threading
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from . import mimag as _mimag
 from .cmdtemplate import fill_command
@@ -548,6 +548,11 @@ def bin_identity(path: str) -> str:
     return hashlib.sha1("\n".join(ids).encode()).hexdigest()
 
 
+#: Keys of a saved :class:`BinScoreCache` file that records its configuration.
+_CACHE_CONFIGURATION = "configuration"
+_CACHE_ROWS = "rows"
+
+
 class BinScoreCache:
     """Remembers what CheckM said about a bin, keyed by the bin's contigs (:func:`bin_identity`).
 
@@ -557,21 +562,58 @@ class BinScoreCache:
     *shared* is the cache kept between runs (:class:`metawrap2.scorecache.SharedScoreCache`). A bin
     not found in this run's rows is looked up there by its sequences, and each newly scored bin is
     added to it when this cache is saved.
+
+    *configuration* describes what produced the scores (scorer, its version, its database, the
+    CheckM2 translation table; see :func:`metawrap2.scorecache.run_cache_configuration`). It is
+    saved with the rows, and a saved file written under another configuration is not reused: the
+    file was keyed by scorer name alone, so a rerun after a ``--checkm2-ttable``, CheckM version or
+    database change took the old scores. With no *configuration* (callers that do not pass one), a
+    file saved without one is reused as before.
+
+    Rows from CheckM1's reduced-tree fallback (asked for on the full tree) serve the rest of this
+    run but are not saved, so a later run does not read them back as full-tree scores.
     """
 
-    def __init__(self, path: Optional[str] = None, shared=None) -> None:
+    def __init__(
+        self,
+        path: Optional[str] = None,
+        shared=None,
+        configuration: Optional[Dict[str, Any]] = None,
+    ) -> None:
         self.path = path
         self.shared = shared
+        self.configuration = dict(configuration) if configuration is not None else None
         self.rows: Dict[str, List[str]] = {}
+        #: Keys of rows kept for this run only (see the class docstring).
+        self.unsaved: Set[str] = set()
         self.lock = threading.RLock()
         self.hits = self.misses = self.skipped = 0
+        #: Why a saved file was not reused, for the caller's log; empty if it was, or if none.
+        self.discarded = ""
         if path and os.path.isfile(path):
             try:
                 with open(path) as fh:
-                    self.rows = {k: list(v) for k, v in json.load(fh).items()}
-            except (OSError, ValueError):
+                    saved = json.load(fh)
+                self.rows = self._rows_from(saved)
+            except (OSError, ValueError, AttributeError, TypeError):
                 # A truncated cache is discarded and the bins are re-scored.
                 self.rows = {}
+
+    def _rows_from(self, saved: Dict[str, Any]) -> Dict[str, List[str]]:
+        """The rows of a saved file, or none if it was written under another configuration."""
+        if isinstance(saved.get(_CACHE_ROWS), dict):
+            stored = saved.get(_CACHE_CONFIGURATION)
+            rows = saved[_CACHE_ROWS]
+        else:
+            # The layout before configurations were saved: rows only.
+            stored, rows = None, saved
+        if stored != self.configuration:
+            self.discarded = (
+                "%s was written by another scorer configuration (version, database or "
+                "translation table), so its scores are not reused" % self.path
+            )
+            return {}
+        return {k: list(v) for k, v in rows.items()}
 
     def lookup(self, key: str, path: str, binner: Optional[str] = None) -> Optional[List[str]]:
         """The row for the bin at *path* (key *key*): from this run, else from the shared cache.
@@ -603,7 +645,13 @@ class BinScoreCache:
             # The whole save holds the lock, so a save from an older snapshot cannot replace a
             # newer one. The temp file keeps a reader (the next --resume) from seeing a partial file.
             with self.lock:
-                payload = json.dumps(dict(self.rows))
+                rows = {k: v for k, v in self.rows.items() if k not in self.unsaved}
+                if self.configuration is None:
+                    payload = json.dumps(rows)
+                else:
+                    payload = json.dumps(
+                        {_CACHE_CONFIGURATION: self.configuration, _CACHE_ROWS: rows}
+                    )
                 tmp = "%s.%d.tmp" % (self.path, threading.get_ident())
                 with open(tmp, "w") as fh:
                     fh.write(payload)
@@ -799,13 +847,18 @@ def _remember(cache: BinScoreCache, bins: List[str], stats_path: str) -> None:
                 by_name[row[0]] = row
     # Scores from CheckM1's reduced-tree fallback are not shared: they were asked for on the full
     # tree and are filed under it.
-    share = cache.shared is not None and not _fell_back(stats_path[: -len(STATS_SUFFIX)])
+    fell_back = _fell_back(stats_path[: -len(STATS_SUFFIX)])
+    share = cache.shared is not None and not fell_back
     for path in bins:
         name = os.path.splitext(os.path.basename(path))[0]
         found = by_name.get(name)
         if found is not None:
+            key = bin_identity(path)
             with cache.lock:
-                cache.rows[bin_identity(path)] = found
+                cache.rows[key] = found
+                # Nor are they saved for a later run of this output (see BinScoreCache).
+                if fell_back:
+                    cache.unsaved.add(key)
             if share and len(found) >= 7:
                 from .scorecache import content_identity
 

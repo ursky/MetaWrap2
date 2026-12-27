@@ -1,3 +1,27 @@
+MetaWrap2 v=2.1.13
+	No flag default moves. The gated consolidators write an empty final set instead of stopping
+		when nothing meets -c/-x; misspelt [modules] keys and reserved sample names are refused.
+	New - progress with an ETA: file reads measured in bytes (exact on .gz), MEGAHIT and SPAdes stage
+		bars, per-input loops weighted by input size, one bar at a time, plain ETA lines in logs.
+	Changed - Binning_refiner replaced by MetaWrap2's own implementation (metawrap2.intersect_bins)
+		The vendored copy was AGPL-3.0 in an MIT wheel. Output is byte-identical to it in the C
+			locale on 60 random cases; biopython is no longer a dependency.
+	Fixed - study driver (review of 2.1.11, section A): --steps without read_qc uses earlier QC'd
+		reads; --no-grouping ignores old groups.tsv; fractional -c/-x gate exactly; Slurm resume
+			after a failed scancel; group_samples stopped on SIGTERM; lock race; status wording.
+	Fixed - binning and refinement: score cache keyed by scorer version, database and ttable;
+		resume after a crash in finalize; dastool resume over another method refused; Infernal
+			inclusion threshold; stale GUNC report; --binsplit unbinned.fasta; NA contig names.
+	Fixed - assembly and install: MEGAHIT resume reads 1.2.9's checkpoints; --filter-reads changes
+		re-assemble on resume; group memory sized per concurrent assembly; branchwater containment;
+			mw2norm gzip finish errors; install-db config headers; eggNOG resume; Rust build dir.
+	Fixed - annotation and analysis: kofam on a gene-less genome; CAZyme agreement counts one family;
+		KEGG route cap keeps later steps; quant_bins and dereplicate resume on changed options;
+			stale dereplicate representatives; pangenome labels; classify_bins --gtdbtk extensions;
+			blobology -o truncation; strains --bam sample names; salmon unit documented as TPM.
+	Fixed - reports and benchmarks: report lists the gated bin set; runnable reproducer commands;
+		benchmark TSV full precision, lower-is-better ranking, missing-bin mean.
+
 MetaWrap2 v=2.1.12
 	No flag default moves. A module that exits 0 with a missing or empty declared output is now
 		recorded as failed, and the blobplot's coverage column now counts supplementary alignments.

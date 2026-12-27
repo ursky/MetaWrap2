@@ -357,3 +357,16 @@ def test_the_genome_recovery_path_still_resolves_to_its_documented_databases():
     assert sorted(quickstart._databases_for(quickstart.BINNING_PATH)) == sorted(
         quickstart.BINNING_DATABASES
     )
+
+
+def test_micromamba_alone_is_refused_up_front(monkeypatch, capsys):
+    """install-env and install-db call mamba (or bootstrap it with conda); micromamba is neither."""
+    monkeypatch.setattr(
+        quickstart.shutil,
+        "which",
+        lambda name: "/opt/bin/micromamba" if name == "micromamba" else None,
+    )
+    assert quickstart._package_manager() is None
+    assert quickstart.main(["--databases", "none"]) == 1
+    captured = capsys.readouterr()
+    assert "Only micromamba is on PATH" in captured.out + captured.err

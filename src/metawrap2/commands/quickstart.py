@@ -90,7 +90,12 @@ def _default_run_envs(modules: Sequence[str]) -> List[str]:
 
 
 def _package_manager() -> Optional[str]:
-    for program in ("mamba", "micromamba", "conda"):
+    """mamba or conda, whichever is on PATH: what `install-env` and `install-db` run.
+
+    micromamba is not enough on its own: those commands call `mamba`, or bootstrap it with
+    `conda`, so a machine with micromamba alone passed this check and then failed in install-env.
+    """
+    for program in ("mamba", "conda"):
         if shutil.which(program):
             return program
     return None
@@ -399,10 +404,15 @@ def main(argv: List[str]) -> int:
     db_names = _databases_for(modules or sorted(MODULE_ENVS))
 
     if not _package_manager():
+        found = (
+            "Only micromamba is on PATH, and MetaWrap2 builds its environments with mamba or "
+            "conda.\n"
+            if shutil.which("micromamba")
+            else "No conda or mamba on PATH.\n"
+        )
         warning(
-            "No conda, mamba or micromamba on PATH.\n"
-            "MetaWrap2 runs each module's tools inside a conda environment, so one of these\n"
-            "is required. To install Miniforge:\n"
+            found + "MetaWrap2 runs each module's tools inside a conda environment, so one of "
+            "these\nis required. To install Miniforge, which includes mamba:\n"
             "    https://github.com/conda-forge/miniforge#install\n"
             "(To manage the tools yourself, set use_conda_envs = false in metawrap2.toml and\n"
             "MetaWrap2 will run them from your PATH.)"

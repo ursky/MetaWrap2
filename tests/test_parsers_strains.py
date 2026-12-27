@@ -216,3 +216,23 @@ def test_the_population_snv_distance_is_per_genome_equivalent_not_per_megabase()
     )
     assert comparison.population_snv_distance == 20.0
     assert "population_snvs_per_genome_fraction" in strains.COMPARE_TABLE_COLUMNS
+
+
+def test_comparisons_from_supplied_bams_are_labelled_with_the_sample_names(tmp_path):
+    """inStrain names samples after their BAM. With --bam gut1=/x/gut1.markdup.bam the table read
+    `gut1.markdup` while populations.tsv said `gut1`, so a join on the sample lost every row."""
+    table = tmp_path / "compare.tsv"
+    with open(COMPARE) as fh:
+        header = fh.readline()
+        row = fh.readline()
+    table.write_text(
+        header + row.replace("ERR011347.bam", "gut1.markdup.bam").replace("ERR011348.bam", "x.bam")
+    )
+    labels = strains.compare_labels([("gut1", "/x/gut1.markdup.bam"), ("gut2", "/y/x.bam")])
+    (comparison,) = strains.relabel(strains.parse_comparison(str(table)), labels)
+    assert (comparison.sample_a, comparison.sample_b) == ("gut1", "gut2")
+
+
+def test_two_bams_with_one_file_name_are_refused():
+    with pytest.raises(ValueError, match="aln.bam"):
+        strains.compare_labels([("s1", "/a/s1/aln.bam"), ("s2", "/a/s2/aln.bam")])

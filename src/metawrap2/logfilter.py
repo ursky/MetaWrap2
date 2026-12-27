@@ -32,6 +32,11 @@ looks the same as a hung process. :class:`Heartbeat` prints one line per :data:`
 of silence with the step's elapsed time and the tool's last line. It goes to the screen only, so
 the captured log is the same with or without it.
 
+MetaWrap2's own progress lines, from a helper script the runner started with
+``METAWRAP2_PROGRESS=1`` (``sam_to_fastq: reading standard input 1.2 GB, 45.3 MB/s``), pass through
+unchanged and are never collapsed: they are already limited to one per 5% or minute (see
+:func:`metawrap2.progress.is_progress_line`).
+
 Data output is not filtered: when a tool's stdout is the result (``stdout_path=``, e.g.
 ``bwa mem > x.sam``) it goes straight to the file. ``--verbose-logs`` turns filtering off.
 """
@@ -42,6 +47,8 @@ import re
 import time
 from dataclasses import dataclass
 from typing import Callable, Dict, List, Optional, Tuple
+
+from .progress import is_progress_line
 
 #: How many times a given message is written verbatim before it starts being counted.
 MAX_REPEATS = 20
@@ -249,7 +256,7 @@ class LogFilter:
             if not collapsed:
                 return None
             line = collapsed + ("\n" if line.endswith("\n") else "")
-        if not line.strip():
+        if not line.strip() or is_progress_line(line):
             return line
 
         sig = signature(line)

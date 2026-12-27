@@ -346,3 +346,51 @@ def test_a_metric_ranked_against_itself_reports_it_as_the_cost_too():
     (ranked,) = scoring.value_against_cost(rows, "cpu_hours", cost_metric="cpu_hours")
     assert ranked.value == 4.0 and ranked.cost == 4.0
     assert "unmeasured" not in ranked.describe()
+
+
+def test_large_values_survive_the_results_tsv_unrounded(tmp_path):
+    """Totals near 1e9 are written in full, so arms a few hundred k-mers apart do not tie.
+
+    ``%g`` kept six significant digits: 1,148,200,000 and 1,148,200,999 were both written as
+    1.1482e+09 and re-ranked by cost.
+    """
+    values = [1148200000.0, 1148200999.0, 123456789012.0, 0.1 + 0.2, 0.5, float("nan")]
+    rows = [row("v%d" % i, "union_assemblable_kmers", v) for i, v in enumerate(values)]
+    path = str(tmp_path / "results.tsv")
+    scoring.write_tsv(rows, path)
+    back = [r.value for r in scoring.read_tsv(path)]
+    assert back[:5] == values[:5]
+    assert back[5] != back[5]
+    # Whole numbers stay readable.
+    assert rows[0].as_dict()["value"] == "1148200000"
+
+
+def test_a_lower_is_better_metric_ranks_its_smallest_value_first():
+    """The memory proxy and redundancy put the cheapest, least redundant arm on top."""
+    rows = [
+        row("small", "max_group_kmers", 1.0e8, comparison="sample_grouping"),
+        row("large", "max_group_kmers", 9.0e8, comparison="sample_grouping"),
+    ]
+    scored = scoring.value_against_cost(rows, "max_group_kmers")
+    assert [r.variant for r in scored] == ["small", "large"]
+    assert "lowest first" in scoring.format_scores(scored)
+    # A higher-is-better metric keeps its order.
+    rows = [row("few", "bins_total", 3.0), row("many", "bins_total", 9.0)]
+    scored = scoring.value_against_cost(rows, "bins_total")
+    assert [r.variant for r in scored] == ["many", "few"]
+    assert "highest first" in scoring.format_scores(scored)
+
+
+def test_a_memory_peak_is_pooled_by_its_maximum_not_summed():
+    """Per-sample peaks of 4 and 6 GB give a peak of 6 GB, as a value and as a cost."""
+    rows = [
+        row("a", "peak_rss_bytes", 4.0e9, sample="s1"),
+        row("a", "peak_rss_bytes", 6.0e9, sample="s2"),
+        row("a", "bins_total", 5.0, sample="s1"),
+        row("a", "bins_total", 5.0, sample="s2"),
+    ]
+    (as_metric,) = scoring.value_against_cost(rows, "peak_rss_bytes")
+    assert as_metric.value == 6.0e9
+    (as_cost,) = scoring.value_against_cost(rows, "bins_total", cost_metric="peak_rss_bytes")
+    assert as_cost.value == 10.0
+    assert as_cost.cost == 6.0e9

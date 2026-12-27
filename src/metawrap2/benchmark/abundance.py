@@ -13,15 +13,15 @@ a sample is
 Reads from parts of the genome outside the bin cannot be attributed to it. Without the second
 factor a 60%-complete bin would be scored against the whole genome's abundance.
 
-salmon reports length-weighted median contig coverage, CoverM a percentage of the sample, sylph a
+salmon reports a length-weighted median of contig TPM, CoverM a percentage of the sample, sylph a
 k-mer-derived percentage. The metrics are chosen to be independent of scale:
 
 * ``abundance_spearman`` and ``abundance_pearson``: rank and linear correlation across bins within
   a sample, averaged over samples. Spearman measures whether the bins are in the right order and is
   the main metric.
 * ``abundance_l1``: L1 distance between estimate and truth after both are renormalised to sum to 1.
-  Lower is better, so ``1 - l1/2`` is also reported as ``abundance_l1_similarity`` for the ranker,
-  which assumes bigger is better.
+  Lower is better. ``1 - l1/2`` is also reported as ``abundance_l1_similarity``, where higher is
+  better like the other metrics.
 
 The correlations are written out here to avoid a scipy dependency in the benchmark env.
 """
@@ -289,9 +289,9 @@ def score(
         scored_samples += 1
         estimate = [rows[label][index] if label in rows else 0.0 for label in labels]
         truth = [expected[label] for label in labels]
-        missing = [label for label in labels if label not in rows]
-        if missing:
-            collected["missing_bins"].append(float(len(missing)))
+        # Every scored sample adds its count, zero included, so the mean is over samples and a
+        # bin missed in one sample of ten reads 0.1, not 1.
+        collected["missing_bins"].append(float(sum(1 for label in labels if label not in rows)))
         for name, value in (
             ("spearman", spearman(estimate, truth)),
             ("pearson", pearson(estimate, truth)),
@@ -309,8 +309,7 @@ def score(
         for name, values in collected.items()
         if values
     }
-    # The ranker treats bigger as better. L1 between two compositions is in [0, 2], so this maps it
-    # onto [1, 0].
+    # L1 between two compositions is in [0, 2], so this maps it onto [1, 0], higher being better.
     if "abundance_l1" in metrics:
         metrics["abundance_l1_similarity"] = 1.0 - metrics["abundance_l1"] / 2.0
     if not metrics:

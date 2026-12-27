@@ -183,6 +183,25 @@ def scorer_configuration(
     return config, ""
 
 
+def run_cache_configuration(
+    databases: Dict[str, str], scorer: str, ttable: Optional[int], env: Optional[str]
+) -> Dict[str, Any]:
+    """What a per-run score cache (:class:`metawrap2.checkm.BinScoreCache`) is valid for.
+
+    The :func:`scorer_configuration` when it can be determined. Otherwise the scorer and CheckM2's
+    translation table, which are always known, so a change of either is still caught; a version or
+    database change is then not detected, and ``--force`` (which deletes the per-run cache) is the
+    way to rescore.
+    """
+    config, _reason = scorer_configuration(databases, scorer, ttable, env)
+    if config is not None:
+        return config
+    partial: Dict[str, Any] = {"schema": SCHEMA, "scorer": scorer}
+    if scorer == "checkm2":
+        partial["ttable"] = str(ttable) if ttable else "both"
+    return partial
+
+
 def _acquire(handle, timeout: float) -> bool:
     """Take an exclusive lock on *handle*, waiting at most *timeout* seconds."""
     deadline = time.monotonic() + timeout

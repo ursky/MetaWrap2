@@ -65,6 +65,8 @@ def test_classify_with_gtdbtk_replaces_the_hint_on_the_raised_error(tmp_path, mo
         )
 
     monkeypatch.setattr(cb, "run", failing_run)
+    (tmp_path / "bins").mkdir()
+    (tmp_path / "bins" / "bin_1.fasta").write_text(">c\nACGT\n")
     args = types.SimpleNamespace(
         bins=str(tmp_path / "bins"), output=str(tmp_path / "out"), threads=1
     )
@@ -73,3 +75,36 @@ def test_classify_with_gtdbtk_replaces_the_hint_on_the_raised_error(tmp_path, mo
         cb._classify_with_gtdbtk(args, {}, ckpt)
     assert caught.value.hint == cb.GTDBTK_ENV_HINT
     assert "not a database problem" in str(caught.value)
+
+
+def test_gtdbtk_gets_every_bin_extension_and_not_the_unbinned_file(tmp_path, monkeypatch):
+    """GTDB-Tk is given a --batchfile of the bins, so .fa/.fna/.fas bins are classified and
+    unbinned.fasta is not. With `--genome_dir -x fasta` the .fa bin was skipped silently and the
+    unbinned file was reported as a bin."""
+    monkeypatch.setattr(cb, "optional_env_for", lambda *a, **k: "metawrap2-gtdbtk")
+    monkeypatch.setattr(cb, "announcement", lambda *a, **k: None)
+    monkeypatch.setattr(cb, "comm", lambda *a, **k: None)
+    bins = tmp_path / "bins"
+    bins.mkdir()
+    for name in ("bin.1.fa", "bin_2.fasta", "bin_3.fna", "unbinned.fasta"):
+        (bins / name).write_text(">c\nACGT\n")
+    commands = []
+
+    def fake_run(cmd, **kw):
+        commands.append(cmd)
+        classify = tmp_path / "out" / "gtdbtk_out" / "classify"
+        classify.mkdir(parents=True)
+        (classify / "gtdbtk.bac120.summary.tsv").write_text(
+            "user_genome\tclassification\nbin.1\td__Bacteria\n"
+        )
+        return 0
+
+    monkeypatch.setattr(cb, "run", fake_run)
+    args = types.SimpleNamespace(bins=str(bins), output=str(tmp_path / "out"), threads=1)
+    ckpt = types.SimpleNamespace(todo=lambda step: True, done=lambda step: None)
+    cb._classify_with_gtdbtk(args, {}, ckpt)
+
+    assert "--batchfile" in commands[0] and "--genome_dir" not in commands[0]
+    batch = (tmp_path / "out" / cb.GTDBTK_BATCHFILE).read_text().splitlines()
+    assert [line.split("\t")[1] for line in batch] == ["bin.1", "bin_2", "bin_3"]
+    assert all(os.path.isfile(line.split("\t")[0]) for line in batch)

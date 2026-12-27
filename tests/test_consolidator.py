@@ -1547,3 +1547,38 @@ def test_a_looser_x_does_not_widen_past_the_methods_own_ceiling(tmp_path, stradd
     assert at_ceiling == [0.0, 6.25]
     assert past_ceiling == at_ceiling, "-x past the ceiling widened the delivered set"
     assert all(c <= bin_refinement.REFINER_CONTAMINATION_CEILING for c in past_ceiling)
+
+
+@pytest.mark.parametrize("recorded", ["refiner", "strict-refiner", "metawrap1"])
+def test_a_run_cannot_be_resumed_as_dastool(tmp_path, capsys, recorded):
+    """dastool was exempt from the check, so a refiner run resumed with --consolidator dastool
+    skipped DAS_Tool, took the refiner's selection, cut it at -c/-x and recorded dastool."""
+    from argparse import Namespace
+
+    from metawrap2.checkpoint import Checkpoint
+
+    out = str(tmp_path / recorded)
+    work = os.path.join(out, "work_files")
+    os.makedirs(work)
+    with open(os.path.join(work, bin_refinement.CONSOLIDATOR_FILE), "w") as fh:
+        fh.write(recorded + "\n")
+    Checkpoint(out, resume=False).done("consolidate")
+    resumed = Checkpoint(out, resume=True)
+    with pytest.raises(SystemExit):
+        bin_refinement._check_resumed_consolidator(out, Namespace(consolidator="dastool"), resumed)
+    said = unbanner(" ".join(capsys.readouterr()))
+    assert "was started with" in said, said
+
+
+def test_a_dastool_run_resumes_as_dastool(tmp_path):
+    from argparse import Namespace
+
+    from metawrap2.checkpoint import Checkpoint
+
+    out = str(tmp_path / "das")
+    work = os.path.join(out, "work_files")
+    os.makedirs(work)
+    with open(os.path.join(work, bin_refinement.CONSOLIDATOR_FILE), "w") as fh:
+        fh.write("dastool\n")
+    resumed = Checkpoint(out, resume=True)
+    bin_refinement._check_resumed_consolidator(out, Namespace(consolidator="dastool"), resumed)

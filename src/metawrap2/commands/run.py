@@ -44,6 +44,7 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import contextlib
+import difflib
 import hashlib
 import json
 import os
@@ -62,6 +63,7 @@ from .. import grouping as _grouping
 from .. import interrupt as _interrupt
 from .. import limits as _limits
 from .. import logging as _log
+from .. import progress as _progress
 from .. import provenance as _provenance
 from .. import readfilter as _readfilter
 from .. import refinement as _refinement
@@ -231,6 +233,9 @@ class Study:
     #: True when the sheet named the steps. The default depends on the assembly mode, which can
     #: still change after the sheet is read (`--no-coassembly`).
     steps_chosen: bool = False
+    #: True when read_qc is not in this run's steps but an earlier run of the study completed it
+    #: for every sample, so the later steps read CLEAN_READS. Set by `adopt_earlier_read_qc`.
+    qc_from_earlier_run: bool = False
 
     def extra(self, module: str) -> List[str]:
         """Extra command-line options the sheet specified for *module*."""
@@ -239,6 +244,16 @@ class Study:
     def default_steps(self) -> Tuple[str, ...]:
         """Return the default steps for the assembly mode."""
         return DEFAULT_STEPS if self.coassemble else COHORT_STEPS
+
+    @property
+    def reads_are_qcd(self) -> bool:
+        """Whether the steps after read_qc read CLEAN_READS (QC'd reads) or the sheet's reads.
+
+        True when read_qc is in this run's steps, or an earlier run completed it. Deciding this on
+        ``read_qc in steps`` alone gave ``--steps binning quant_bins`` on a finished study the raw
+        reads, adapters and host reads included.
+        """
+        return "read_qc" in self.steps or self.qc_from_earlier_run
 
 
 def resolve_steps(study: Study, mode_final: bool = True) -> None:
@@ -296,6 +311,10 @@ def warn_if_cohort_steps_pinned(study: Study) -> None:
 #: already sanitises for the same reason.
 _LABEL_ODD = re.compile(r"[\s'\"$`|;&<>()\\!*?]")
 
+#: Sample-name prefixes that belong to the driver's own files: ``CLEAN_READS/ALL_READS_1.fastq``
+#: (co-assembly) and ``CLEAN_READS/GROUP_<label>_1.fastq`` (a grouped cohort).
+RESERVED_SAMPLE_PREFIXES = ("ALL_READS", "GROUP_")
+
 
 def check_label(kind: str, value: str, where: str) -> None:
     """Refuse a sample or group label that would not stay inside its own directory.
@@ -316,6 +335,20 @@ def check_label(kind: str, value: str, where: str) -> None:
         raise ValueError(
             "%s: the %s %r starts with a dash, which a module's own parser reads as an option. "
             "Use a plain label." % (where, kind, value)
+        )
+    if "=" in value:
+        # `coverage -a <label>=<assembly>` splits on the first "=", so "pH=7" was read as "pH".
+        raise ValueError(
+            "%s: the %s %r holds '=', which the coverage step uses to separate a label from its "
+            "assembly. Use a plain label." % (where, kind, value)
+        )
+    if kind == "sample name" and value.startswith(RESERVED_SAMPLE_PREFIXES):
+        # CLEAN_READS/<sample>_1.fastq is a link into READ_QC; for these names it is the same
+        # path as a concatenation, which then overwrote that sample's read_qc output.
+        raise ValueError(
+            "%s: the sample name %r starts with %s, which MetaWrap2 uses for the concatenated "
+            "reads in CLEAN_READS. Use another name."
+            % (where, value, " or ".join(RESERVED_SAMPLE_PREFIXES))
         )
     if _LABEL_ODD.search(value):
         warning(
@@ -420,6 +453,17 @@ def load_sheet(path: str) -> Study:
         )
 
     modules = data.get("modules") or {}
+    # A misspelt key used to be kept and never read, so the study ran on the module's defaults.
+    unknown_modules = [str(m) for m in modules if m not in ALL_STEPS]
+    if unknown_modules:
+        hints = []
+        for name in unknown_modules:
+            close = difflib.get_close_matches(name, ALL_STEPS, n=1)
+            hints.append("%s (did you mean %s?)" % (name, close[0]) if close else name)
+        raise ValueError(
+            "unknown step(s) under [modules] in %s: %s. Options are given per step, so each key "
+            "must be one of: %s" % (path, ", ".join(hints), ", ".join(ALL_STEPS))
+        )
     module_options = {m: _as_option_list(v, m) for m, v in modules.items()}
 
     study = Study(
@@ -439,6 +483,8 @@ def study_from_directory(directory: str) -> Study:
     """Build a study by pairing up every read file in *directory*."""
     files = [os.path.join(directory, f) for f in sorted(os.listdir(directory))]
     pairs = _reads.collect_pairs(files)  # raises with an actionable message if none
+    for name, r1, _r2 in pairs:
+        check_label("sample name", str(name), r1)
     return Study(samples=[Sample(name=name, r1=r1, r2=r2) for name, r1, r2 in pairs])
 
 
@@ -647,10 +693,10 @@ class Layout:
     def refinement_dir(self) -> str:
         return self._p("BIN_REFINEMENT")
 
-    def refined_bins(self, completeness: int, contamination: int) -> str:
+    def refined_bins(self, completeness: float, contamination: float) -> str:
         return os.path.join(self.refinement_dir, refined_bins_dirname(completeness, contamination))
 
-    def passing_bins(self, completeness: int, contamination: int) -> str:
+    def passing_bins(self, completeness: float, contamination: float) -> str:
         """The gated subset of `refined_bins` that the steps after refinement read.
 
         bin_refinement delivers every bin its consolidator chose, and the default consolidator
@@ -665,13 +711,13 @@ class Layout:
     def sample_refinement_dir(self, sample: str) -> str:
         return self._p("BIN_REFINEMENT", sample)
 
-    def sample_refined_bins(self, sample: str, completeness: int, contamination: int) -> str:
+    def sample_refined_bins(self, sample: str, completeness: float, contamination: float) -> str:
         return os.path.join(
             self.sample_refinement_dir(sample),
             refined_bins_dirname(completeness, contamination),
         )
 
-    def sample_passing_bins(self, sample: str, completeness: int, contamination: int) -> str:
+    def sample_passing_bins(self, sample: str, completeness: float, contamination: float) -> str:
         """`passing_bins` for one co-assembly group of a cohort."""
         return os.path.join(
             self.sample_refinement_dir(sample),
@@ -1043,7 +1089,7 @@ def coassembly_is_paired(layout: Layout, study: Study) -> bool:
     `reassemble_bins` an ``ALL_READS_2`` holding only the paired samples' R2, with a different
     record count and order from ALL_READS_1.
     """
-    ran_read_qc = "read_qc" in study.steps
+    ran_read_qc = study.reads_are_qcd
     per_sample = [clean_reads_for(layout, study, s, ran_read_qc) for s in study.samples]
     return all(len(reads) > 1 for reads in per_sample)
 
@@ -1065,7 +1111,7 @@ def unpaired_samples_problem(study: Study) -> Optional[str]:
     wanted = [step for step in PAIRED_ONLY_STEPS if step in study.steps]
     if not wanted:
         return None
-    ran_read_qc = "read_qc" in study.steps
+    ran_read_qc = study.reads_are_qcd
     single = [s.name for s in study.samples if s.layout == "single"]
     interleaved = [s.name for s in study.samples if s.layout == "interleaved" and not ran_read_qc]
     if not single and not interleaved:
@@ -1097,12 +1143,12 @@ def plan_steps(study: Study, layout: Layout) -> List[Step]:
     is therefore decided before planning, by `compute_groups` in :func:`main`.
     """
     steps: List[Step] = []
-    ran_read_qc = "read_qc" in study.steps
+    ran_read_qc = study.reads_are_qcd
     all_reads: List[str] = []
     for sample in study.samples:
         all_reads += clean_reads_for(layout, study, sample, ran_read_qc)
 
-    if ran_read_qc:
+    if "read_qc" in study.steps:
         for sample in study.samples:
             argv = ["-1", sample.r1]
             if sample.r2:
@@ -1200,8 +1246,8 @@ def _coassembly_steps(
     layout: Layout,
     all_reads: List[str],
     binning_opts: List[str],
-    comp: int,
-    cont: int,
+    comp: float,
+    cont: float,
 ) -> List[Step]:
     """Plan the steps after assembly when all samples are co-assembled.
 
@@ -1345,8 +1391,8 @@ def _cohort_steps(
     ran_read_qc: bool,
     all_reads: List[str],
     binning_opts: List[str],
-    comp: int,
-    cont: int,
+    comp: float,
+    cont: float,
 ) -> List[Step]:
     """Plan the steps after assembly when the samples are not all co-assembled together.
 
@@ -1604,17 +1650,21 @@ def binning_options(study: Study) -> List[str]:
     return opts + list(DEFAULT_BINNERS)
 
 
-def _quality_thresholds(study: Study) -> Tuple[int, int]:
+def _quality_thresholds(study: Study) -> Tuple[float, float]:
     """Return the -c/-x the refinement step will use, which name its output directory.
 
     bin_refinement writes ``metawrap_<c>_<x>_bins``, and the driver passes that path on.
+
+    The values stay as given (``-c 72.5`` is 72.5), because `gate_refined_bins` selects on them
+    and bin_refinement reads them as floats. Only the directory names drop the fraction, the same
+    way `refined_bins_dirname` does. Truncating here gated ``-c 72.5 -x 7.5`` at 72/7.
     """
-    comp, cont = 70, 10  # bin_refinement's own defaults
+    comp, cont = 70.0, 10.0  # bin_refinement's own defaults
     opts = study.extra("bin_refinement")
     for flags, default in ((("-c", "--completeness"), comp), (("-x", "--contamination"), cont)):
         raw = _option_value(opts, *flags)
         try:
-            value = default if raw is None else int(float(raw))
+            value = default if raw is None else float(raw)
         except ValueError:
             value = default
         if flags[0] == "-c":
@@ -1874,7 +1924,7 @@ def concatenate_for_coassembly(layout: Layout, study: Study, dry_run: bool) -> N
     for index in range(2 if coassembly_is_paired(layout, study) else 1):
         sources = []
         for sample in study.samples:
-            reads = clean_reads_for(layout, study, sample, "read_qc" in study.steps)
+            reads = clean_reads_for(layout, study, sample, study.reads_are_qcd)
             if index < len(reads):
                 sources.append(reads[index])
         groups.append(
@@ -1892,7 +1942,7 @@ def concatenate_for_groups(layout: Layout, study: Study, dry_run: bool) -> None:
     --resume does not rewrite reads that are already current. A group of one sample is assembled
     from its own reads and nothing is written for it.
     """
-    ran_read_qc = "read_qc" in study.steps
+    ran_read_qc = study.reads_are_qcd
     for group, members in assembly_groups(study):
         if len(members) == 1:
             continue
@@ -2039,6 +2089,25 @@ def _terminate_child(child: subprocess.Popen) -> None:
         pass  # already gone
 
 
+#: How long the driver waits for a step it stopped to unwind (stop its tools, record its outcome
+#: and release its lock) before it exits itself.
+STOP_WAIT_SECONDS = 60
+
+
+def _stop_child(child: subprocess.Popen) -> None:
+    """SIGTERM a step's process that is still running, and wait for it to exit."""
+    if child.poll() is not None:
+        return
+    _terminate_child(child)
+    try:
+        child.wait(timeout=STOP_WAIT_SECONDS)
+    except subprocess.TimeoutExpired:
+        warning(
+            "step process %d did not exit within %d seconds of being stopped"
+            % (child.pid, STOP_WAIT_SECONDS)
+        )
+
+
 def run_step(
     step: Step,
     layout: Layout,
@@ -2156,6 +2225,12 @@ def _run_step_process(
     except KeyboardInterrupt:
         # Ctrl-C leaves outputs half-written; record it so --resume redoes the step.
         status = INTERRUPTED
+        # Only a step run on the main thread gets here (`compute_groups` runs group_samples that
+        # way); a stage's steps run on worker threads and are stopped by their Cancellation. A
+        # SIGTERM sent to the driver alone used to leave this child running after the driver had
+        # released the study lock.
+        for child in children:
+            _stop_child(child)
         raise
     finally:
         if cancellation is not None:
@@ -2419,9 +2494,16 @@ def run_slurm_step(
                 _slurm.cancel_job(job_id)
                 comm("cancelled Slurm job %s (%s)" % (job_id, step.name))
             except _slurm.SlurmError as exc:
+                # The job may still be pending or running, so the step keeps its "running"
+                # record and job ID. Recording it as interrupted lost the ID, and --resume then
+                # submitted a second job for the same outputs instead of reconnecting.
                 warning(
-                    "could not cancel Slurm job %s: %s. Cancel it with scancel." % (job_id, exc)
+                    "could not cancel Slurm job %s: %s. It may still run. %s stays recorded as "
+                    "running with this job, so --resume waits for it instead of submitting "
+                    "another; cancel it with scancel %s if you do not want it."
+                    % (job_id, exc, step.name, job_id)
                 )
+                return step, INTERRUPTED, log_path
             if state is not None:
                 state.finish(step, started, INTERRUPTED, log=log_path)
             return step, INTERRUPTED, log_path
@@ -2577,6 +2659,14 @@ def execute(
         interrupted = False
         cancellation = Cancellation()
         futures: List[concurrent.futures.Future] = []
+        # A count of finished steps gives an ETA only when they run in more than one wave; with
+        # every step running at once they all finish near the end. The steps' own progress is in
+        # their logs.
+        stage = _progress.start(
+            "run: %s steps" % group[0].module,
+            total=len(pending) if len(pending) > workers and not dry_run else 1,
+            unit=" step",
+        )
         try:
             with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
                 try:
@@ -2598,6 +2688,7 @@ def execute(
                     ]
                     for future in concurrent.futures.as_completed(futures):
                         s, status, log_path = future.result()
+                        stage.update()
                         if status == COMPLETED:
                             completed += 1
                             record = state.manifest.step(s.name)
@@ -2629,6 +2720,8 @@ def execute(
                     raise
         except KeyboardInterrupt:
             interrupted = True
+        finally:
+            stage.close(complete=not interrupted and not failures)
         if interrupted:
             warning(
                 "Interrupted. The running steps were stopped and are recorded as interrupted, "
@@ -2830,8 +2923,8 @@ def gate_refined_bins(layout: Layout, study: Study, dry_run: bool) -> None:
     for src, dest in refined_bin_folders(layout, study):
         if dry_run:
             comm(
-                "(dry run) would pass on the bins in %s above %d%% completeness and below %d%% "
-                "contamination, as %s" % (src, comp, cont, dest)
+                "(dry run) would pass on the bins in %s with at least %g%% completeness and at "
+                "most %g%% contamination, as %s" % (src, comp, cont, dest)
             )
             continue
         if not os.path.isdir(src):
@@ -2850,17 +2943,13 @@ def gate_refined_bins(layout: Layout, study: Study, dry_run: bool) -> None:
             _shutil.copytree(src, dest)
             continue
         total = len([f for f in os.listdir(src) if f.endswith(BIN_EXTENSION)])
-        # This gate is strict on both bounds: `copy_passing` tests `refinement.passes`, which is
-        # `completeness > comp and contamination < cont`. bin_refinement's own post-consolidation
-        # cut (`good_bins` and its tiered and refiner variants) is inclusive on both, so a bin
-        # scored at exactly comp or exactly cont is present in `metawrap_<c>_<x>_bins` and absent
-        # from the `passing_<c>_<x>_bins` the next steps read. The difference is recorded in
-        # `refinement.passes` and `good_bins`; moving either side would move published bin
-        # counts, so it is left for a decision rather than changed here.
+        # `copy_passing` tests `refinement.passes`, which is inclusive on both bounds like
+        # bin_refinement's own cut, and is given -c/-x unrounded, as bin_refinement reads them.
         kept = _refinement.copy_passing(src, stats, dest, comp, cont)
         comm(
-            "%d of %d bin(s) in %s are above %d%% completeness and below %d%% contamination; the "
-            "next steps read %s" % (kept, total, os.path.basename(src), comp, cont, dest)
+            "%d of %d bin(s) in %s have at least %g%% completeness and at most %g%% "
+            "contamination; the next steps read %s"
+            % (kept, total, os.path.basename(src), comp, cont, dest)
         )
 
 
@@ -2885,7 +2974,7 @@ def grouping_reads(layout: Layout, study: Study) -> Tuple[List[str], bool]:
     so before read_qc, on the first pass. The QC'd reads are used when they are already there (a
     --resume, or a study whose read_qc ran in an earlier command) and the raw reads otherwise.
     """
-    if "read_qc" in study.steps:
+    if study.reads_are_qcd:
         clean = [
             path
             for sample in study.samples
@@ -2918,6 +3007,8 @@ def compute_groups(
     dry_run: bool,
     grouper: Optional[str] = None,
     state: Optional[StepState] = None,
+    no_grouping: bool = False,
+    jobs: int = 1,
 ) -> None:
     """Decide which samples share an assembly, before :func:`plan_steps` is called.
 
@@ -2936,8 +3027,18 @@ def compute_groups(
     With *state* the grouping is recorded in the study manifest like any other step, so
     `metawrap2 status` lists it, the study's provenance counts its cost, and an interrupt during
     it is recorded.
+
+    *no_grouping* (``--no-grouping``) means one assembly per sample, so an earlier run's
+    ``groups.tsv`` is not adopted. Dropping group_samples from the steps was the only thing the flag
+    did, and that is the condition under which the table was adopted.
+
+    *jobs* (``-j``) is how many assemblies may run at once. Each is then given its share of
+    *memory_gb*, so the groups are sized for that share.
     """
     if study.coassemble:
+        return
+    if no_grouping:
+        note_ignored_groups_table(layout)
         return
     if "group_samples" not in study.steps:
         if not study.groups and os.path.isfile(layout.groups_table):
@@ -2981,7 +3082,8 @@ def compute_groups(
             "measured arms sketched QC'd reads: to do the same, run `--steps read_qc` first and "
             "then the full command with --resume, which sketches CLEAN_READS."
         )
-    argv = ["-o", layout.grouping_dir, "-m", str(memory_gb)]
+    assembly_memory_gb = _limits.share(memory_gb, max(1, jobs))
+    argv = ["-o", layout.grouping_dir, "-m", str(assembly_memory_gb)]
     if grouper:
         argv += ["--grouper", grouper]
     argv += flags + study.extra("group_samples") + reads
@@ -2990,8 +3092,9 @@ def compute_groups(
     # every other module -m is a resource grant and is kept out of the resume key, so a resume
     # with a different -j reuses what it can; here it is the k-mer ceiling that sizes the groups,
     # so a resume under a different ceiling that kept the old partition would plan assemblies for
-    # the first ceiling. The study's whole budget is passed, since grouping runs alone before the
-    # plan exists, and it is the same number on the same machine.
+    # the first ceiling. The ceiling is one assembly's memory: with -j N the assemblies run N at a
+    # time on budget/N each, and a group sized for the whole budget left its assembler N times
+    # short. Grouping itself runs alone, so its own grant below is still the whole budget.
     step = Step(
         name="group_samples",
         module="group_samples",
@@ -3030,6 +3133,15 @@ def compute_groups(
     adopt_groups(study, layout)
 
 
+def note_ignored_groups_table(layout: Layout) -> None:
+    """Say that ``--no-grouping`` leaves an earlier run's groups.tsv unused."""
+    if os.path.isfile(layout.groups_table):
+        comm(
+            "--no-grouping: assembling each sample on its own; the groups in %s from an earlier "
+            "run are not used" % layout.groups_table
+        )
+
+
 def adopt_groups(study: Study, layout: Layout) -> None:
     """Read ``SAMPLE_GROUPS/groups.tsv`` into *study*, and say what it holds."""
     try:
@@ -3059,6 +3171,86 @@ def adopt_groups(study: Study, layout: Layout) -> None:
             len(sizes),
             "/".join(str(sizes[label]) for label in sorted(sizes)),
             layout.groups_table,
+        )
+    )
+
+
+def adopt_earlier_read_qc(state: StepState, layout: Layout, study: Study) -> None:
+    """Point the later steps at CLEAN_READS when read_qc is left out but already ran.
+
+    ``--steps binning quant_bins`` on a finished study used to hand those steps the sheet's raw
+    reads, because whether the reads were QC'd was decided on ``read_qc in steps``. Now the QC'd
+    reads are used when the manifest records read_qc as completed for every sample and its reads
+    are in CLEAN_READS. When only some samples have them, nothing is mixed: every step reads the
+    raw reads, and the run says so.
+    """
+    if "read_qc" in study.steps:
+        return
+    done: List[str] = []
+    missing: List[str] = []
+    for sample in study.samples:
+        record = state.manifest.step("read_qc:%s" % sample.name)
+        present = all(os.path.isfile(p) for p in clean_reads_for(layout, study, sample, True))
+        (done if record is not None and record.status == COMPLETED and present else missing).append(
+            sample.name
+        )
+    if not done:
+        return
+    if not missing:
+        study.qc_from_earlier_run = True
+        comm(
+            "read_qc is not in this run's steps; an earlier run completed it for every sample, so "
+            "the later steps read the QC'd reads in %s" % layout.clean_reads
+        )
+        return
+    warning(
+        "read_qc is not in this run's steps. An earlier run completed it for %d of the %d "
+        "samples, but not for %s, so every step reads the raw reads named in the sheet. Add "
+        "read_qc to the steps to use QC'd reads; with --resume it runs only for the samples "
+        "that need it." % (len(done), len(study.samples), ", ".join(missing[:5]))
+    )
+
+
+def check_study_state(state: StepState, layout: Layout, study: Study) -> None:
+    """What both executors check against the study's manifest before grouping and planning.
+
+    The paired-reads check comes after `adopt_earlier_read_qc`, since an interleaved sample whose
+    read_qc already ran has its two mates in CLEAN_READS.
+    """
+    adopt_earlier_read_qc(state, layout, study)
+    unpaired = unpaired_samples_problem(study)
+    if unpaired:
+        error(unpaired)
+    warn_if_bins_come_from_an_earlier_set(state, study)
+
+
+#: The cohort steps that read one bin folder for the whole cohort.
+CATALOGUE_STEPS = ("quant_bins", "classify_bins", "annotate_bins")
+
+
+def warn_if_catalogue_steps_lack_dereplicate(study: Study) -> None:
+    """Warn when a cohort's catalogue steps would read the first group's bins alone.
+
+    Without `dereplicate` there is no cohort catalogue, so `_cohort_steps` gives quant_bins,
+    classify_bins and annotate_bins the first group's bin set, and the other groups' bins are in
+    none of their tables. `warn_if_bins_come_from_an_earlier_set` covers only a study whose
+    dereplicate had completed before, so a fresh ``cohort --skip dereplicate`` said nothing.
+    """
+    if study.coassemble or "dereplicate" in study.steps:
+        return
+    affected = [step for step in CATALOGUE_STEPS if step in study.steps]
+    groups = assembly_groups(study)
+    if not affected or len(groups) < 2:
+        return
+    warning(
+        "dereplicate is not in this run's steps, so there is no cohort catalogue and %s %s only "
+        "the bins of %s, the first of %d assemblies. Add dereplicate to the steps to use every "
+        "group's bins."
+        % (
+            " and ".join(affected),
+            "reads" if len(affected) == 1 else "read",
+            groups[0][0],
+            len(groups),
         )
     )
 
@@ -3361,11 +3553,14 @@ def main(argv: List[str], prog: str = "metawrap2 run", cohort: bool = False) -> 
         if args.grouper:
             error("give --grouper or --no-grouping, not both.")
         study.steps = tuple(s for s in study.steps if s != "group_samples")
+        if study.groups and not study.coassemble:
+            comm(
+                "--no-grouping: assembling each sample on its own, so the sheet's `group = ` "
+                "keys are not used"
+            )
+        study.groups = {}
     if not study.steps:
         error("no steps left to run.")
-    unpaired = unpaired_samples_problem(study)
-    if unpaired:
-        error(unpaired)
 
     # metawrap2.cli strips the global --dry-run/--force/--resume and applies them to the shared
     # runner, so accept them from either place: `metawrap2 --dry-run run ...` and
@@ -3435,7 +3630,7 @@ def main(argv: List[str], prog: str = "metawrap2 run", cohort: bool = False) -> 
     global_flags = study_global_flags(force, resume, dry_run)
     with study_lock(layout, force=force, dry_run=dry_run), study_log(layout, dry_run):
         state = StepState(layout, resume=resume, strict_fingerprints=args.strict_fingerprints)
-        warn_if_bins_come_from_an_earlier_set(state, study)
+        check_study_state(state, layout, study)
         # Before the plan, because the plan is static and the groups decide the assembly steps'
         # argv.
         compute_groups(
@@ -3448,7 +3643,10 @@ def main(argv: List[str], prog: str = "metawrap2 run", cohort: bool = False) -> 
             dry_run,
             grouper=args.grouper,
             state=state,
+            no_grouping=args.no_grouping,
+            jobs=args.jobs,
         )
+        warn_if_catalogue_steps_lack_dereplicate(study)
         steps = plan_steps(study, layout)
         if args.cleanup:
             steps = with_cleanup(steps)
@@ -3627,8 +3825,12 @@ def _main_slurm(
         # Grouping is not submitted as a job: it is the one stage the driver runs itself, and
         # sketching a cohort on a login node is not acceptable. An existing table is honoured
         # whether or not group_samples is in this run's steps, so the two-command form works.
+        state = StepState(layout, resume=resume, strict_fingerprints=args.strict_fingerprints)
+        check_study_state(state, layout, study)
         if not study.coassemble and not study.groups:
-            if os.path.isfile(layout.groups_table):
+            if args.no_grouping:
+                note_ignored_groups_table(layout)
+            elif os.path.isfile(layout.groups_table):
                 adopt_groups(study, layout)
             elif "group_samples" in study.steps:
                 warning(
@@ -3637,14 +3839,13 @@ def _main_slurm(
                     "`[[samples]]` entry a `group = ` key. Assembling one sample at a time for "
                     "now." % layout.grouping_dir
                 )
+        warn_if_catalogue_steps_lack_dereplicate(study)
         steps = plan_steps(study, layout)
         if args.cleanup:
             steps = with_cleanup(steps)
         announce_study(
             study, layout, steps, "Slurm executor, up to %d job(s) at a time" % args.jobs
         )
-        state = StepState(layout, resume=resume, strict_fingerprints=args.strict_fingerprints)
-        warn_if_bins_come_from_an_earlier_set(state, study)
         return run_study(
             study,
             layout,

@@ -106,8 +106,24 @@ def test_a_bin_the_quantifier_left_out_is_scored_as_zero_not_dropped(tmp_path):
         "Genomic bins\tsample_0\n" "bin.1\t0.1\n" "bin.2\t0.2\n" "bin.3\t0.3\n" "bin.4\t0.9\n"
     )
     full = abundance.score(str(complete), truth)
-    assert "abundance_missing_bins" not in full
+    assert full["abundance_missing_bins"] == 0.0
     assert full["abundance_spearman"] == 1.0
+
+
+def test_missing_bins_are_averaged_over_every_scored_sample(tmp_path):
+    """A bin missed in one sample of four reads 0.25, not 1.
+
+    Only samples with a missing bin were counted, so a quantifier that missed a bin once looked the
+    same as one that missed it in every sample.
+    """
+    table = tmp_path / "bin_abundance_table.tsv"
+    table.write_text(
+        "Genomic bins\ts0\ts1\ts2\ts3\n" "bin.1\t0.1\t0.1\t0.1\t0.1\n" "bin.2\t0.2\t0.2\t0.2\t0.2\n"
+    )
+    full = {"bin.1": 0.1, "bin.2": 0.2}
+    truth = {"s0": dict(full, **{"bin.3": 0.5}), "s1": full, "s2": full, "s3": full}
+    scored = abundance.score(str(table), truth)
+    assert scored["abundance_missing_bins"] == 0.25
 
 
 def test_samples_the_truth_does_not_name_are_reported_and_counted(tmp_path):

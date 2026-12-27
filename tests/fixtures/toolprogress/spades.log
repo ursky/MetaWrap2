@@ -1,0 +1,148 @@
+Command line: /home/user/miniforge3/envs/mw2-reads/bin/metaspades.py	--tmp-dir	/home/user/run/.metawrap2_tmp/metaspades	-t	16	-m	100	-o	/home/user/run/metaspades	-1	/home/user/reads/s1_1.fastq	-2	/home/user/reads/s1_2.fastq	
+
+System information:
+  SPAdes version: 4.3.0
+  Python version: 3.12.8
+  OS: Linux
+
+Output dir: /home/user/run/metaspades
+Mode: read error correction and assembling
+Debug mode is turned OFF
+
+Dataset parameters:
+  Metagenomic mode
+  Reads:
+    Library number: 1, library type: paired-end
+      orientation: fr
+      left reads: ['/home/user/reads/s1_1.fastq']
+      right reads: ['/home/user/reads/s1_2.fastq']
+      interlaced reads: not specified
+      single reads: not specified
+      merged reads: not specified
+Read error correction parameters:
+  Iterations: 1
+  PHRED offset will be auto-detected
+  Corrected reads will be compressed
+Assembly parameters:
+  k: [21, 33, 55]
+  Repeat resolution is enabled
+  Mismatch careful mode is turned OFF
+  MismatchCorrector will be SKIPPED
+  Coverage cutoff is turned OFF
+Other parameters:
+  Dir for temp files: /home/user/run/.metawrap2_tmp/metaspades
+  Threads: 16
+  Memory limit (in Gb): 100
+
+
+======= SPAdes pipeline started. Log can be found here: /home/user/run/metaspades/spades.log
+
+/home/user/reads/s1_1.fastq: max reads length: 150
+/home/user/reads/s1_2.fastq: max reads length: 150
+
+Reads length: 150
+
+
+===== Before start started. 
+
+
+===== Read error correction started. 
+
+
+===== Read error correction started. 
+
+
+== Running: /home/user/miniforge3/envs/mw2-reads/bin/spades-hammer /home/user/run/metaspades/corrected/configs/config.info
+
+  0:00:00.000     1M / 16M   INFO    General                 (main.cpp                  :  75)   Starting BayesHammer
+  0:41:07.381   612M / 38G   INFO    General                 (main.cpp                  : 303)   All done. Exiting.
+
+===== Read error correction finished. 
+
+
+===== corrected reads compression started. 
+
+
+== Running: /home/user/miniforge3/envs/mw2-reads/bin/python /home/user/miniforge3/envs/mw2-reads/share/spades/spades_pipeline/scripts/compress_all.py --input_file /home/user/run/metaspades/corrected/corrected.yaml --max_threads 16 --output_dir /home/user/run/metaspades/corrected --gzip_output
+
+== Compressing corrected reads (with pigz)
+== Files compression is finished
+== Dataset yaml file is updated
+
+===== corrected reads compression finished. 
+
+
+===== Read error correction finished. 
+
+
+===== Assembling started. 
+
+
+===== K21 started. 
+
+
+== Running: /home/user/miniforge3/envs/mw2-reads/bin/spades-core /home/user/run/metaspades/K21/configs/config.info /home/user/run/metaspades/K21/configs/mda_mode.info /home/user/run/metaspades/K21/configs/meta_mode.info
+
+  0:00:00.000     1M / 16M   INFO    General                 (main.cpp                  :  94)   Starting SPAdes
+  0:52:12.004    11G / 61G   INFO    General                 (main.cpp                  : 142)   SPAdes finished
+
+===== K21 finished. 
+
+
+===== K33 started. 
+
+
+== Running: /home/user/miniforge3/envs/mw2-reads/bin/spades-core /home/user/run/metaspades/K33/configs/config.info /home/user/run/metaspades/K33/configs/mda_mode.info /home/user/run/metaspades/K33/configs/meta_mode.info
+
+  0:47:31.950    10G / 58G   INFO    General                 (main.cpp                  : 142)   SPAdes finished
+
+===== K33 finished. 
+
+
+===== K55 started. 
+
+
+== Running: /home/user/miniforge3/envs/mw2-reads/bin/spades-core /home/user/run/metaspades/K55/configs/config.info /home/user/run/metaspades/K55/configs/mda_mode.info /home/user/run/metaspades/K55/configs/meta_mode.info
+
+  1:02:44.519    12G / 64G   INFO    General                 (main.cpp                  : 142)   SPAdes finished
+
+===== K55 finished. 
+
+
+===== Copy files started. 
+
+
+== Running: /home/user/miniforge3/envs/mw2-reads/bin/python /home/user/miniforge3/envs/mw2-reads/share/spades/spades_pipeline/scripts/copy_files.py /home/user/run/metaspades/K55/before_rr.fasta /home/user/run/metaspades/before_rr.fasta
+
+
+===== Copy files finished. 
+
+
+===== Assembling finished. 
+
+
+===== Breaking scaffolds started. 
+
+
+== Running: /home/user/miniforge3/envs/mw2-reads/bin/python /home/user/miniforge3/envs/mw2-reads/share/spades/spades_pipeline/scripts/breaking_scaffolds_script.py --result_scaffolds_filename /home/user/run/metaspades/scaffolds.fasta --misc_dir /home/user/run/metaspades/misc --threshold_for_breaking_scaffolds 3
+
+
+===== Breaking scaffolds finished. 
+
+
+===== Terminate started. 
+
+
+===== Terminate finished. 
+
+ * Corrected reads are in /home/user/run/metaspades/corrected/
+ * Assembled contigs are in /home/user/run/metaspades/contigs.fasta
+ * Assembled scaffolds are in /home/user/run/metaspades/scaffolds.fasta
+ * Assembly graph is in /home/user/run/metaspades/assembly_graph.fastg
+ * Assembly graph in GFA format is in /home/user/run/metaspades/assembly_graph_with_scaffolds.gfa
+
+======= SPAdes pipeline finished.
+
+SPAdes log can be found here: /home/user/run/metaspades/spades.log
+
+Thank you for using SPAdes!

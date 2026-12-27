@@ -8,15 +8,12 @@ stand-in from test_consolidator, which scores a bin against the genome it mostly
 from __future__ import annotations
 
 import os
-import runpy
 import shlex
-import sys
-import time
 
 import pytest
 import test_consolidator as helpers
 
-from metawrap2 import command
+from metawrap2 import command, intersect_bins
 from metawrap2.io.seqio import contig_id, iter_fasta
 from metawrap2.modules import bin_refinement
 
@@ -146,7 +143,7 @@ def test_mw1_refinement_refuses_more_sets_than_it_takes(tmp_path, scored_dirs, c
 
 def test_mw1_refinement_works_with_four_sets(tmp_path, scored_dirs, monkeypatch):
     """Every pair and the four-way combination are refined (no set is dropped), and the result
-    is laid out like any other run. Binning_refiner runs in process, without its pauses."""
+    is laid out like any other run. The intersection runs in process."""
     real_run = bin_refinement.run
     refined = []
 
@@ -155,16 +152,12 @@ def test_mw1_refinement_works_with_four_sets(tmp_path, scored_dirs, monkeypatch)
             return real_run(cmd, **kwargs)
         words = shlex.split(cmd)
         refined.append(words[words.index("-o") + 1])
-        saved_argv, saved_cwd = sys.argv, os.getcwd()
-        monkeypatch.setattr(time, "sleep", lambda _seconds: None)
-        sys.argv = ["binning_refiner"] + words[
-            words.index("metawrap2.vendor.binning_refiner") + 1 :
-        ]
+        saved_cwd = os.getcwd()
+        args = words[words.index("metawrap2.intersect_bins") + 1 :]
         os.chdir(kwargs["cwd"])
         try:
-            runpy.run_module("metawrap2.vendor.binning_refiner", run_name="__main__")
+            intersect_bins.main(args)
         finally:
-            sys.argv = saved_argv
             os.chdir(saved_cwd)
         return 0
 

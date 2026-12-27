@@ -55,6 +55,35 @@ of which 235 are clean high-quality. 14.3% to 44.7% of its delivered bins fail t
 over the six datasets. Competitors report a different denominator, so compare chimera shares only
 among high-quality bins, which Supplementary Table 2 of the paper carries for every arm.
 
+## Against MetaWrap1 on a shared assembly
+
+This comparison holds the reads and the assembly fixed per dataset and gives each arm its own
+binners and refinement, so it measures the MetaWrap lineage and not a whole pipeline. MetaWrap1
+here is a different arm from the MetaWrap1 pipeline above, which assembled for itself. On the gut
+and water datasets the MetaWrap1 arm is MetaWrap1's refinement over metaBAT2, MaxBin2 and CONCOCT
+bins made on the same alignments; on the Hadza sample and the faecal-transplant series MetaWrap1 ran
+its own binning and refinement. Times are wall-clock hours of binning plus refinement, with the
+shared alignment excluded on gut and water.
+
+| Clean MAGs (wall-clock hours) | Gut, 50 samples | Water, 36 samples | Hadza gut, 1 sample | Faecal transplant, 3 samples |
+|---|---:|---:|---:|---:|
+| MetaWrap1 1.3.0 | 94 (36.5) | 183 (98.5) | 158 (15.4) | 72 (5.02) |
+| MetaWrap2 `default` | 110 (1.48) | 184 (2.73) | 207 (3.02) | 78 (2.24) |
+| MetaWrap2 `deep` | 125 (6.39) | 197 (13.35) | 267 (9.5) | 115 (4.73) |
+
+`deep` recovers 8% to 69% more clean high-quality MAGs than MetaWrap1 on these four datasets. The
+Hadza and faecal-transplant `deep` cells were consolidated with the gated consolidator of release
+2.1.6; the other cells used MetaWrap1's method, so they are a floor for the shipped consolidator.
+
+On the four pooled CAMI gold assemblies, scored with AMBER against the truth, `deep` recovers 25% to
+93% more near-complete bins than MetaWrap1:
+
+| AMBER near-complete bins | CAMI2 gastrointestinal | CAMI2 oral | CAMI2 skin | CAMI3 toy |
+|---|---:|---:|---:|---:|
+| MetaWrap1 1.3.0 | 115 | 146 | 101 | 175 |
+| MetaWrap2 `default` | 135 | 156 | 135 | 161 |
+| MetaWrap2 `deep` | 172 | 247 | 195 | 219 |
+
 ## Consolidators given identical bin sets
 
 The comparison above lets each pipeline assemble for itself, so it cannot separate the consolidator

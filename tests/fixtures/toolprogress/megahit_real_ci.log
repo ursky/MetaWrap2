@@ -1,0 +1,165 @@
+$ metawrap2 assembly -1 <path> -2 <path> -o <path> --megahit -t 2
+
+------------------------------------------------------------------------------------------------------------------------
+-----                                  disk space check: estimated need ~2.0 GB;                                   -----
+-----             <path> 78.0 GB free              -----
+------------------------------------------------------------------------------------------------------------------------
+
+
+------------------------------------------------------------------------------------------------------------------------
+-----          Resource budget: 2/4 threads, 12.5 GB/15.6 GB memory, disk ceiling 70% with under 200.0 GB          -----
+-----                                                     free                                                     -----
+------------------------------------------------------------------------------------------------------------------------
+
+
+------------------------------------------------------------------------------------------------------------------------
+-----                                            Live log of this run:                                             -----
+-----             <path>              -----
+-----          (MetaWrap2's messages and all tool output, written as the run goes). The raw tool streams           -----
+-----                                 are in run.stdout and run.stderr beside it.                                  -----
+------------------------------------------------------------------------------------------------------------------------
+
+
+########################################################################################################################
+#####                                        ASSEMBLING READS WITH MEGAHIT                                         #####
+########################################################################################################################
+
+
+------------------------------------------------------------------------------------------------------------------------
+-----              assembling <path> and              -----
+-----               <path> with megahit               -----
+------------------------------------------------------------------------------------------------------------------------
+
+2026-12-19 18:27:39 - MEGAHIT v1.2.9
+2026-12-19 18:27:39 - Using megahit_core with POPCNT and BMI2 support
+2026-12-19 18:27:39 - Convert reads to binary library
+2026-12-19 18:27:39 - b'INFO  sequence/io/sequence_lib.cpp  :   75 - Lib 0 (<path> pe, 8000 reads, 150 max length'
+2026-12-19 18:27:39 - b'INFO  utils/utils.h                 :  152 - Real: 0.0044\tuser: 0.0022\tsys: 0.0033\tmaxrss: 16208'
+2026-12-19 18:27:39 - k-max reset to: 141 
+2026-12-19 18:27:39 - Start assembly. Number of CPU threads 2 
+2026-12-19 18:27:39 - k list: 21,29,39,59,79,99,119,141 
+2026-12-19 18:27:39 - Memory used: 12000000000
+2026-12-19 18:27:39 - Extract solid (k+1)-mers for k = 21 
+2026-12-19 18:27:39 - Build graph for k = 21 
+2026-12-19 18:27:40 - Assemble contigs from SdBG for k = 21
+2026-12-19 18:27:40 - Local assembly for k = 21
+2026-12-19 18:27:40 - Extract iterative edges from k = 21 to 29 
+2026-12-19 18:27:40 - Build graph for k = 29 
+2026-12-19 18:27:40 - Assemble contigs from SdBG for k = 29
+2026-12-19 18:27:40 - Local assembly for k = 29
+2026-12-19 18:27:40 - Extract iterative edges from k = 29 to 39 
+2026-12-19 18:27:40 - Build graph for k = 39 
+2026-12-19 18:27:40 - Assemble contigs from SdBG for k = 39
+2026-12-19 18:27:40 - Local assembly for k = 39
+2026-12-19 18:27:40 - Extract iterative edges from k = 39 to 59 
+2026-12-19 18:27:40 - Build graph for k = 59 
+2026-12-19 18:27:40 - Assemble contigs from SdBG for k = 59
+2026-12-19 18:27:41 - Local assembly for k = 59
+2026-12-19 18:27:41 - Extract iterative edges from k = 59 to 79 
+2026-12-19 18:27:41 - Build graph for k = 79 
+2026-12-19 18:27:41 - Assemble contigs from SdBG for k = 79
+2026-12-19 18:27:41 - Local assembly for k = 79
+2026-12-19 18:27:41 - Extract iterative edges from k = 79 to 99 
+2026-12-19 18:27:41 - Build graph for k = 99 
+2026-12-19 18:27:41 - Assemble contigs from SdBG for k = 99
+2026-12-19 18:27:41 - Local assembly for k = 99
+2026-12-19 18:27:41 - Extract iterative edges from k = 99 to 119 
+2026-12-19 18:27:41 - Build graph for k = 119 
+2026-12-19 18:27:41 - Assemble contigs from SdBG for k = 119
+2026-12-19 18:27:42 - Local assembly for k = 119
+2026-12-19 18:27:42 - Extract iterative edges from k = 119 to 141 
+2026-12-19 18:27:42 - Build graph for k = 141 
+2026-12-19 18:27:42 - Assemble contigs from SdBG for k = 141
+2026-12-19 18:27:42 - Merging to output final contigs 
+2026-12-19 18:27:42 - 307 contigs, total 261755 bp, min 334 bp, max 1535 bp, avg 852 bp, N50 946 bp
+2026-12-19 18:27:42 - ALL DONE. Time elapsed: 2.868389 seconds 
+
+########################################################################################################################
+#####                                             FORMAT THE ASSEMBLY                                              #####
+########################################################################################################################
+
+
+------------------------------------------------------------------------------------------------------------------------
+-----                  Reads were assembled with megahit. Formatting and sorting the assembly...                   -----
+------------------------------------------------------------------------------------------------------------------------
+
+
+########################################################################################################################
+#####                                        RUNNING ASSEMBLY QC WITH QUAST                                        #####
+########################################################################################################################
+
+<path> -t 2 -o <path> -m 500 <path>
+
+Version: 5.3.0
+
+System information:
+  OS: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 (linux_64)
+  Python version: 3.11.17
+  CPUs number: 4
+
+Started: 2026-12-19 18:27:44
+
+Logging to <path>
+
+CWD: <path>
+Main parameters: 
+  MODE: default, threads: 2, min contig length: 500, min alignment length: 65, min alignment IDY: 95.0, \
+  ambiguity: one, min local misassembly length: 200, min extensive misassembly length: 1000
+
+Contigs:
+  Pre-processing...
+  <path> ==> final_assembly
+
+2026-12-19 18:27:44
+Running Basic statistics processor...
+  Contig files: 
+    final_assembly
+  Calculating N50 and L50...
+    final_assembly, N50 = 1164, L50 = 44, auN = 1198.8, Total length = 113667, GC % = 51.89, # N's per 100 kbp =  0.00
+  Drawing Nx plot...
+    saved to <path>
+  Drawing cumulative plot...
+    saved to <path>
+  Drawing GC content plot...
+    saved to <path>
+  Drawing final_assembly GC content plot...
+    saved to <path>
+  Drawing Coverage histogram (bin size: 1x)...
+    saved to <path>
+  Drawing final_assembly coverage histogram (bin size: 1x)...
+    saved to <path>
+Done.
+
+NOTICE: Genes are not predicted by default. Use --gene-finding or --glimmer option to enable it.
+
+2026-12-19 18:27:45
+Creating large visual summaries...
+This may take a while: press Ctrl-C to skip this step..
+  1 of 2: Creating PDF with all tables and plots...
+  2 of 2: Creating Icarus viewers...
+Done
+
+2026-12-19 18:27:45
+RESULTS:
+  Text versions of total report are saved to <path> report.tsv, and report.tex
+  Text versions of transposed total report are saved to <path> transposed_report.tsv, and transposed_report.tex
+  HTML version (interactive tables and plots) is saved to <path>
+  PDF version (tables and plots) is saved to <path>
+  Icarus (contig browser) is saved to <path>
+  Log is saved to <path>
+
+Finished: 2026-12-19 18:27:45
+Elapsed time: 0:00:01.197393
+NOTICEs: 1; WARNINGs: 0; non-fatal ERRORs: 0
+
+Thank you for using QUAST!
+
+########################################################################################################################
+#####                                 ASSEMBLY PIPELINE COMPLETED SUCCESSFULLY!!!                                  #####
+########################################################################################################################
+
+
+------------------------------------------------------------------------------------------------------------------------
+-----                    assembly used 8s wall, 265.5 MB peak memory, 1.6 of 2 cores busy (80%)                    -----
+------------------------------------------------------------------------------------------------------------------------
+

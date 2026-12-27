@@ -869,6 +869,40 @@ def _mag_pages(doc: _Pdf, mag_table_path: Optional[str]) -> Optional[str]:
     return written
 
 
+#: What a value in quant_bins' table means, per ``--quantifier`` (docs/modules.md, quant_bins).
+ABUNDANCE_UNITS = {
+    "sylph": "k-mer sequence abundance, % of sample",
+    "salmon": "length-weighted median contig TPM",
+    "coverm": "relative abundance, % of sample",
+    "depth": "length-weighted mean depth from the depth table",
+}
+
+
+def _abundance_unit(path: str) -> str:
+    """The footer's sentence on the unit of the abundance table at *path*.
+
+    Read from the quantifier recorded in the ``run_config.json`` beside the table. When none is
+    recorded, every quantifier's unit is listed, since the values differ in meaning.
+    """
+    quantifier = None
+    try:
+        with open(os.path.join(os.path.dirname(path), CONFIG_NAME)) as fh:
+            parameters = json.load(fh).get("parameters") or {}
+        quantifier = parameters.get("quantifier")
+    except (OSError, ValueError, AttributeError):
+        pass
+    if quantifier in ABUNDANCE_UNITS:
+        return "Values are %s (--quantifier %s, from that run's %s)." % (
+            ABUNDANCE_UNITS[quantifier],
+            quantifier,
+            CONFIG_NAME,
+        )
+    return (
+        "The unit depends on the quantifier: %s. No %s beside the table records which one ran."
+        % ("; ".join("%s %s" % item for item in ABUNDANCE_UNITS.items()), CONFIG_NAME)
+    )
+
+
 def _abundance_pages(doc: _Pdf) -> None:
     """``quant_bins``' matrix as it was written, plus the heatmap that module already drew."""
     path = _magtable.discover(doc.run_dirs).abundance
@@ -884,11 +918,7 @@ def _abundance_pages(doc: _Pdf) -> None:
         "Abundance across %d sample(s)" % len(samples),
         lines[:2],
         lines[2:],
-        footer=(
-            "Copied from %s. The unit depends on the quantifier (coverage for salmon and the "
-            "depth route, relative abundance for sylph); that run's %s records which one ran."
-            % (os.path.basename(path), CONFIG_NAME)
-        ),
+        footer="Copied from %s. %s" % (os.path.basename(path), _abundance_unit(path)),
     )
     heatmap = os.path.join(os.path.dirname(path), ABUNDANCE_HEATMAP)
     if os.path.isfile(heatmap):

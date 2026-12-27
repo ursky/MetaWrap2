@@ -19,6 +19,7 @@ from typing import Dict, Iterable, List, Optional, Sequence
 
 from .. import checkm as _checkm
 from .. import cleanup as _cleanup
+from .. import progress, toolprogress
 from ..checkpoint import params_fingerprint, stage_options
 from ..cliformat import bounded_float, bounded_int, make_parser, percent
 from ..config import MODULE_ENVS, load_settings
@@ -42,6 +43,8 @@ from ._common import (
     finish_run,
     force,
     fs_replace_dir,
+    input_bytes,
+    item_progress,
     list_bins,
     listdir,
     make_checkpoint,
@@ -242,12 +245,16 @@ def cleanup_targets(out: str) -> List[str]:
 def _bin_lengths(bins_dir: str) -> dict:
     """Assembled length of every bin in *bins_dir*, keyed by bin name without extension."""
     lengths = {}
-    for name in listdir(bins_dir):
-        if not name.endswith(FASTA_EXTENSIONS):
-            continue
-        total = sum(len(seq) for _header, seq in iter_fasta(os.path.join(bins_dir, name)))
-        if total:
-            lengths[os.path.splitext(name)[0]] = total
+    paths = [os.path.join(bins_dir, n) for n in listdir(bins_dir) if n.endswith(FASTA_EXTENSIONS)]
+    # Each bin is small, so the count is over all of them, in bytes.
+    with item_progress(
+        "reassemble_bins: measuring bins", input_bytes(paths), unit="B", unit_scale=True
+    ) as measured:
+        for path in paths:
+            total = sum(len(seq) for _header, seq in iter_fasta(path))
+            if total:
+                lengths[os.path.splitext(os.path.basename(path))[0]] = total
+            measured.done(input_bytes([path]))
     return lengths
 
 
@@ -496,7 +503,10 @@ def _assemble(
             r2=r2,
             out=asm_dir,
         )
-    run(cmd, env=env, tool="spades.py", check=False)
+    # SPAdes' stages are counted from its output when this is the only bar (one bin, or no
+    # per-bin bar); under the per-bin bar this is silent.
+    with toolprogress.spades(asm_dir, "reassemble_bins: SPAdes on %s" % bin_name):
+        run(cmd, env=env, tool="spades.py", check=False)
     if dry_run():
         return
     if os.path.isfile(scaffolds) and os.path.getsize(scaffolds):
@@ -952,17 +962,26 @@ def main(argv: List[str]) -> int:
                     "reassembling %d bin(s), %d at a time, 1 thread and %d GB each"
                     % (len(to_assemble), workers, per_bin_mem)
                 )
-                with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
-                    list(
-                        pool.map(
-                            lambda f: _assemble(f, 1, args, out, env, settings, per_bin_mem),
-                            to_assemble,
-                        )
-                    )
+                with (
+                    progress.counter(
+                        "reassemble_bins: reassembling bins", total=len(to_assemble), unit=" bin"
+                    ) as assembled,
+                    concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool,
+                ):
+                    futures = [
+                        pool.submit(_assemble, f, 1, args, out, env, settings, per_bin_mem)
+                        for f in to_assemble
+                    ]
+                    for future in concurrent.futures.as_completed(futures):
+                        future.result()
+                        assembled.update()
                 comm("all assemblies complete")
             else:
                 for f in bar(
-                    to_assemble, desc="reassembling bins", unit=" bin", total=len(to_assemble)
+                    to_assemble,
+                    desc="reassemble_bins: reassembling bins",
+                    unit=" bin",
+                    total=len(to_assemble),
                 ):
                     _assemble(f, args.threads, args, out, env, settings)
                 comm("all assemblies complete")

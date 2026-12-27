@@ -77,7 +77,9 @@ def filter_reads(sam_stream: Iterator[str], bin_folder: str, out_dir: str) -> Di
     print("Parsing the sam stream and routing reads to the bin they aligned to...")
     try:
         for fields in bar(
-            _records(sam_stream, contig_bins), desc="recruiting nanopore reads", unit=" read"
+            _records(sam_stream, contig_bins),
+            desc="reassemble_bins: recruiting nanopore reads",
+            unit=" read",
         ):
             counts["reads"] += 1
             bin_name = contig_bins[fields[2]]

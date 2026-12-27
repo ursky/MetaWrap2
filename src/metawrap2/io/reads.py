@@ -18,7 +18,7 @@ import zlib
 from dataclasses import dataclass
 from typing import List, Optional, Sequence, Tuple
 
-from .seqio import smart_open
+from .stream import stream_file
 
 #: FASTQ extensions, longest first so ``.fastq.gz`` is matched before ``.fastq``.
 FASTQ_SUFFIXES = (".fastq.gz", ".fastq.bz2", ".fq.gz", ".fq.bz2", ".fastq", ".fq")
@@ -117,7 +117,7 @@ class ReadSet:
 
 def _first_read_name(path: str) -> Optional[str]:
     """Base name of the first read, without /1, /2 or ' 1:'/' 2:' mate suffixes."""
-    with smart_open(path, "rt") as fh:
+    with stream_file(path, quiet=True) as fh:
         for line in fh:
             if line.startswith("@"):
                 name = line[1:].strip().split(" ")[0]
@@ -143,7 +143,7 @@ def looks_interleaved(path: str, records: int = 4) -> bool:
     """
     headers: List[str] = []
     try:
-        with smart_open(path, "rt") as fh:
+        with stream_file(path, quiet=True) as fh:
             for number, line in enumerate(fh):
                 if number % 4 == 0:
                     if not line.startswith("@"):
@@ -312,7 +312,8 @@ def deinterleave(path: str, out_r1: str, out_r2: str) -> int:
         return name[:-2] if name.endswith(("/1", "/2")) else name
 
     pairs = 0
-    with smart_open(path, "rt") as fh, open(out_r1, "w") as o1, open(out_r2, "w") as o2:
+    desc = "deinterleaving %s" % os.path.basename(path)
+    with stream_file(path, desc=desc) as fh, open(out_r1, "w") as o1, open(out_r2, "w") as o2:
         records = _records(fh)
         for first in records:
             try:

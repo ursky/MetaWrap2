@@ -12,6 +12,11 @@ strict for some and too loose for others. PyHMMER applies GA through
 **Results are domains, not proteins.** A protein can carry several domains, or the same domain
 twice. :class:`DomainHit` keeps the coordinates and :func:`architecture` renders the ordered list.
 
+**No clan resolution.** Every hit above its family's threshold is kept, including overlapping hits
+from families of one clan, so one region can appear under two names in an architecture.
+pfam_scan.pl and InterProScan keep the best-scoring hit of such a set, using the clan (``CL``) and
+nesting (``NE``) lines of ``Pfam-A.hmm.dat``, which ``install-db pfam`` downloads.
+
 InterProScan is not used: it is a Java wrapper around a dozen member databases, its bioconda
 build is four years old, and its data is about 50 GB. Pfam-A is 399 MB and is searched with
 PyHMMER, which this package already uses. The other member databases are not covered.

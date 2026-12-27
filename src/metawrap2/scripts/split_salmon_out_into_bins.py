@@ -3,8 +3,10 @@
 
 Given a directory of Salmon ``.counts`` files (one per sample), a folder of bins, and the
 metagenomic assembly, this computes each bin's abundance in each sample as the
-length-weighted median contig coverage: every contig contributes its coverage once per
-kilobase of length, and the bin/sample value is the median of that weighted list.
+length-weighted median contig TPM: every contig contributes its TPM once per kilobase of
+length, and the bin/sample value is the median of that weighted list. The value is salmon's TPM
+(the ``.counts`` files carry it), which is normalised over all contigs of each sample, binned or
+not, so it is not a coverage and its magnitude is relative to that sample.
 
 The weighted median and per-contig weighting are unchanged from the original, so a bin whose
 contigs are all shorter than 1 kb has an empty weighted list and a NaN cell. ``.gz`` bins and
@@ -68,7 +70,7 @@ def load_contig_lengths(assembly: str) -> Dict[str, int]:
 def build_table(quant_dir: str, bin_folder: str, assembly: str, out: TextIO) -> None:
     """Write the ``Genomic bins`` abundance table to *out* (tab-separated).
 
-    Each cell is the length-weighted median contig coverage of that bin in that sample only. The
+    Each cell is the length-weighted median contig TPM of that bin in that sample only. The
     weighted list is rebuilt per sample. The original reset the accumulators through a bin name
     left over from the inner loop, so only the bin of the last contig in the counts file was
     cleared. Every other bin kept accumulating (sample N's cell was the median over samples 1..N)

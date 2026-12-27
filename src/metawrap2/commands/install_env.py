@@ -274,9 +274,22 @@ def _build_crate(tool: str, source: str, env: str, fh) -> int:
     crates.io index. A machine with a warm cargo registry resolves anyway, which is what made this
     look like it worked.
 
+    Cargo's output goes to a temporary ``CARGO_TARGET_DIR``, not to ``target/`` beside the
+    source: the source is inside the installed package, which a system pip, a shared conda or a
+    container image leaves unwritable by the user building the env.
+
     Returns the exit status of the first step that failed, or 0.
     """
-    target = os.path.join(source, "target", "release", tool)
+    build_dir = tempfile.mkdtemp(prefix="metawrap2-%s-build-" % tool)
+    try:
+        return _build_crate_in(tool, source, env, fh, build_dir)
+    finally:
+        shutil.rmtree(build_dir, ignore_errors=True)
+
+
+def _build_crate_in(tool: str, source: str, env: str, fh, build_dir: str) -> int:
+    """:func:`_build_crate` with cargo's output in *build_dir*."""
+    target = os.path.join(build_dir, "release", tool)
     # Selected as the runner selects envs, so a norm env outside the active conda root is found.
     select = runner.env_selector(env)
     build = [
@@ -288,9 +301,15 @@ def _build_crate(tool: str, source: str, env: str, fh) -> int:
         "--release",
         "--offline",
     ]
-    fh.write("$ cd %s && %s\n\n" % (source, " ".join(build)))
+    fh.write("$ cd %s && CARGO_TARGET_DIR=%s %s\n\n" % (source, build_dir, " ".join(build)))
     fh.flush()
-    rc = subprocess.call(build, cwd=source, stdout=fh, stderr=subprocess.STDOUT)
+    rc = subprocess.call(
+        build,
+        cwd=source,
+        env=dict(os.environ, CARGO_TARGET_DIR=build_dir),
+        stdout=fh,
+        stderr=subprocess.STDOUT,
+    )
     if rc != 0:
         return rc
     # `mamba run ... which` resolves inside the env, which is where the binary has to land for
@@ -310,7 +329,7 @@ def _build_crate(tool: str, source: str, env: str, fh) -> int:
     )
     bindir = out.stdout.strip()
     if not bindir or not os.path.isdir(bindir):
-        fh.write("\ncould not locate %s's bin directory; binary left at %s\n" % (env, target))
+        fh.write("\ncould not locate %s's bin directory to install %s into\n" % (env, tool))
         return 1
     dest = os.path.join(bindir, tool)
     fh.write("\n$ install %s -> %s\n" % (target, dest))
@@ -331,6 +350,17 @@ def build_mw2norm(env: str, fh) -> int:
         if rc != 0:
             return rc
     return 0
+
+
+def _uncompiled_crates(env: str, prefix: Optional[str]) -> List[str]:
+    """The vendored tools missing from *env*'s ``bin/``, when *env* is the one they compile into."""
+    if env != NORM_ENV or not prefix or not os.path.isdir(os.path.join(prefix, "bin")):
+        return []
+    return [
+        tool
+        for tool, _source in VENDORED_RUST
+        if not os.path.isfile(os.path.join(prefix, "bin", tool))
+    ]
 
 
 def _create_one(
@@ -485,6 +515,25 @@ def main(argv: List[str]) -> int:
             # Print the prefix: `conda_env_exists` searches every conda installation on the
             # machine, so the existing env may belong to a different conda.
             where = env_prefix(env)
+            uncompiled = _uncompiled_crates(env, where)
+            if uncompiled:
+                # The env was created and the compile failed (or predates a crate): a plain
+                # re-run used to skip it as existing, so the compile was never retried.
+                print(
+                    "%s exists but %s %s not compiled into it; compiling."
+                    % (env, " and ".join(uncompiled), "is" if len(uncompiled) == 1 else "are")
+                )
+                if runner.dry_run:
+                    print("[dry-run] cargo build --release --offline (%s)" % ", ".join(uncompiled))
+                    continue
+                log_dir = args.log_dir or tempfile.mkdtemp(prefix="metawrap2-install-env-")
+                os.makedirs(log_dir, exist_ok=True)
+                log = os.path.join(log_dir, "install-env-%s-compile.log" % module)
+                with open(log, "w") as fh:
+                    if build_mw2norm(env, fh) != 0:
+                        print("  FAILED  compiling into %s   -> %s" % (env, log))
+                        rc = 1
+                continue
             print(
                 "%s already exists at %s; skipping (use --force to recreate)."
                 % (env, where or "a location conda did not report")

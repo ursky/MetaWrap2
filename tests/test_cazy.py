@@ -156,3 +156,42 @@ def test_a_completely_empty_overview_is_not_read_as_a_genome_without_cazymes(tmp
     overview.write_text("")
     with pytest.raises(KeyError):
         cazy.parse_overview(str(overview), "genome")
+
+
+def test_two_methods_naming_different_families_are_not_confident(tmp_path):
+    """`confident` and `methods_agreeing` count agreement on a family, not methods with any call.
+
+    dbCAN's `#ofTools` is 2 for a gene where DIAMOND says GH5 and the HMMs say GT2. 2.1.11 read
+    that as two agreeing methods and marked the gene confident with no agreed family.
+    """
+    columns = list(cazy.OVERVIEW_COLUMNS.values())
+    rows = [
+        {"gene": "split", "diamond": "GH5", "hmm": "GT2(1-200)", "tools": "2"},
+        {"gene": "agreed", "diamond": "GH5", "hmm": "GH5(1-200)", "sub": "GH5_e3", "tools": "3"},
+    ]
+    overview = tmp_path / "overview.tsv"
+    lines = ["\t".join(columns)]
+    for row in rows:
+        lines.append("\t".join(row.get(key, cazy.EMPTY) for key in cazy.OVERVIEW_COLUMNS))
+    overview.write_text("\n".join(lines) + "\n")
+    calls = {call.gene: call for call in cazy.parse_overview(str(overview), "g")}
+
+    split = cazy.cazyme_row(calls["split"])
+    assert (split["methods_agreeing"], split["dbcan_tools"], split["confident"]) == ("1", "2", "no")
+    assert split["cazy_families_agreed"] == ""
+    agreed = cazy.cazyme_row(calls["agreed"])
+    assert (agreed["methods_agreeing"], agreed["dbcan_tools"], agreed["confident"]) == (
+        "3",
+        "3",
+        "yes",
+    )
+    summary = {s.cazy_class: s for s in cazy.summarise_classes(list(calls.values()), "g")}
+    assert summary["GH"].confident_genes == 1
+    assert summary["GT"].confident_genes == 0
+
+
+def test_methods_agreeing_matches_tools_on_the_real_fixtures():
+    """On real dbCAN output with no disagreeing row, the new count gives the 2.1.11 numbers."""
+    for path in (OVERVIEW, MULTIDOMAIN):
+        for call in cazy.parse_overview(path, "g"):
+            assert call.is_confident == (call.tools >= cazy.MIN_TOOLS)

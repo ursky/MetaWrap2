@@ -532,6 +532,49 @@ fn pass2_sample(
     Ok(kept)
 }
 
+// ─── output ────────────────────────────────────────────────────────────────────────────────
+
+/// One output file, plain or gzip. `finish` reports every error of the final write, which a drop
+/// does not: flate2's `GzEncoder` writes its last block and trailer on drop and ignores a failure.
+enum Out<W: Write> {
+    Gz(BufWriter<GzEncoder<W>>),
+    Plain(BufWriter<W>),
+}
+
+impl<W: Write> Write for Out<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self {
+            Out::Gz(w) => w.write(buf),
+            Out::Plain(w) => w.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Out::Gz(w) => w.flush(),
+            Out::Plain(w) => w.flush(),
+        }
+    }
+}
+
+impl<W: Write> Out<W> {
+    /// Flush the buffer, write the gzip trailer and flush the file; the file is returned.
+    fn finish(self) -> io::Result<W> {
+        match self {
+            Out::Gz(w) => {
+                let mut inner = w.into_inner().map_err(|e| e.into_error())?.finish()?;
+                inner.flush()?;
+                Ok(inner)
+            }
+            Out::Plain(w) => {
+                let mut inner = w.into_inner().map_err(|e| e.into_error())?;
+                inner.flush()?;
+                Ok(inner)
+            }
+        }
+    }
+}
+
 // ─── main ──────────────────────────────────────────────────────────────────────────────────
 
 fn main() {
@@ -635,18 +678,15 @@ fn main() {
     // is dominated by gzip, so this is where a future version should parallelise with a
     // block-gzip writer. Measured first, optimised second.
     let t_p2 = Instant::now();
-    let mk = |p: &PathBuf, level: u32| -> Box<dyn Write> {
+    let mk = |p: &PathBuf, level: u32| -> Out<File> {
         let f = File::create(p).unwrap_or_else(|e| {
             eprintln!("mw2norm: cannot write {p:?}: {e}");
             std::process::exit(1);
         });
         if p.to_string_lossy().ends_with(".gz") {
-            Box::new(BufWriter::with_capacity(
-                1 << 22,
-                GzEncoder::new(f, Compression::new(level)),
-            ))
+            Out::Gz(BufWriter::with_capacity(1 << 22, GzEncoder::new(f, Compression::new(level))))
         } else {
-            Box::new(BufWriter::with_capacity(1 << 22, f))
+            Out::Plain(BufWriter::with_capacity(1 << 22, f))
         }
     };
     let mut o1 = mk(&args.out1, args.level);
@@ -668,10 +708,14 @@ fn main() {
             }
         }
     }
-    o1.flush().expect("flush R1");
-    o2.flush().expect("flush R2");
-    drop(o1);
-    drop(o2);
+    // finish(), not flush() and drop: the gzip trailer is written when the encoder finishes, and
+    // dropping it discards a failed write (ENOSPC, quota), which left a truncated file and exit 0.
+    for (o, p) in [(o1, &args.out1), (o2, &args.out2)] {
+        if let Err(e) = o.finish() {
+            eprintln!("mw2norm: cannot finish writing {p:?}: {e}");
+            std::process::exit(1);
+        }
+    }
     let p2_secs = t_p2.elapsed().as_secs_f64();
     let wall = t0.elapsed().as_secs_f64();
     let frac = if total_pairs > 0 { kept_pairs as f64 / total_pairs as f64 } else { 0.0 };
@@ -729,5 +773,62 @@ fn main() {
             eprintln!("mw2norm: cannot write stats {p:?}: {e}");
             std::process::exit(1);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use flate2::read::GzDecoder;
+    use std::io::Read;
+
+    /// Accepts `room` bytes, then fails every write like a full disk.
+    struct Full {
+        room: usize,
+        data: Vec<u8>,
+    }
+
+    impl Write for Full {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if self.data.len() + buf.len() > self.room {
+                return Err(io::Error::new(io::ErrorKind::Other, "no space left on device"));
+            }
+            self.data.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn gz(room: usize) -> Out<Full> {
+        let sink = Full { room, data: vec![] };
+        Out::Gz(BufWriter::with_capacity(1 << 10, GzEncoder::new(sink, Compression::new(1))))
+    }
+
+    #[test]
+    fn finish_writes_a_complete_gzip_stream() {
+        let mut o = gz(usize::MAX);
+        o.write_all(b"@r\nACGT\n+\nIIII\n").unwrap();
+        let sink = o.finish().unwrap();
+        let mut text = String::new();
+        GzDecoder::new(&sink.data[..]).read_to_string(&mut text).unwrap();
+        assert_eq!(text, "@r\nACGT\n+\nIIII\n");
+    }
+
+    #[test]
+    fn finish_reports_a_failed_trailer_write() {
+        // the records fit, the final block and trailer do not
+        let mut o = gz(12);
+        o.write_all(b"@r\nACGT\n+\nIIII\n").unwrap();
+        assert!(o.finish().is_err());
+    }
+
+    #[test]
+    fn finish_reports_a_failed_plain_write() {
+        let mut o = Out::Plain(BufWriter::with_capacity(1 << 10, Full { room: 4, data: vec![] }));
+        o.write_all(b"@r\nACGT\n").unwrap();
+        assert!(o.finish().is_err());
     }
 }

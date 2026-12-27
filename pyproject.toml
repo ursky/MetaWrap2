@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "metawrap2"
-version = "2.1.12"
+version = "2.1.13"
 description = "MetaWrap2: a benchmarked pipeline for genome-resolved metagenomics, from reads to MAGs and their functions"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -37,11 +37,10 @@ classifiers = [
 # breaking unit, so the bound is the next minor.
 #
 # Versions tested (the .venv this suite runs in): numpy 2.5.4, pandas 3.0.6, matplotlib 3.11.2,
-# seaborn 0.13.2, scipy 1.18.1, biopython 1.88, tqdm 4.70.1, pyrodigal 3.7.1, pyhmmer 0.12.3.
+# seaborn 0.13.2, scipy 1.18.1, tqdm 4.70.1, pyrodigal 3.7.1, pyhmmer 0.12.3.
 # To raise a bound, run the suite against the new major first, then change it here and update
 # this list.
 dependencies = [
-    "biopython>=1.79,<2",
     "tomli>=2.0,<3; python_version < '3.11'",
     # The bundled helper scripts (plot_binning_results, plot_reassembly, make_heatmap,
     # blobology/makeblobplot) run in the host interpreter, so their plotting/table stack
@@ -137,6 +136,9 @@ where = ["src"]
     "envs/locks/*.lock",
     "envs/README.md",
     "data/**/*",
+    # Third-party code bundled in the package carries its license with it.
+    "scripts/blobology/LICENSE.blobology",
+    "scripts/blobology/README.blobology.md",
     # mw2depth has no dependencies, so it needs no vendor tree and no dotted paths.
     "mw2depth/Cargo.toml",
     "mw2depth/Cargo.lock",
@@ -155,9 +157,6 @@ where = ["src"]
 [tool.ruff]
 line-length = 100
 target-version = "py310"
-# Vendored third-party code is kept close to upstream so it can be re-synced, so it is not
-# linted.
-extend-exclude = ["src/metawrap2/vendor"]
 
 [tool.ruff.lint]
 # MetaWrap2 uses printf-style formatting and typing.List/Optional throughout. Ruff's
@@ -182,15 +181,11 @@ ignore = [
 [tool.black]
 line-length = 100
 target-version = ["py310"]
-# Vendored code is kept close to upstream so it can be re-synced; reformatting it would make
-# diffs against upstream unreadable.
-extend-exclude = "src/metawrap2/vendor"
 
 [tool.isort]
 profile = "black"          # so isort and black agree about import formatting
 line_length = 100
 known_first_party = ["metawrap2"]
-extend_skip_glob = ["src/metawrap2/vendor/*"]
 
 [tool.mypy]
 # No fixed python_version: mypy checks the code against the interpreter it runs under, and parses
@@ -202,10 +197,9 @@ extend_skip_glob = ["src/metawrap2/vendor/*"]
 # that version's own dependencies installed; dev/check_release.sh runs the same two locally.
 # Running only on the floor stopped catching typing regressions that appear on 3.11 and later.
 files = ["src/metawrap2"]
-exclude = "src/metawrap2/vendor"
 # Settings for a codebase with untyped scientific dependencies: annotations are checked where
-# they exist and required on new code, and third-party libraries without stubs (biopython,
-# matplotlib, seaborn) need not be silenced one import at a time.
+# they exist and required on new code, and third-party libraries without stubs (matplotlib,
+# seaborn) need not be silenced one import at a time.
 ignore_missing_imports = true
 check_untyped_defs = true
 warn_redundant_casts = true

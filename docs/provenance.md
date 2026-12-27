@@ -8,7 +8,7 @@ MetaWrap2 writes a record of each run to its output directory and appends it to 
 |---|---|
 | `run_config.json` | full run record: module, version, all resolved parameters (incl. defaults), config file, conda env, databases, platform, timing, inputs, exact commands, tool versions used, and the complete lineage |
 | `run_environment.json` | what the run used, written before any tool runs: the environment's full conda package list, the MetaWrap2 git commit, and each database's content fingerprint |
-| `run_commands.txt` | the exact commands run, in order; the first line is the top-level `metawrap2 <module>` reproducer |
+| `run_commands.txt` | the exact commands run, in order; the first line after the two comment lines is the top-level `cd <dir> && metawrap2 <module> ...` reproducer |
 | `provenance.txt` | readable history of every MetaWrap2 step that led to this output, with each step's CPU time, wall time and peak memory |
 | `metawrap2.log` | one timestamped log of MetaWrap2's own messages and every line of every tool (rotates at 256 MB) |
 | `run.stdout` / `run.stderr` | raw tool output (streamed live to the screen and captured here) |
@@ -89,7 +89,10 @@ running instead of submitting it twice. See [Running on Slurm](usage.md#running-
 
 ## Reproducing a run
 
-- Re-run the top line of `run_commands.txt`.
+- Re-run the first line after the comments in `run_commands.txt`. It starts with `cd` to the
+  directory the command was run from, because the command keeps the relative paths it was given.
+  `run_config.json` holds the same command as `command_line` and the directory as
+  `working_directory`.
 - Rebuild the environment from its committed lockfile:
   `conda create -n metawrap2-bins --file src/metawrap2/envs/locks/bins.linux-64.lock`
   (or `metawrap2 install-env bins --from-lock`).

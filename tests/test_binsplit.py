@@ -54,6 +54,25 @@ def test_split_bins_are_also_offered_as_one_flat_bin_set(tmp_path):
     assert ">c2" in (flat / "bin_001.sample_1.fasta").read_text()
 
 
+def test_concoct_unbinned_catch_all_is_not_split_into_per_sample_bins(tmp_path):
+    """CONCOCT's unbinned.fasta holds the contigs no cluster claimed; it is not a bin.
+
+    Splitting it gave every sample an `unbinned.<sample>` piece that CheckM and the refiner then
+    scored as a genome.
+    """
+    bins = tmp_path / "concoct_bins"
+    bins.mkdir()
+    (bins / "bin_001.fasta").write_text(">A~c1\nACGTACGTAC\n>B~c2\nTTTTTTTTTT\n")
+    (bins / "unbinned.fasta").write_text(">A~c7\nGGGGGGGGGG\n>B~c8\nCCCCCCCCCC\n")
+    nested = tmp_path / "concoct_bins_split"
+    report = binsplit.split_bin_set(str(bins), str(nested))
+    assert report.bins_in == 1
+    assert report.pieces_out == 2
+    flat = tmp_path / "concoct_split_bins"
+    binsplit.flatten_split_bins(str(nested), str(flat))
+    assert sorted(p.name for p in flat.iterdir()) == ["bin_001.A.fasta", "bin_001.B.fasta"]
+
+
 def test_binsplit_takes_a_required_value_so_it_cannot_eat_the_read_files():
     """`--binsplit` requires a value, so it does not consume a following read file (as it did
     with nargs="?")."""

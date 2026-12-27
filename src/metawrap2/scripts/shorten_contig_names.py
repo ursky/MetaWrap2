@@ -13,13 +13,13 @@ from __future__ import annotations
 import sys
 from typing import Iterator, List
 
-from ..io.seqio import smart_open
+from ..io.stream import stream_file
 
 
 def shorten_lines(path: str) -> Iterator[str]:
     """Yield output lines (no trailing newline) with contig headers shortened as needed."""
     shorten = False
-    with smart_open(path, "rt") as fh:
+    with stream_file(path) as fh:
         for line in fh:
             if line[:1] != ">":
                 yield line.rstrip()

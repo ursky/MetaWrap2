@@ -34,7 +34,6 @@ from ..command import THREAD_LIMITS, ToolError, capture_in_env
 from ..config import MODULE_ENVS, load_settings
 from ..constants import BIN_EXTENSION, FASTA_EXTENSIONS, STATS_SUFFIX, UNBINNED_NAME, bin_filename
 from ..io.seqio import contig_id, is_binnable, iter_fasta
-from ..progress import bar
 from ..scorecache import scorer_name
 from ..utils import short_tmpdir
 from ._common import (
@@ -54,6 +53,7 @@ from ._common import (
     error,
     fill_command,
     finish_run,
+    item_progress,
     listdir,
     make_checkpoint,
     memory_arg,
@@ -581,7 +581,8 @@ def _parse_args(argv: List[str]) -> argparse.Namespace:
         help="minimum alignment identity for a read to count toward a contig's depth. 90 "
         "measured better than jgi's 97: 88 bins against 74, higher purity, and 47 clean "
         "high-quality MAGs against 35 (on strain-rich data 97 removes signal). "
-        "Pass 97 to reproduce a jgi depth table, or 0 for no filter",
+        "Pass 97 for jgi's floor (identity here counts soft-clipped bases in the read length, "
+        "so the table is close to jgi's but not the same), or 0 for no filter",
     )
     p.add_argument("--single-end", action="store_true", help="reads are single-end (*.fastq)")
     p.add_argument("--interleaved", action="store_true", help="reads are interleaved paired-end")
@@ -617,7 +618,7 @@ def _split_concoct_bins(clustering_csv: str, assembly: str, out_dir: str) -> Non
     ensure_dir(out_dir)
     handles: Dict[str, IO[str]] = {}
     try:
-        for header, seq in bar(iter_fasta(assembly), desc="splitting CONCOCT bins", unit=" contig"):
+        for header, seq in iter_fasta(assembly, desc="binning: splitting CONCOCT bins"):
             contig = header.split()[0]
             contig_cluster = contig_bin.get(contig)
             # CONCOCT numbers clusters from 0; bins are numbered from 1, as for other binners.
@@ -653,6 +654,7 @@ def _align_reads(args, env, work, assembly_copy) -> None:
         # Without this the sort keeps samtools' own 768 MB per thread, which eight sort threads
         # turn into about 6 GB whatever this run was given. `coverage` has always passed it.
         memory_gb=args.memory,
+        desc="binning: aligning reads",
     )
 
 
@@ -892,9 +894,9 @@ def _assembly_contigs(path: str) -> List[str]:
 
     Avoids :func:`iter_fasta`, which loads each sequence into memory.
     """
-    from ..io.seqio import smart_open
+    from ..io.stream import stream_file
 
-    with smart_open(path, "rt") as fh:
+    with stream_file(path, desc="binning: reading contig names") as fh:
         return [contig_id(line[1:].rstrip("\n")) for line in fh if line.startswith(">")]
 
 
@@ -928,7 +930,10 @@ def check_bam_references(bams: Sequence[str], assembly: str, env: Optional[str])
     match (as happened with `coverage --keep-bams` and a label). Reads one BAM header before any
     alignment or env probe.
     """
-    contigs = {contig_id(header) for header, _sequence in iter_fasta(assembly)}
+    contigs = {
+        contig_id(header)
+        for header, _sequence in iter_fasta(assembly, desc="binning: reading the assembly")
+    }
     if not contigs:
         raise ValueError("%s has no contigs to compare the BAMs against" % assembly)
     first = min(bams)
@@ -1356,7 +1361,8 @@ def _semibin2_has_must_link_contig(assembly: str) -> bool:
     must-link pairs. Assemblies without qualifying contigs cannot
     be trained in self-supervised mode.
     """
-    return any(len(seq) >= SEMIBIN2_MUST_LINK_LEN for _, seq in iter_fasta(assembly))
+    # Quiet: any() stops at the first long contig, usually within the first records.
+    return any(len(seq) >= SEMIBIN2_MUST_LINK_LEN for _, seq in iter_fasta(assembly, quiet=True))
 
 
 def _semibin2_multi_bins(out: str, separator: str = _binsplit.SEPARATOR) -> str:
@@ -1615,7 +1621,7 @@ def _comebin_assembly(args, work: str, assembly_copy: str) -> str:
         return filtered
     kept = 0
     with open(filtered, "w") as out:
-        for header, seq in iter_fasta(assembly_copy):
+        for header, seq in iter_fasta(assembly_copy, desc="binning: filtering for COMEBin"):
             if len(seq) >= args.min_len:
                 out.write(">%s\n%s\n" % (header, seq))
                 kept += 1
@@ -2027,7 +2033,7 @@ def _scan_assembly(path: str, min_len: int, separator: str = "") -> Tuple[int, D
     The sample is the label before *separator* in a ``--binsplit`` catalogue, and ``""``
     otherwise. Sequence lines are measured without being joined.
     """
-    from ..io.seqio import smart_open
+    from ..io.stream import stream_file
 
     total = 0
     lengths: Dict[str, list] = {}
@@ -2038,7 +2044,7 @@ def _scan_assembly(path: str, min_len: int, separator: str = "") -> Tuple[int, D
         if current >= min_len:
             lengths.setdefault(label, []).append(current)
 
-    with smart_open(path, "rt") as fh:
+    with stream_file(path, desc="binning: measuring the assembly") as fh:
         for line in fh:
             if line.startswith(">"):
                 close()
@@ -2186,7 +2192,7 @@ def copy_assembly(assembly: str, destination: str) -> Tuple[int, int]:
     """
     empty = uninformative = 0
     with open(destination, "w") as out:
-        for header, seq in iter_fasta(assembly):
+        for header, seq in iter_fasta(assembly, desc="binning: copying the assembly"):
             if not seq:
                 empty += 1
                 continue
@@ -2364,9 +2370,21 @@ def _apply_preset(args) -> None:
         )
 
 
+def _imply_single_end(args: argparse.Namespace) -> None:
+    """Treat long reads as one file per sample, as if ``--single-end`` had been given.
+
+    A long-read run is always one file per sample, but the read collection still looked for
+    ``_1``/``_2`` pairs unless ``--single-end`` was passed, so ``--long-read-type ont reads.fastq``
+    stopped with "No paired read files found".
+    """
+    if args.long_read_type and not (args.single_end or args.interleaved):
+        args.single_end = True
+
+
 def main(argv: List[str]) -> int:
     args = _parse_args(argv)
     _apply_preset(args)
+    _imply_single_end(args)
 
     # --depth replaces the alignment stage, so reads are not needed. A binner that reads BAMs is an
     # error without --bams; reads given with a table are ignored.
@@ -2583,17 +2601,25 @@ def main(argv: List[str]) -> int:
                 scorer_name(args.checkm2, args.full_tree),
                 env=(checkm2_env or checkm1_env) if args.checkm2 else checkm1_env,
             )
-            for binner_dir in BIN_DIRS:
-                path = os.path.join(args.output, binner_dir)
-                if _count_bins(path):
-                    scorer_kwargs = {
-                        "threads": args.threads,
-                        "mem_gb": args.memory,
-                        "env": checkm1_env,
-                        "reduced_tree": not args.full_tree,
-                        "checkm2": args.checkm2,
-                        "checkm2_env": checkm2_env,
-                    }
+            # One scorer call per bin set, taking time in proportion to its bins, so progress is
+            # counted in bins. A single set has no ETA to give and shows nothing.
+            scored = {d: _count_bins(os.path.join(args.output, d)) for d in BIN_DIRS}
+            scored = {d: n for d, n in scored.items() if n}
+            scorer_kwargs = {
+                "threads": args.threads,
+                "mem_gb": args.memory,
+                "env": checkm1_env,
+                "reduced_tree": not args.full_tree,
+                "checkm2": args.checkm2,
+                "checkm2_env": checkm2_env,
+            }
+            with item_progress(
+                "binning: %s on bin sets" % ("CheckM2" if args.checkm2 else "CheckM"),
+                sum(scored.values()) if len(scored) > 1 else 1,
+                unit=" bin",
+            ) as scoring:
+                for binner_dir, n_bins in scored.items():
+                    path = os.path.join(args.output, binner_dir)
                     if shared_scores is None:
                         _checkm.run_checkm(path, **scorer_kwargs)
                     else:
@@ -2605,6 +2631,7 @@ def main(argv: List[str]) -> int:
                             say=comm,
                             **scorer_kwargs,
                         )
+                    scoring.done(n_bins)
 
         announcement("BINNING PIPELINE SUCCESSFULLY FINISHED!!!")
     finally:

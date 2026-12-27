@@ -699,3 +699,90 @@ def test_bins_with_the_same_contig_names_but_different_sequences_get_different_k
     d = tmp_path / "d.fasta"
     d.write_text(">1\nACGTACGT\n>2\nTTTT\n")
     assert checkm.bin_identity(str(c)) == checkm.bin_identity(str(d))
+
+
+# --- the per-run cache is kept per scorer configuration (review C1) ---------------------------
+
+
+def test_the_per_run_cache_is_not_reused_under_another_configuration(tmp_path, monkeypatch):
+    """It was keyed by scorer name alone: a rerun with another --checkm2-ttable, CheckM2 version
+    or database took the old scores, with or without --no-score-cache."""
+    scored = _fake_checkm(monkeypatch, [])
+    bins = _bins(tmp_path / "bins", {"bin_1": {"c1": BIG["c1"]}})
+    path = str(tmp_path / "checkm_scores.checkm2.json")
+    both = dict(CONFIG, ttable="both")
+    checkm.run_checkm_cached(
+        bins, cache=checkm.BinScoreCache(path, configuration=both), threads=1, mem_gb=8, env=None
+    )
+    assert scored == ["bin_1"]
+
+    same = checkm.BinScoreCache(path, configuration=both)
+    assert len(same.rows) == 1 and not same.discarded
+    for changed in (
+        dict(both, ttable="4"),
+        dict(both, tool="checkm2=1.1.1=x"),
+        dict(both, database="e"),
+    ):
+        other = checkm.BinScoreCache(path, configuration=changed)
+        assert other.rows == {} and "not reused" in other.discarded
+    checkm.run_checkm_cached(
+        bins,
+        cache=checkm.BinScoreCache(path, configuration=dict(both, ttable="4")),
+        threads=1,
+        mem_gb=8,
+        env=None,
+    )
+    assert scored == ["bin_1", "bin_1"], "scored again under the new translation table"
+
+
+def test_a_per_run_cache_from_before_configurations_were_saved(tmp_path):
+    """A file of rows only is reused by callers that pass no configuration, and not otherwise."""
+    path = tmp_path / "checkm_scores.checkm2.json"
+    path.write_text(json.dumps({"k": ["bin_1", "55.0", "3.0", "0.5", "checkm2", "1", "2"]}))
+    assert checkm.BinScoreCache(str(path)).rows == {
+        "k": ["bin_1", "55.0", "3.0", "0.5", "checkm2", "1", "2"]
+    }
+    assert checkm.BinScoreCache(str(path), configuration=CONFIG).rows == {}
+
+
+def test_reduced_tree_fallback_scores_are_not_saved_for_a_later_run(tmp_path, monkeypatch):
+    """They serve this run, but a later full-tree run of the same output scores the bins itself."""
+    _fake_checkm(monkeypatch, [])
+    bins = _bins(tmp_path / "a", {"bin_1": {"c1": BIG["c1"]}, "bin_2": {"c2": BIG["c2"]}})
+    monkeypatch.setattr(checkm, "_REDUCED_FALLBACK", {os.path.abspath(bins)})
+    path = str(tmp_path / "checkm_scores.checkm1.json")
+    config = dict(CONFIG, scorer="checkm1")
+    cache = checkm.BinScoreCache(path, configuration=config)
+    checkm.run_checkm_cached(bins, cache=cache, threads=1, mem_gb=8, env=None)
+    assert len(cache.rows) == 2, "this run still reuses them"
+    assert checkm.BinScoreCache(path, configuration=config).rows == {}
+
+
+def test_a_refinement_rerun_with_another_ttable_scores_again(tmp_path, monkeypatch, shared_config):
+    """End to end, with the shared cache off as under --no-score-cache."""
+    calls = []
+
+    def counting(bins_dir, **kwargs):
+        calls.extend(n for n in os.listdir(bins_dir) if n.endswith(BIN_EXTENSION))
+        return golden._fake_run_checkm(bins_dir, **kwargs)
+
+    monkeypatch.setattr(checkm, "run_checkm", counting)
+    root = tmp_path / "run"
+    root.mkdir()
+    dirs = golden._write_bin_sets(root, "AB")
+    out = root / "refined"
+    argv = ["-o", str(out), "-t", "1", "-m", "8", "-x", "10", "--skip-gunc", "--no-score-cache"]
+    argv += ["-A", dirs["A"], "-B", dirs["B"]]
+    assert bin_refinement.main(argv) == 0
+    first = len(calls)
+    assert first
+    _runner.configure(force=True)
+    try:
+        del calls[:]
+        assert bin_refinement.main(argv + ["--checkm2-ttable", "4"]) == 0
+        assert len(calls) == first, "every candidate is scored under table 4"
+        del calls[:]
+        assert bin_refinement.main(argv + ["--checkm2-ttable", "4"]) == 0
+        assert calls == [], "the same configuration still reuses this output's scores"
+    finally:
+        _runner.configure(force=False)

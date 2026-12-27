@@ -694,7 +694,10 @@ def main(argv: List[str]) -> int:
         )
 
         th = _grouping.Thresholds(t_low=args.t_low, t_pool=args.t_pool)
-        distance = _grouping.distance_matrix(_grouping.read_pairwise(pairwise), matrix.samples)
+        try:
+            distance = _grouping.distance_matrix(_grouping.read_pairwise(pairwise), matrix.samples)
+        except ValueError as exc:
+            error("%s: %s" % (pairwise, exc))
         given = _grouping.groups_from_labels(given_labels, matrix.samples) if given_labels else None
         try:
             partition = choose_groups(

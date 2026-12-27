@@ -823,7 +823,11 @@ def load_settings(explicit: Optional[str] = None, strict: bool = True) -> Settin
     if not path:
         return Settings()
     with open(path, "rb") as fh:
-        data = _toml.load(fh)
+        try:
+            data = _toml.load(fh)
+        except _toml.TOMLDecodeError as exc:
+            # A traceback otherwise: the CLI reports a ConfigError, not a parse error.
+            raise ConfigError("%s is not valid TOML: %s" % (path, exc)) from exc
     problems, notes = check_config(data, path)
     for note in notes:
         # Notes are printed once and do not fail the load.

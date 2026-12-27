@@ -16,6 +16,8 @@ import sys
 from itertools import pairwise
 from typing import IO, Dict, Optional, Tuple
 
+from ..io.stream import stream_file
+
 #: Label for rows with no lineage, so they are a wedge rather than missing weight.
 UNCLASSIFIED = "unclassified"
 
@@ -56,7 +58,7 @@ def _parse_row(line: str) -> Optional[Tuple[str, int | float]]:
 def to_krona(kraken2_file: str, out: IO) -> None:
     """Summarize *kraken2_file* into KRONA text rows written to *out*."""
     data: Dict[str, int | float] = {}
-    with open(kraken2_file) as fh:
+    with stream_file(kraken2_file) as fh:
         for line in fh:
             parsed = _parse_row(line)
             if parsed is None:

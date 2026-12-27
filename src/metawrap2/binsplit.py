@@ -23,6 +23,7 @@ from collections import defaultdict
 from dataclasses import dataclass
 from typing import Dict, Iterable, List, Sequence, Tuple
 
+from .constants import is_unbinned_name
 from .io.seqio import contig_id, iter_fasta
 
 #: The separator ``coverage`` writes between a sample label and a contig name. Defined once so a
@@ -142,13 +143,17 @@ def write_split_bins(
 
 
 def bin_files(bins_dir: str, extensions: Sequence[str] = (".fa", ".fasta", ".fna")) -> List[str]:
-    """Bin fastas in *bins_dir*, sorted, so a split is reproducible."""
+    """Bin fastas in *bins_dir*, sorted, so a split is reproducible.
+
+    CONCOCT's ``unbinned.fasta`` catch-all is left out: it is not a bin, and splitting it would
+    hand every sample an ``unbinned.<sample>`` piece that downstream tools take for a genome.
+    """
     if not os.path.isdir(bins_dir):
         return []
     return sorted(
         os.path.join(bins_dir, name)
         for name in os.listdir(bins_dir)
-        if name.endswith(tuple(extensions))
+        if name.endswith(tuple(extensions)) and not is_unbinned_name(name)
     )
 
 

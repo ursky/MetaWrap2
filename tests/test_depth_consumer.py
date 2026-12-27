@@ -330,3 +330,22 @@ def test_an_unusable_override_is_reported_rather_than_run_slowly(monkeypatch, tm
         assert depth.fast_consumer(None) is None
     finally:
         depth.fast_consumer.cache_clear()
+
+
+def test_the_pandas_path_keeps_contigs_named_like_missing_values(tmp_path, monkeypatch):
+    """A contig called NA, nan, null or None keeps its depth on the pandas path.
+
+    pandas read those names as NaN by default, so the contig dropped out of the index and was
+    written with depth 0 in every sample, while mw2depth measured it.
+    """
+    names = [("NA", 100), ("nan", 100), ("null", 100), ("None", 100)]
+    script = tmp_path / "fake_samtools_na.py"
+    script.write_text(FAKE_SAMTOOLS.replace(repr(CONTIGS), repr(names)))
+    monkeypatch.setattr(depth, "_samtools", lambda env: [sys.executable, str(script)])
+    table = _table(tmp_path / "slow.txt", ["s1.bam"], None, monkeypatch)
+    rows = {line.split("\t")[0]: line.split("\t") for line in table.splitlines()[1:]}
+    assert sorted(rows) == ["NA", "None", "nan", "null"]
+    for name, cells in rows.items():
+        assert float(cells[3]) > 0, name
+    _samples, frame = depth.read_depth_table(str(tmp_path / "slow.txt"))
+    assert sorted(frame.iloc[:, 0]) == ["NA", "None", "nan", "null"]

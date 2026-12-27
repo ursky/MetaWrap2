@@ -9,7 +9,7 @@ abundance in that sample.
 
 ``abundance(k,s)`` has to be proportional to the number of cells of genome *k*. Coverage-based
 abundances (CoverM ``relative_abundance``, ``trimmed_mean``, mean depth, salmon's per-bin
-coverage) already are, and must not be divided by genome size. Two kinds of number scale with
+median contig TPM) already are, and must not be divided by genome size. Two kinds of number scale with
 cells times genome length and are divided by it once: read counts (raw counts, salmon
 ``NumReads``) and a fraction of the sample's sequence (sylph ``Sequence_abundance``, what
 ``quant_bins`` writes by default). Left undivided, a 6 Mb genome counts three times as much as a 2
@@ -84,7 +84,7 @@ class AbundanceKind(Enum):
     not divide at all and over-estimates them.
     """
 
-    #: CoverM relative_abundance / trimmed_mean, salmon's per-bin coverage, mean depth.
+    #: CoverM relative_abundance / trimmed_mean, salmon's per-bin median contig TPM, mean depth.
     COVERAGE = "coverage"
     #: Raw mapped-read counts, salmon NumReads.
     READ_COUNT = "read_count"

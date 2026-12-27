@@ -103,13 +103,26 @@ def unassessed(verdicts: Dict[str, Verdict]) -> List[str]:
     return sorted(name for name, verdict in verdicts.items() if verdict.passed is None)
 
 
+def _reports(out_dir: str) -> List[str]:
+    """Every GUNC maxCSS table under *out_dir*. The database name is in the middle of the name."""
+    return [
+        os.path.join(base, name)
+        for base, _dirs, names in os.walk(out_dir)
+        for name in names
+        if name.startswith(REPORT_PREFIX) and name.endswith(REPORT_SUFFIX)
+    ]
+
+
 def find_report(out_dir: str) -> Optional[str]:
-    """GUNC's maxCSS table under *out_dir*, or None if it is not there."""
-    for base, _dirs, names in os.walk(out_dir):
-        for name in sorted(names):
-            if name.startswith(REPORT_PREFIX) and name.endswith(REPORT_SUFFIX):
-                return os.path.join(base, name)
-    return None
+    """GUNC's maxCSS table under *out_dir*, or None if it is not there.
+
+    The newest one if there are several, as after a rerun with another GUNC database: the first in
+    name order (``GUNC.gtdb_95...`` before ``GUNC.progenomes_2.1...``) could be the earlier run's.
+    """
+    found = _reports(out_dir)
+    if not found:
+        return None
+    return max(sorted(found), key=os.path.getmtime)
 
 
 def passed_value(raw: object) -> Optional[bool]:
@@ -193,6 +206,10 @@ def run_gunc(
     out = out_dir or (bins_dir + ".gunc")
     if not runner.dry_run:
         os.makedirs(out, exist_ok=True)  # gunc does not create its own --out_dir
+        # A report left by an earlier run (another database names its file differently) would
+        # otherwise be read back as this run's verdicts for bins that only share its bin names.
+        for stale in _reports(out):
+            os.remove(stale)
     run(
         fill_command(
             GUNC_RUN,

@@ -69,11 +69,12 @@ a pair and writes a pair back.
 Metagenomic assembly with MEGAHIT (default) or metaSPAdes, plus QC.
 
 A re-run over an existing output directory resumes MEGAHIT from its own checkpoints only when that
-directory can be resumed: `opts.txt` and a non-empty `checkpoints.txt` present, and every
-checkpointed k with its `intermediate_contigs/k*.contigs.fa` on disk. An attempt killed between a
-checkpoint and its contigs leaves a directory MEGAHIT's continue mode exits on rather than repairs,
-so where that is the state and no finished assembly is there, MetaWrap2 says so in the log and
-clears its own MEGAHIT directory to start the assembly over.
+directory can be resumed: `options.json` and `checkpoints.txt` present, a step past the read
+library logged as done, and the temporary directory named in `options.json` still holding
+`reads.lib.bin`. MetaWrap2 removes its scratch when a run stops on an error or a signal, so in
+practice a run killed outright (SIGKILL, a lost node) is the one that resumes. Otherwise, or when an
+earlier `--continue` attempt logged no new checkpoint, or under `--force`, MetaWrap2 says so in the
+log and clears its own MEGAHIT directory to start the assembly over.
 
 - `--metaspades` - on three CAMI2 GI samples co-assembled, a 38% longer N50 (12.9 kb vs 9.3 kb) for
   3.2x the CPU-hours, 9.7x the peak memory (140 GB vs 15 GB) and 14% fewer bases assembled. Use it
@@ -349,7 +350,8 @@ exit code. The message names the cause: no candidate carried a score, or every c
 chosen-set limits removed everything, in which case it prints `--min-bin-length` and the
 contamination ceiling that applied. This applies to the refiner only: `--consolidator
 strict-refiner`, `--consolidator dastool` and `--mw1-refinement` gate on `-c` and `-x`, so an empty
-set under them means nothing met the thresholds and they write an empty final bin set.
+set under them means nothing met the thresholds: they write an empty final bin set, warn, and
+exit 0, so one sample with no genome at the request does not stop a study.
 
 **`-x` is honoured.** It sets a ceiling on the chosen set, where it cannot remove a genome that is
 already represented, and the post-consolidation cleanup applies the same ceiling, so the two cannot
@@ -715,7 +717,9 @@ The sketches and the pairwise table are reused either way, which is the expensiv
 The ceiling counts even when it is not typed. With no `-m` it comes from the machine's own memory,
 so a cohort resumed on a different machine re-chooses its groups, because the ceiling really did
 change. On one machine it is stable, the budget being derived from total memory rather than free
-memory.
+memory. Under `run` and `cohort` with `-j N` the ceiling is one assembly's share of the budget
+(`-m` divided by N), because the assemblies then run N at a time on that share each; a resume with
+another `-j` therefore chooses the groups again.
 
 A resume handed a different cohort of the same size is refused by name rather than written out under
 the first cohort's sample names.
@@ -954,7 +958,9 @@ metawrap2 dereplicate -b sampleA/metawrap_70_10_bins -b sampleB/... -o catalogue
 
 Outputs: `dereplicated_genomes/` (one representative per cluster, symlinked; `--copy` to copy) and
 `clusters.tsv` (one row per input bin with its cluster, source folder, representative, quality
-score, size and `ani_to_representative`, empty for members added by chaining).
+score, size, `ani_to_representative`, empty for members added by chaining, and the bin's `path`,
+which `pangenome` reads so the order of its `-b` folders does not matter). A rerun into the same
+`-o` replaces the genomes in `dereplicated_genomes/`.
 
 - `--ani` (default 95) - the species threshold large MAG catalogues use; `--ani 99` separates
   strains.
@@ -979,7 +985,7 @@ position cannot tell a per-bin property from a sample.
 | `--quantifier` | value | a zero means |
 |---|---|---|
 | `sylph` (default) | k-mer sequence abundance, % | not detected above `--min-ani` |
-| `salmon` | length-weighted median contig coverage, no ceiling | |
+| `salmon` | length-weighted median of contig TPM, normalised within each sample over all contigs | |
 | `coverm` | relative abundance, % of sample (row sums to at most 100) | mapped, but under `--min-covered-fraction` covered |
 | `depth` | length-weighted mean depth per bin from `--depth TABLE` | |
 
@@ -1041,7 +1047,9 @@ bins, 8% of genes are partial in a 92-contig bin against 50-54% in bins of ~900 
 - `--pfam` - Pfam domains at each family's gathering threshold. On one CAMI2 bin KEGG placed 1,620 of
   3,891 genes (41.6%) and Pfam 3,185 (81.9%), 1,578 with no KEGG ortholog; the run prints this
   increment. Output is per domain; `pfam_architectures.tsv` gives each gene's ordered domains
-  (`SusD-like_3 + SusD_RagB` was most common, 41 genes). Rows carry the versioned accession and the
+  (`SusD-like_3 + SusD_RagB` was most common, 41 genes). Overlapping hits from families of one Pfam
+  clan are all kept, so one region can be listed under two families; pfam_scan.pl and InterProScan
+  keep only the best of them. Rows carry the versioned accession and the
   bare family, which joins across releases. See the
   [2.1.2 release notes](https://github.com/ursky/MetaWrap2/blob/main/releases/2.1.2.md#86-pfam-protein-domains).
 - `--eggnog` - eggNOG-mapper: GO terms, EC numbers and COG categories, transferred from the
@@ -1051,8 +1059,10 @@ bins, 8% of genes are partial in a 92-contig bin against 50-54% in bins of ~900 
   are written. Needs `metawrap2 install-db eggnog` (48 GB) and its own env (eggNOG-mapper does not
   run on Python 3.12 or later).
 - `--cazy` - CAZyme families with dbCAN. Each row records how many of dbCAN's three methods agreed
-  (on two CAMI2 bins, 415 CAZyme genes, 274 with at least two, dbCAN's own threshold). The per-class
-  summary lists CBM apart from the catalytic classes. Needs `metawrap2 install-db dbcan` (7.4 GB,
+  on one family (on two CAMI2 bins, 415 CAZyme genes, 274 with at least two, dbCAN's own threshold),
+  and `confident` needs two. `dbcan_tools` keeps dbCAN's `#ofTools`, the number of methods with any
+  call, which counts two methods that name different families. The per-class summary lists CBM apart
+  from the catalytic classes. Needs `metawrap2 install-db dbcan` (7.4 GB,
   a pinned release).
 
 InterProScan is not wrapped (about 50 GB of data and a four-year-old bioconda build); Pfam-A (399 MB)
@@ -1110,7 +1120,7 @@ whose output was absent and what was looked for (included even when empty). Geno
 input are listed with a count. The PDF uses matplotlib's `PdfPages`, so it needs no HTML toolchain or
 network access.
 
-With several bin sets, a taxonomy or abundance row joins a bin only when its key is qualified by the bin set (`sample__bin_001`), its module's `run_config.json` names that bin set's folder, or no other bin set uses the name; other cells are blank and the footer names them. A study that ran `reassemble_bins` is reported from `reassembled_bins.stats.tsv`.
+With several bin sets, a taxonomy or abundance row joins a bin only when its key is qualified by the bin set (`sample__bin_001`), its module's `run_config.json` names that bin set's folder, or no other bin set uses the name; other cells are blank and the footer names them. A study that ran `reassemble_bins` is reported from `reassembled_bins.stats.tsv`. Otherwise a `metawrap2 run` study is reported from `passing_<c>_<x>_bins`, the bins meeting `-c`/`-x` that the later steps read, and not from the refined set it was copied from. The abundance page names the unit of the quantifier its `run_config.json` records.
 
 ### quantify_function
 

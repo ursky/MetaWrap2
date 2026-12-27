@@ -217,7 +217,8 @@ def _inputs(args) -> List[Tuple[str, str]]:
 
 def _contig_lengths(path: str) -> Dict[str, int]:
     """Contig lengths by contig id, used for distance to contig end."""
-    return {contig_id(header): len(seq) for header, seq in iter_fasta(path)}
+    desc = "amr: contig lengths of %s" % os.path.basename(path)
+    return {contig_id(header): len(seq) for header, seq in iter_fasta(path, desc=desc)}
 
 
 def _database(args, settings) -> str:

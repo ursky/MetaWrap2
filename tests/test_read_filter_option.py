@@ -378,3 +378,87 @@ def test_every_other_step_still_reads_the_raw_reads(tmp_path, coassemble):
             read_steps.add(step.module)
     # The rule is only worth asserting if the plan has steps that align reads after the assembly.
     assert {"coverage", "quant_bins"} & read_steps or "binning" in read_steps
+
+
+# --- --resume with other filter settings ------------------------------------------------------
+
+
+def _assembly_runs(tmp_path, monkeypatch, reads):
+    """A runner for `assembly` with mw2norm, MEGAHIT and QUAST faked; it returns the commands."""
+    r1, r2 = reads
+    out = str(tmp_path / "asm")
+
+    def fake_filter(cmd, **kwargs):
+        argv = shlex.split(cmd)
+        for flag in ("--out-1", "--out-2"):
+            with gzip.open(argv[argv.index(flag) + 1], "wt") as fh:
+                fh.write("@a\nACGT\n+\nIIII\n")
+        with open(argv[argv.index("--stats") + 1], "w") as fh:
+            fh.write('{"pairs_in": 10, "pairs_kept": 4}')
+        calls.append(cmd)
+        return 0
+
+    def fake_run(cmd, env=None, tool=None, **kwargs):
+        argv = shlex.split(cmd) if isinstance(cmd, str) else list(cmd)
+        target = argv[argv.index("-o") + 1]
+        os.makedirs(target, exist_ok=True)
+        if tool == "megahit":
+            with open(os.path.join(target, "final.contigs.fa"), "w") as fh:
+                fh.write(MEGAHIT_CONTIG)
+        elif tool == "quast":
+            with open(os.path.join(target, "report.html"), "w") as fh:
+                fh.write("<html></html>\n")
+        calls.append(cmd)
+        return 0
+
+    calls = []
+    monkeypatch.setenv("METAWRAP2_HISTORY", str(tmp_path / "history.jsonl"))
+    monkeypatch.setattr(readfilter, "run", fake_filter)
+    monkeypatch.setattr(
+        readfilter.shutil,
+        "which",
+        lambda name: "/usr/local/bin/mw2norm" if name == readfilter.TOOL else None,
+    )
+    monkeypatch.setattr(assembly, "run", fake_run)
+    monkeypatch.setattr(assembly, "env_for", lambda module, settings: None)
+
+    def assemble(*extra, resume=False):
+        del calls[:]
+        command.runner.configure(resume=resume)
+        argv = ["-1", r1, "-2", r2, "-o", out, "-t", "2", "-m", "8", *extra]
+        assert assembly.main(argv) == 0
+        return [cmd.split()[0] for cmd in calls]
+
+    return assemble
+
+
+def test_a_resume_with_another_filter_target_assembles_again(tmp_path, reads, monkeypatch):
+    assemble = _assembly_runs(tmp_path, monkeypatch, reads)
+    assemble("--filter-reads", "--filter-target", "20")
+    tools = assemble("--filter-reads", "--filter-target", "10", resume=True)
+    assert "megahit" in tools and "quast" in tools
+
+
+def test_a_resume_that_adds_or_drops_the_filter_assembles_again(tmp_path, reads, monkeypatch):
+    assemble = _assembly_runs(tmp_path, monkeypatch, reads)
+    assemble()
+    assert "megahit" in assemble("--filter-reads", resume=True)
+    assert "megahit" in assemble(resume=True)
+
+
+def test_a_resume_with_the_same_settings_keeps_the_assembly(tmp_path, reads, monkeypatch):
+    assemble = _assembly_runs(tmp_path, monkeypatch, reads)
+    assemble("--filter-reads")
+    assert assemble("--filter-reads", resume=True) == []
+
+
+def test_a_finished_megahit_directory_is_cleared_before_assembling_other_reads(
+    tmp_path, reads, monkeypatch
+):
+    """Left in place, it would send MEGAHIT into continue mode and return the old contigs."""
+    assemble = _assembly_runs(tmp_path, monkeypatch, reads)
+    assemble("--filter-reads")
+    stale = tmp_path / "asm" / "megahit" / "options.json"
+    stale.write_text("{}")
+    assemble("--filter-reads", "--filter-k", "25", resume=True)
+    assert not stale.exists()

@@ -14,7 +14,8 @@ import re
 import resource
 import shutil
 import sys
-from typing import Any, Dict, List, Optional, Sequence
+from contextlib import contextmanager
+from typing import Any, Dict, Iterable, Iterator, List, Optional, Sequence
 
 from .. import __version__
 from .. import aligners as _aligners
@@ -25,6 +26,7 @@ from .. import interrupt as _interrupt
 from .. import limits as _limits
 from .. import logging as _log
 from .. import outputs as _outputs
+from .. import progress as _progress
 from .. import runlock as _runlock
 from .. import scratch as _scratch
 from .. import usage as _usage
@@ -105,6 +107,8 @@ __all__ = [
     "fs_move",
     "fs_remove",
     "fs_replace_dir",
+    "input_bytes",
+    "item_progress",
     "listdir",
     "make_checkpoint",
     "memory_arg",
@@ -129,6 +133,61 @@ __all__ = [
     "validate_inputs",
     "warning",
 ]
+
+
+def input_bytes(paths: Iterable[str]) -> int:
+    """Summed size on disk of *paths*, 0 for any that cannot be read.
+
+    The weight of one sample in a per-sample loop over an aligner or profiler, whose time grows
+    with the reads it is given. A count of samples gives a poor ETA when sample sizes differ.
+    """
+    total = 0
+    for path in paths:
+        try:
+            total += os.path.getsize(path)
+        except (OSError, TypeError):
+            pass
+    return total
+
+
+class ItemProgress:
+    """A progress counter over items of known weight, from :func:`item_progress`.
+
+    ``done(weight)`` after an item; ``skip(weight)`` for one found already done (``--resume``),
+    which takes it out of the total instead of counting it, so it does not shorten the ETA.
+    """
+
+    def __init__(self, handle: Any, total: float) -> None:
+        self._handle = handle
+        self.total = total
+
+    @property
+    def active(self) -> bool:
+        return bool(self._handle.active)
+
+    def done(self, weight: float = 1) -> None:
+        self._handle.update(weight)
+
+    def skip(self, weight: float = 1) -> None:
+        self.total = max(0, self.total - weight)
+        self._handle.set_total(self.total or None)
+
+
+@contextmanager
+def item_progress(
+    desc: str,
+    total: float,
+    *,
+    unit: str = " item",
+    unit_scale: bool = False,
+) -> Iterator[ItemProgress]:
+    """A counter for a loop over an external tool, one call per sample, genome or bin set.
+
+    *total* is the summed weight: a count of items, or their bytes (``unit="B"``,
+    ``unit_scale=True``, with :func:`input_bytes`). Silent under another bar, as every counter is.
+    """
+    with _progress.counter(desc, total=total, unit=unit, unit_scale=unit_scale) as handle:
+        yield ItemProgress(handle, total)
 
 
 def _require_env_manager(env: str) -> None:
@@ -1457,6 +1516,7 @@ def align_read_sets(
     interleaved: bool = False,
     long_read_type: Optional[str] = None,
     memory_gb: Optional[int] = None,
+    desc: str = "aligning reads",
 ) -> List[str]:
     """Map each read set in *reads* to *reference*, leaving one sorted BAM per sample in *out_dir*.
 
@@ -1465,6 +1525,9 @@ def align_read_sets(
 
     A finished BAM is kept, so an interrupted pass resumes at the sample it stopped on; the one it
     stopped on is re-aligned (see :func:`bam_is_complete`). ``--force`` re-aligns every sample.
+
+    Progress (*desc*) is counted in bytes of the read files, so the ETA allows for samples of
+    different sizes; samples already aligned are left out of it.
     """
     spec = _aligners.ALIGNERS[aligner]
     if long_read_type:
@@ -1520,41 +1583,47 @@ def align_read_sets(
     )
 
     bams = []
-    for entry in sets:
-        sample = entry[0]
-        bam = os.path.join(out_dir, sample + ".bam")
-        bams.append(bam)
-        if not dry_run() and not force() and bam_is_complete(bam):
-            comm("skipping aligning %s reads; %s is already there and complete" % (sample, bam))
-            continue
-        if not dry_run() and os.path.isfile(bam) and not force():
-            comm(
-                "re-aligning %s: %s is there but its sort did not finish, so it may be truncated"
-                % (sample, bam)
+    weights = [input_bytes(entry[1:]) for entry in sets]
+    with item_progress(desc, sum(weights), unit="B", unit_scale=True) as count:
+        for entry, weight in zip(sets, weights):
+            sample = entry[0]
+            bam = os.path.join(out_dir, sample + ".bam")
+            bams.append(bam)
+            if not dry_run() and not force() and bam_is_complete(bam):
+                comm("skipping aligning %s reads; %s is already there and complete" % (sample, bam))
+                count.skip(weight)
+                continue
+            if not dry_run() and os.path.isfile(bam) and not force():
+                comm(
+                    "re-aligning %s: %s is there but its sort did not finish, so it may be "
+                    "truncated" % (sample, bam)
+                )
+            comm("Aligning and sorting %s reads back to assembly" % sample)
+            if single_end:
+                align = fill_command(spec["single"], threads=threads, index=index, reads=entry[1])
+            elif interleaved:
+                align = fill_command(
+                    spec["interleaved"], threads=threads, index=index, reads=entry[1]
+                )
+            else:
+                _s, r1, r2 = entry
+                align = fill_command(spec["paired"], threads=threads, index=index, r1=r1, r2=r2)
+            script = fill_command(
+                ALIGN_SORT,
+                align=Raw(align),
+                tmp=tmp,
+                threads=sort_threads,
+                bam=bam,
+                sort_mem=sort_memory_per_thread(memory_gb, sort_threads),
             )
-        comm("Aligning and sorting %s reads back to assembly" % sample)
-        if single_end:
-            align = fill_command(spec["single"], threads=threads, index=index, reads=entry[1])
-        elif interleaved:
-            align = fill_command(spec["interleaved"], threads=threads, index=index, reads=entry[1])
-        else:
-            _s, r1, r2 = entry
-            align = fill_command(spec["paired"], threads=threads, index=index, r1=r1, r2=r2)
-        script = fill_command(
-            ALIGN_SORT,
-            align=Raw(align),
-            tmp=tmp,
-            threads=sort_threads,
-            bam=bam,
-            sort_mem=sort_memory_per_thread(memory_gb, sort_threads),
-        )
-        run(
-            ["bash", "-c", script],
-            env=env,
-            tool="%s | samtools sort" % aligner,
-        )
-        if not dry_run():
-            # Written only now, so a later pass can tell this BAM from one a stopped sort left.
-            with open(bam + BAM_MARKER, "w") as fh:
-                fh.write("done\n")
+            run(
+                ["bash", "-c", script],
+                env=env,
+                tool="%s | samtools sort" % aligner,
+            )
+            if not dry_run():
+                # Written only now, so a later pass can tell this BAM from one a stopped sort left.
+                with open(bam + BAM_MARKER, "w") as fh:
+                    fh.write("done\n")
+            count.done(weight)
     return bams

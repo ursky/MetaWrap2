@@ -93,3 +93,93 @@ def test_the_catalogue_keeps_one_genome_per_cluster(tmp_path, monkeypatch):
     assert rows[0].split("\t") == list(dereplicate.CLUSTER_COLUMNS)
     # Header plus one row per input bin, kept or not.
     assert len(rows) == 4
+
+
+def _skani_writer(pairs, calls=None):
+    """A fake `run` that writes skani's table with the given (ref path, query path) pairs."""
+
+    def fake_run(cmd, **kwargs):
+        if calls is not None:
+            calls.append(cmd)
+        target = cmd.split("-o ")[1].split()[0]
+        with open(target, "w") as fh:
+            fh.write(
+                "Ref_file\tQuery_file\tANI\tAlign_fraction_ref\tAlign_fraction_query\t"
+                "Ref_name\tQuery_name\n"
+            )
+            fh.writelines(
+                "%s\t%s\t96.0\t100.0\t100.0\tc1\tc1\n" % (ref, query) for ref, query in pairs
+            )
+        return 0
+
+    return fake_run
+
+
+def test_a_rerun_with_fewer_clusters_leaves_only_the_new_representatives(tmp_path, monkeypatch):
+    """A rerun into the same -o replaces the catalogue instead of adding to it.
+
+    In 2.1.11 a rerun at a lower --ani kept the earlier run's representatives beside the new ones,
+    so dereplicated_genomes/ held more genomes than clusters.tsv described.
+    """
+    a = _bins(tmp_path, "sampleA_bins", {"bin_001": 4000, "bin_002": 400})
+    out = str(tmp_path / "out")
+    config = tmp_path / "mw2.toml"
+    config.write_text("[settings]\nuse_conda_envs = false\n")
+    pair = [(os.path.join(a, "bin_001.fasta"), os.path.join(a, "bin_002.fasta"))]
+    monkeypatch.setattr(dereplicate, "run", _skani_writer(pair))
+    base = ["-b", a, "-o", out, "-t", "2", "--config", str(config)]
+    catalogue = os.path.join(out, dereplicate.CATALOGUE_DIR)
+
+    assert dereplicate.main(base + ["--ani", "99"]) == 0
+    assert len(os.listdir(catalogue)) == 2
+    from metawrap2 import command
+
+    command.set_force(True)
+    try:
+        assert dereplicate.main(base + ["--ani", "95"]) == 0
+    finally:
+        command.set_force(False)
+    assert sorted(os.listdir(catalogue)) == ["sampleA_bins__bin_001.fasta"]
+
+
+def test_resume_reruns_skani_when_its_options_change(tmp_path, monkeypatch):
+    """skani's table depends on --min-aligned-fraction and --preset, so a resume with new values
+    runs it again; an unchanged resume reuses it."""
+    from metawrap2 import command
+
+    a = _bins(tmp_path, "sampleA_bins", {"bin_001": 4000, "bin_002": 400})
+    out = str(tmp_path / "out")
+    config = tmp_path / "mw2.toml"
+    config.write_text("[settings]\nuse_conda_envs = false\n")
+    calls = []
+    monkeypatch.setattr(dereplicate, "run", _skani_writer([], calls))
+    base = ["-b", a, "-o", out, "-t", "2", "--config", str(config)]
+
+    assert dereplicate.main(base) == 0
+    command.set_resume(True)
+    try:
+        assert dereplicate.main(base) == 0
+        assert len(calls) == 1
+        assert dereplicate.main(base + ["--min-aligned-fraction", "50"]) == 0
+    finally:
+        command.set_resume(False)
+    assert len(calls) == 2
+    assert "--min-af 50" in calls[-1]
+
+
+def test_clusters_tsv_records_each_genome_path(tmp_path, monkeypatch):
+    a = _bins(tmp_path, "s1/bins", {"bin_001": 4000})
+    b = _bins(tmp_path, "s2/bins", {"bin_001": 4000})
+    out = str(tmp_path / "out")
+    config = tmp_path / "mw2.toml"
+    config.write_text("[settings]\nuse_conda_envs = false\n")
+    monkeypatch.setattr(dereplicate, "run", _skani_writer([]))
+    assert dereplicate.main(["-b", a, "-b", b, "-o", out, "--config", str(config)]) == 0
+    import csv
+
+    with open(os.path.join(out, dereplicate.CLUSTERS_TABLE)) as fh:
+        rows = {row["genome"]: row["path"] for row in csv.DictReader(fh, delimiter="\t")}
+    assert rows == {
+        "bins__bin_001": os.path.join(a, "bin_001.fasta"),
+        "bins__bin_001_2": os.path.join(b, "bin_001.fasta"),
+    }

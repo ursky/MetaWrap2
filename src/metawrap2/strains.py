@@ -315,6 +315,26 @@ def _label_key(name: str) -> str:
     return base
 
 
+def compare_labels(samples: Sequence[Tuple[str, str]]) -> Dict[str, str]:
+    """inStrain's name for each sample -> the pipeline's sample name, from (sample, BAM) pairs.
+
+    `compare` names a sample after its BAM, so ``gut1=/x/gut1.markdup.bam`` comes back as
+    ``gut1.markdup``. Raises ValueError when two BAMs reduce to the same name (``s1/aln.bam`` and
+    ``s2/aln.bam``), since their comparisons could not be told apart.
+    """
+    out: Dict[str, str] = {}
+    for sample, bam in samples:
+        key = _label_key(bam)
+        if key in out and out[key] != sample:
+            raise ValueError(
+                "samples %s and %s both have a BAM named %s, and inStrain compare names samples "
+                "after their BAM file; rename or link one of them"
+                % (out[key], sample, os.path.basename(bam))
+            )
+        out[key] = sample
+    return out
+
+
 def relabel(
     comparisons: Sequence[GenomeComparison], labels: Mapping[str, str]
 ) -> List[GenomeComparison]:

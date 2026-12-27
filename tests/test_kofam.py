@@ -158,3 +158,17 @@ HMM          A        C        D        E        F        G        H        I   
           0.57544  1.78073  1.31293  1.75577  0.18968        *        *
 //
 """
+
+
+def test_a_genome_with_no_called_genes_yields_no_hits(tmp_path):
+    """An empty .faa gives no hits instead of pyhmmer's ValueError.
+
+    In 2.1.11 one gene-less bin raised "Could not determine format of file" and stopped
+    `annotate --kofam` after the other genomes were searched, leaving kos.tsv partial.
+    """
+    hmm = tmp_path / "K00001.hmm"
+    hmm.write_text(_MINIMAL_HMM % "K00001")
+    for content in ("", "\n"):
+        faa = tmp_path / "empty.faa"
+        faa.write_text(content)
+        assert list(kofam.search(str(faa), [str(hmm)])) == []

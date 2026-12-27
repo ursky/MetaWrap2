@@ -7,6 +7,7 @@ and the numbers on drawn pages match their source files.
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import shutil
@@ -548,3 +549,22 @@ def test_the_footer_says_which_bin_sets_an_input_could_not_be_joined_to(tmp_path
     assert "not joined to the bin set named" in footer
     assert "taxonomy for sample_6, sample_7" in footer
     assert "dereplicated genome names" in footer
+
+
+def test_the_abundance_footer_names_the_quantifier_that_ran(tmp_path, pages):
+    """The unit is the recorded quantifier's, and CoverM is one of them.
+
+    The footer named salmon, the depth route and sylph only, so a CoverM table had no unit.
+    """
+    root = _run(tmp_path, "QUANT")
+    R.build_report([root], str(tmp_path / "r.pdf"))
+    unknown = _page(pages, "Abundance across 2 sample(s)")[2]
+    for quantifier in ("sylph", "salmon", "coverm", "depth"):
+        assert quantifier in unknown, unknown
+
+    pages.clear()
+    with open(os.path.join(root, "QUANT", "run_config.json"), "w") as fh:
+        json.dump({"module": "quant_bins", "parameters": {"quantifier": "coverm"}}, fh)
+    R.build_report([root], str(tmp_path / "r2.pdf"))
+    footer = _page(pages, "Abundance across 2 sample(s)")[2]
+    assert "relative abundance, % of sample (--quantifier coverm" in footer, footer

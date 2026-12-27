@@ -5,9 +5,9 @@ Every module writes three files into its ``-o`` output directory, alongside the 
 * ``run_config.json`` - the full, machine-readable run record: module, MetaWrap2 version,
   resolved parameters (options and defaults), config file, conda env, databases, platform,
   start/end/duration, inputs, the exact commands run, and the complete ``lineage``.
-* ``run_commands.txt`` - the exact commands that were run, in order. The first line is the
-  top-level ``metawrap2 <module> ...`` invocation (re-running it reproduces the output 1:1);
-  the remaining lines are the individual tool commands that invocation expanded to.
+* ``run_commands.txt`` - the exact commands that were run, in order. After two comment lines
+  comes the top-level ``cd <dir> && metawrap2 <module> ...`` invocation (re-running it reproduces
+  the output 1:1); the remaining lines are the individual tool commands it expanded to.
 * ``provenance.txt`` - a human-readable history of every MetaWrap2 step that led to this
   output. When an input is itself a MetaWrap2 output directory, that input's lineage is
   merged in, so provenance propagates across successive runs (and across multiple MetaWrap2
@@ -28,7 +28,7 @@ import sys
 import time
 import uuid
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from . import dbcheck as _dbcheck
 from .config import Settings as _Settings
@@ -138,6 +138,37 @@ def source_revision() -> Dict[str, str]:
     return revision
 
 
+def invoked_command(argv: Optional[Sequence[str]] = None) -> List[str]:
+    """The command line that started this process, as a user can type it again.
+
+    Under ``python -m metawrap2.cli``, which ``metawrap2 run`` uses for every step, Python sets
+    ``sys.argv[0]`` to the path of ``cli.py``. That file cannot be run on its own (it is not
+    executable and its imports are relative), so a script path is recorded as ``metawrap2``.
+    """
+    words = list(sys.argv if argv is None else argv)
+    if words and words[0].endswith(".py"):
+        words[0] = "metawrap2"
+    return words
+
+
+def _working_directory() -> str:
+    try:
+        return os.getcwd()
+    except OSError:
+        return ""
+
+
+def reproducer(command_line: Sequence[str], working_directory: str) -> str:
+    """One shell line that re-runs *command_line*, from *working_directory* when known.
+
+    The command keeps the relative paths it was given, so it is only right from that directory.
+    """
+    command = shlex.join(command_line)
+    if not working_directory:
+        return command
+    return "cd %s && %s" % (shlex.quote(working_directory), command)
+
+
 @dataclass
 class RunRecorder:
     """Collects everything about one module run and writes the provenance files."""
@@ -149,7 +180,9 @@ class RunRecorder:
     conda_env: Optional[str]
     databases: Dict[str, str]
     inputs: List[str]
-    command_line: List[str] = field(default_factory=lambda: list(sys.argv))
+    command_line: List[str] = field(default_factory=invoked_command)
+    #: Where the command was run, since its relative paths are only meaningful from there.
+    working_directory: str = field(default_factory=_working_directory)
     platform: str = field(default_factory=platform.platform)
     run_id: str = field(
         default_factory=lambda: time.strftime("%Y%m%dT%H%M%S-") + uuid.uuid4().hex[:8]
@@ -214,6 +247,7 @@ class RunRecorder:
             "finished": _now(),
             "duration_seconds": round(time.time() - self._t0, 1),
             "command_line": self.command_line,
+            "working_directory": self.working_directory,
             "commands": list(self.commands),
             "inputs": list(self.inputs),
             "usage": dict(self.usage),
@@ -248,6 +282,7 @@ class RunRecorder:
             "metawrap2_version": self.version,
             "module": self.module,
             "command_line": self.command_line,
+            "working_directory": self.working_directory,
             "started": self.started,
             "finished": _now(),
             "duration_seconds": round(time.time() - self._t0, 1),
@@ -278,7 +313,7 @@ class RunRecorder:
                 "# MetaWrap2 %s - module: %s - run: %s\n" % (self.version, self.module, self.run_id)
             )
             fh.write("# Re-running the top-level command below reproduces this output:\n")
-            fh.write(shlex.join(self.command_line) + "\n\n")
+            fh.write(reproducer(self.command_line, self.working_directory) + "\n\n")
             fh.write("# Individual commands executed (in order):\n")
             fh.writelines(cmd + "\n" for cmd in self.commands)
 
@@ -453,7 +488,10 @@ def _write_provenance(path: str, lineage: List[Dict[str, Any]]) -> None:
         lines.append("[%d] %s   (run %s)" % (i, step.get("module", "?"), step.get("run_id", "?")))
         lines.append("    started:  %s" % step.get("started", "?"))
         lines.append("    finished: %s" % step.get("finished", "?"))
-        lines.append("    command:  %s" % shlex.join(step.get("command_line", [])))
+        lines.append(
+            "    command:  %s"
+            % reproducer(step.get("command_line", []), step.get("working_directory", ""))
+        )
         cost = describe_cost(step.get("usage") or {})
         if cost:
             lines.append("    cost:     %s" % cost)

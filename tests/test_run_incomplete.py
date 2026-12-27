@@ -48,40 +48,62 @@ def test_a_finished_run_leaves_no_marker(tmp_path, fake_checkm):
     assert os.path.isdir(os.path.join(out, "metawrap_50_10_bins"))
 
 
+def _short_of_the_request(bins_dir, **kwargs):
+    """Score every bin at 60% complete, below a -c 90 request."""
+    path = helpers._fake_run_checkm(bins_dir, **kwargs)
+    with open(path) as fh:
+        rows = [r for r in fh.read().split("\n") if r]
+    with open(path, "w") as fh:
+        for i, row in enumerate(rows):
+            cells = row.split("\t")
+            if i and len(cells) > 2:
+                cells[1] = "60.0"
+            fh.write("\t".join(cells) + "\n")
+    return path
+
+
+def test_a_gated_run_that_meets_nothing_finishes_with_an_empty_set(
+    tmp_path, fake_checkm, monkeypatch, capsys
+):
+    # -c and -x are a gate under --consolidator strict-refiner, so nothing meeting them is an
+    # answer: the final set is written empty and the run succeeds, so that one sample with no
+    # genome at the request does not stop a study.
+    monkeypatch.setattr(helpers.bin_refinement._checkm, "run_checkm", _short_of_the_request)
+    monkeypatch.setattr(checkm, "run_checkm", _short_of_the_request)
+    argv, out = _argv(tmp_path, ["-c", "90", "--consolidator", "strict-refiner"])
+    assert cli.main(argv) == 0
+    assert not os.path.exists(os.path.join(out, MARKER))
+    final = os.path.join(out, "metawrap_90_10_bins")
+    assert os.path.isdir(final) and not os.listdir(final)
+    with open(final + ".stats.tsv") as fh:
+        assert len(fh.read().splitlines()) == 1
+    captured = capsys.readouterr()
+    assert "writing an empty final bin set" in " ".join((captured.out + captured.err).split())
+
+
 def test_an_error_leaves_the_step_and_the_reason_and_exits_non_zero(
     tmp_path, fake_checkm, monkeypatch, capsys
 ):
-    # Every bin is scored below the request, so the run stops in its finalize step. The scores are
-    # lowered here rather than the request being raised past 100: since 2.1.11 the thresholds are
-    # inclusive, so `-c 100` is met by a bin at exactly 100.0 and the shared fixture has one. -c
-    # and -x are a gate only under --consolidator strict-refiner, so that is the method this stop
-    # is reached through; the refiner applies no completeness gate and would deliver the bins.
-    def short_of_the_request(bins_dir, **kwargs):
-        path = helpers._fake_run_checkm(bins_dir, **kwargs)
-        with open(path) as fh:
-            rows = [r for r in fh.read().split("\n") if r]
-        with open(path, "w") as fh:
-            for i, row in enumerate(rows):
-                cells = row.split("\t")
-                if i and len(cells) > 2:
-                    cells[1] = "60.0"
-                fh.write("\t".join(cells) + "\n")
-        return path
+    # The finalize re-score fails, so the run stops in its finalize step.
+    real = helpers.bin_refinement._checkm.run_checkm_cached
 
-    monkeypatch.setattr(helpers.bin_refinement._checkm, "run_checkm", short_of_the_request)
-    monkeypatch.setattr(checkm, "run_checkm", short_of_the_request)
+    def fails_on_the_final_set(bins_dir, *args, **kwargs):
+        if os.path.basename(str(bins_dir)) == "binsO":
+            _common.error("CheckM failed on the final set")
+        return real(bins_dir, *args, **kwargs)
 
-    argv, out = _argv(tmp_path, ["-c", "90", "--consolidator", "strict-refiner"])
+    monkeypatch.setattr(helpers.bin_refinement._checkm, "run_checkm_cached", fails_on_the_final_set)
+    argv, out = _argv(tmp_path, ["-c", "50", "--consolidator", "strict-refiner"])
     with pytest.raises(SystemExit) as stopped:
         cli.main(argv)
     assert stopped.value.code == 1
     text = _marker(out)
     assert "metawrap2 bin_refinement stopped before finishing (failed)" in text
     assert "Step: finalize" in text and "Last finished step: consolidate" in text
-    assert "Reason: Consolidation produced no bins" in text
+    assert "Reason: CheckM failed on the final set" in text
     assert "--resume" in text
     err = capsys.readouterr().err
-    assert "metawrap2 bin_refinement: error: Consolidation produced no bins" in err
+    assert "metawrap2 bin_refinement: error: CheckM failed on the final set" in err
 
 
 def test_a_disk_stop_is_reported_and_a_resume_removes_the_marker(

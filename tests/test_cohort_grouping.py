@@ -417,6 +417,21 @@ def test_the_grouping_step_carries_its_memory_ceiling_into_its_resume_key(tmp_pa
     assert tail.count("-m") == 1 and tail[tail.index("-m") + 1] == "16"
 
 
+def test_the_ceiling_is_one_assemblys_share_when_assemblies_run_in_parallel(tmp_path, monkeypatch):
+    """With -j N the assemblies run N at a time on budget/N each, so the groups fit that share."""
+    layout = driver.Layout(str(tmp_path / "study"))
+    labels = {"A": "G00", "B": "G00", "C": "G01"}
+    recorded: list = []
+    monkeypatch.setattr(driver, "run_step", _fake_run_step(recorded, layout, labels))
+    for jobs in (1, 4):
+        study = driver.load_sheet(_sheet(tmp_path))
+        driver.compute_groups(study, layout, 8, 64, None, [], False, jobs=jobs)
+    assert recorded[0][0].argv[2:4] == ["-m", "64"]
+    assert recorded[1][0].argv[2:4] == ["-m", "16"]
+    # grouping itself runs alone, on the whole budget
+    assert recorded[1][2] == 64
+
+
 def test_a_mixed_layout_cohort_is_not_grouped_and_says_why(tmp_path, monkeypatch, capsys):
     """One sketching call covers the cohort, so mixed layouts cannot be grouped."""
     body = SHEET.replace(

@@ -43,8 +43,10 @@ from .. import circular as _circular
 from .. import consolidation as _consolidation
 from .. import gunc as _gunc
 from .. import mimag as _mimag
+from .. import progress
 from .. import recovery as _recovery
 from .. import refinement as _refinement
+from .. import scorecache as _scorecache
 from ..checkpoint import stage_options
 from ..cliformat import bounded_float, make_parser, percent
 from ..config import MODULE_ENVS, load_settings
@@ -104,9 +106,9 @@ CONDA_ENV = MODULE_ENVS["bin_refinement"]
 # ─── COMMANDS (edit flags here) ──────────────────────────────────────────────────────────
 # MetaWrap2's own helpers run in the host interpreter (env=None), not the module's conda env,
 # which holds CheckM and not metawrap2. See metawrap2.pyrun.
-BINNING_REFINER = PY + " -m metawrap2.vendor.binning_refiner -1 {b1} -2 {b2} -o {out}"
-BINNING_REFINER_3 = PY + " -m metawrap2.vendor.binning_refiner -1 {b1} -2 {b2} -3 {b3} -o {out}"
-BINNING_REFINER_N = PY + " -m metawrap2.vendor.binning_refiner {bins} -o {out}"
+BINNING_REFINER = PY + " -m metawrap2.intersect_bins -1 {b1} -2 {b2} -o {out}"
+BINNING_REFINER_3 = PY + " -m metawrap2.intersect_bins -1 {b1} -2 {b2} -3 {b3} -o {out}"
+BINNING_REFINER_N = PY + " -m metawrap2.intersect_bins {bins} -o {out}"
 PLOT_BINNING = PY + " -m metawrap2.scripts.plot_binning_results {comp} {cont} {stats}"
 # --search_engine diamond: DAS_Tool's default, usearch, is not free software and is not in the env.
 DAS_TOOL = (
@@ -977,7 +979,10 @@ def assembly_for_bins(assembly: str, work: str) -> str:
     A copy is written only if something changed (not needed for metaSPAdes or MEGAHIT names with
     no empty records), since assemblies can be gigabytes.
     """
-    renamed = [(contig_id(h).replace("=", "_"), h, seq) for h, seq in iter_fasta(assembly)]
+    renamed = [
+        (contig_id(h).replace("=", "_"), h, seq)
+        for h, seq in iter_fasta(assembly, desc="bin_refinement: reading the assembly")
+    ]
     empty = [new for new, _old, seq in renamed if not seq]
     if not empty and all(new == contig_id(old) for new, old, _seq in renamed):
         return assembly
@@ -1056,7 +1061,7 @@ def _run_dastool(args, env: Optional[str], out: str, labels: Sequence[str]) -> N
         fh.writelines("%s\t%s\n" % row for row in provenance)
     comm("DAS_Tool kept %d bins (score threshold %s)" % (kept, args.dastool_score))
     if kept == 0:
-        error(
+        warning(
             "DAS_Tool kept no bins at --dastool-score %s. Its per-bin scores are in "
             "%s_DASTool_summary.tsv; lower the threshold if the best score there is acceptable."
             % (args.dastool_score, prefix)
@@ -1665,7 +1670,9 @@ def _check_resumed_consolidator(out: str, args, ckpt) -> None:
                 recorded = CONSOLIDATOR_ALIASES.get(recorded, recorded)
         elif ckpt.finished("refine"):
             recorded = MW1_CONSOLIDATOR
-        if recorded and recorded != args.consolidator and args.consolidator != "dastool":
+        # DAS_Tool used to be exempt, from when its runs recorded no method. A refiner run resumed
+        # as dastool then skipped DAS_Tool and delivered the refiner's selection.
+        if recorded and recorded != args.consolidator:
             if recorded == MW1_CONSOLIDATOR:
                 error(
                     "%s was started with MetaWrap1's refinement (the default up to 2.1.5).\n"
@@ -1752,12 +1759,34 @@ def _score_bin_sets(
     The sets are then scored in parallel into the cache, and a final pass writes each set's
     ``.stats.tsv`` from the cache without running CheckM.
     """
+    dirs = [os.path.join(out, name) for name in sets]
+    desc = "bin_refinement: %s on bin sets" % ("CheckM2" if args.checkm2 else "CheckM")
     if jobs <= 1:
-        for name in bar(sets, desc="CheckM on bin sets", unit=" set", total=len(sets)):
-            _run_checkm_set(os.path.join(out, name), args, env, checkm2_env, cache=score_cache)
+        # Counted in the bins each set has to score, not in sets: the sets overlap, so a later
+        # set mostly reuses scores and takes a fraction of the time of the first. The plan reads
+        # every bin, so it is made only when the counter is shown, and against a copy of this
+        # run's scores without the shared cache, so its lookups change no cache or its counts.
+        scoring = progress.start(desc, unit=" bin") if len(sets) > 1 else None
+        try:
+            plan: Dict[str, List[str]] = {}
+            if scoring is not None and scoring.active and not dry_run():
+                estimate = _checkm.BinScoreCache()
+                with score_cache.lock:
+                    estimate.rows = dict(score_cache.rows)
+                plan = _checkm.plan_scoring(dirs, estimate, prefilter=not args.score_everything)
+                scoring.set_total(sum(len(v) for v in plan.values()) or None)
+            for directory in dirs:
+                _run_checkm_set(directory, args, env, checkm2_env, cache=score_cache)
+                if scoring is not None:
+                    scoring.update(len(plan.get(directory, ())))
+        except BaseException:
+            if scoring is not None:
+                scoring.close(complete=False)
+            raise
+        if scoring is not None:
+            scoring.close()
         return
 
-    dirs = [os.path.join(out, name) for name in sets]
     plan = _checkm.plan_scoring(dirs, score_cache, prefilter=not args.score_everything)
     comm(
         "%d bin(s) to score across %d set(s): %s"
@@ -1782,10 +1811,15 @@ def _score_bin_sets(
         _checkm.score_bins(directory, plan[directory], score_cache, **scorer_kwargs)
 
     done = 0
-    with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as pool:
+    to_score = sum(len(v) for v in plan.values())
+    with (
+        progress.counter(desc, total=to_score, unit=" bin") as scoring,
+        concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as pool,
+    ):
         futures = {pool.submit(score, d): d for d in dirs if plan[d]}
         for future in concurrent.futures.as_completed(futures):
             future.result()  # re-raises a failure from that set
+            scoring.update(len(plan[futures[future]]))
             done += 1
             comm(
                 "scored %d of %d bin set(s) (%s)"
@@ -1884,6 +1918,46 @@ def reopen_finished_layout(out: str) -> List[str]:
                 if os.path.isfile(path + suffix):
                     os.remove(path + suffix)
             removed.append(name)
+    return removed
+
+
+def layout_was_interrupted(out: str) -> bool:
+    """Whether finalize's layout began and did not finish: working sets moved, or a final set.
+
+    Only meaningful while finalize is not marked done. Before the layout, no ``bins*`` set
+    directory is in ``work_files`` (``--force`` and :func:`reopen_finished_layout` leave none
+    there; DAS_Tool's ``bins*.dastool.tsv`` tables there are files) and there is no final set.
+    """
+    work = os.path.join(out, "work_files")
+    if any(
+        name.startswith("bins") and os.path.isdir(os.path.join(work, name))
+        for name in listdir(work)
+    ):
+        return True
+    return any(
+        is_refined_bins_dirname(name) and os.path.isdir(os.path.join(out, name))
+        for name in listdir(out)
+    )
+
+
+def remove_input_copies(out: str, folders: Sequence[Tuple[str, str]]) -> List[str]:
+    """Remove the copies of the input sets that finalize writes under their own folder names.
+
+    finalize writes a copy only if there is none, so one left half written by an interrupted run
+    would be kept. An input that is itself in *out* is left alone. Returns the removed names.
+    """
+    removed = []
+    for _label, src in folders:
+        base = os.path.basename(strip_trailing_slash(src))
+        copy = os.path.join(out, base)
+        if os.path.realpath(copy) == os.path.realpath(src):
+            continue
+        if os.path.isdir(copy):
+            shutil.rmtree(copy, ignore_errors=True)
+            removed.append(base)
+        for suffix in (STATS_SUFFIX, CONTIGS_SUFFIX):
+            if os.path.isfile(copy + suffix):
+                os.remove(copy + suffix)
     return removed
 
 
@@ -2085,9 +2159,20 @@ def main(argv: List[str]) -> int:
             if args.run_checkm
             else None
         )
+        # The file is checked against the scorer's version, database and translation table, so a
+        # rerun of this output after any of them changed scores the bins again.
         score_cache = _checkm.BinScoreCache(
-            os.path.join(out, "work_files", SCORE_CACHE % scorer_name(args)), shared=shared_scores
+            os.path.join(out, "work_files", SCORE_CACHE % scorer_name(args)),
+            shared=shared_scores,
+            configuration=_scorecache.run_cache_configuration(
+                settings.databases,
+                scorer_name(args),
+                args.checkm2_ttable if args.checkm2 else None,
+                (checkm2_env or env) if args.checkm2 else env,
+            ),
         )
+        if score_cache.discarded:
+            comm(score_cache.discarded)
         if args.run_checkm:
             _check_resumed_scorer(out, args, ckpt.resume)
         _check_resumed_consolidator(out, args, ckpt)
@@ -2110,6 +2195,21 @@ def main(argv: List[str]) -> int:
             )
             for stage in ("consolidate", "finalize", "gunc"):
                 ckpt.clear(stage)
+        elif (
+            ckpt.resume
+            and not dry_run()
+            and not ckpt.finished("finalize")
+            and layout_was_interrupted(out)
+        ):
+            # finalize moves the working sets into work_files before it writes the final set, the
+            # input copies and the contig tables, and is marked done only after all of them. A run
+            # stopped in between left out/binsO missing, so every later --resume stopped with
+            # "Consolidation produced no bins".
+            removed = reopen_finished_layout(out) + remove_input_copies(out, folders)
+            comm(
+                "laying out the final bins again: an earlier run stopped part way through "
+                "it%s" % (" (removed %s)" % ", ".join(removed) if removed else "")
+            )
 
         comm("Removing special characters from contig names...")
         rewritten = 0
@@ -2369,16 +2469,23 @@ def main(argv: List[str]) -> int:
                                 out,
                             )
                         )
-                    error(
-                        "Consolidation produced no bins: no bin from any bin set met "
-                        "the quality thresholds of >=%s%% completeness and <=%s%% "
-                        "contamination.\n"
+                    # The gated methods take -c/-x as a gate, so nothing meeting them is an
+                    # answer, not a failure: a cohort sample with no genome at 90/5 must not stop
+                    # the study. The final set is written empty and the run succeeds.
+                    warning(
+                        "No bin from any bin set met the quality thresholds of >=%s%% "
+                        "completeness and <=%s%% contamination; writing an empty final bin set.\n"
                         "The per-bin-set scores are in %s/bins*.stats. Check the best "
                         "completeness there, and re-run with a lower -c (or a higher "
                         "-x) if that suits your analysis. If even the best completeness "
                         "is very low, the assembly or coverage is usually too thin to "
                         "recover genomes." % (comp, cont, out)
                     )
+                    final = write_empty_result(out, comp, cont)
+                    comm("0 bins -> %s" % final)
+                    ckpt.done("finalize")
+                    announcement("BIN_REFINEMENT FINISHED WITH NO BINS")
+                    return 0
                 comm("Re-running CheckM on binsO bins")
                 stats = _checkm.run_checkm_cached(
                     binsO,
@@ -2441,7 +2548,9 @@ def main(argv: List[str]) -> int:
                 )
                 ensure_dir(os.path.join(out, "figures"))
                 run(
-                    fill_command(PLOT_BINNING, comp=int(comp), cont=int(cont), stats=stats_files),
+                    fill_command(
+                        PLOT_BINNING, comp="%g" % comp, cont="%g" % cont, stats=stats_files
+                    ),
                     env=None,
                     tool="plot_binning_results",
                     cwd=out,
@@ -2524,8 +2633,8 @@ def main(argv: List[str]) -> int:
                 run(
                     fill_command(
                         PLOT_BINNING,
-                        comp=int(comp),
-                        cont=int(cont),
+                        comp="%g" % comp,
+                        cont="%g" % cont,
                         stats=os.path.join(out, "<bin-set>.stats"),
                     ),
                     env=None,

@@ -7,8 +7,11 @@ Prints the manifest's record of each step's command, inputs, outputs, timing and
     metawrap2 status study/ --step binning --verbose    # one step's inputs, outputs, command
     metawrap2 status study/ --json     # the manifest, for scripting
 
-A step is shown as ``would skip`` only if it passes the same checks ``--resume`` applies:
-completed, outputs intact and inputs unchanged.
+A step is shown as ``would skip`` only if it passes the checks ``--resume`` applies to what the
+manifest holds: completed, outputs intact and inputs unchanged. Its options are not checked,
+since they come from the sample sheet and the command line, which this command does not read: a
+step whose options were edited since it ran is re-run by ``--resume`` although it is shown here as
+``would skip``, and the note says so.
 """
 
 from __future__ import annotations
@@ -91,7 +94,7 @@ def _duration(seconds: Optional[float]) -> str:
 
 def _resume_note(manifest: Manifest, name: str, strict: bool) -> str:
     skip, reason = manifest.can_skip(name, whole_file=strict)
-    return ("would skip: %s" if skip else "would re-run: %s") % reason
+    return ("would skip unless its options changed: %s" if skip else "would re-run: %s") % reason
 
 
 def _print_table(manifest: Manifest, steps: List[Dict[str, Any]], strict: bool) -> None:

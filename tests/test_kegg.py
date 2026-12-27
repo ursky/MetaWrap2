@@ -128,3 +128,29 @@ def test_a_definition_node_is_one_of_the_five_node_types():
     # Anything that is not a node is refused, as _required_sets already did.
     with pytest.raises(TypeError):
         kegg.all_kos("K00844")
+
+
+def test_a_truncated_enumeration_still_requires_every_later_step(monkeypatch):
+    """At MAX_PATHS the routes kept must still carry the steps after the cap.
+
+    Six 10-way OR steps then K99999, with only the first KO of each OR present: 2.1.11 returned
+    the partial product at the cap, so routes lacked K99999 and the module scored pathwise 1.0.
+    """
+    monkeypatch.setattr(kegg, "MAX_PATHS", 1000)
+    steps = [
+        "(" + ",".join("K%05d" % (10 * step + alt + 1) for alt in range(10)) + ")"
+        for step in range(6)
+    ]
+    definition = " ".join(steps + ["K99999"])
+    module = kegg.Module(
+        "M99999", "test", "Pathway modules", definition, kegg.parse_definition(definition)
+    )
+    present = {"K%05d" % (10 * step + 1) for step in range(6)}
+
+    routes = kegg._required_sets(module.tree)
+    assert all("K99999" in route for route in routes)
+
+    score = kegg.score_module(module, present)
+    assert score.paths_truncated
+    assert score.route_size == 7
+    assert score.completeness_pathwise == pytest.approx(6 / 7)

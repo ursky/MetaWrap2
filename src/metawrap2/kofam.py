@@ -371,6 +371,12 @@ def _as_text(value) -> str:
     return value.decode() if isinstance(value, bytes) else str(value)
 
 
+def _has_records(fasta: str) -> bool:
+    """True when *fasta* holds at least one ``>`` header line."""
+    with smart_open(fasta) as handle:
+        return any(line.startswith(">") for line in handle)
+
+
 def search(
     protein_fasta: str,
     hmm_files: Sequence[str],
@@ -387,9 +393,14 @@ def search(
     :attr:`ThresholdPolicy.max_evalue` so the policy sees every hit its cutoffs could accept.
 
     Each hit carries both the full-sequence and best-domain scores; see :class:`ScoreType`.
+
+    A FASTA with no records (a genome with no called genes) yields nothing. pyhmmer cannot detect
+    the format of an empty file and raises ValueError, which stopped the whole annotate run.
     """
     import pyhmmer
 
+    if not _has_records(protein_fasta):
+        return
     alphabet = pyhmmer.easel.Alphabet.amino()
     with pyhmmer.easel.SequenceFile(protein_fasta, digital=True, alphabet=alphabet) as handle:
         # Typed Any because pyhmmer's stubs type hmmsearch's sequence argument invariantly in its

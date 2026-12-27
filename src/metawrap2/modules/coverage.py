@@ -33,6 +33,7 @@ from ..cliformat import make_parser, percent
 from ..command import capture_in_env
 from ..config import MODULE_ENVS, load_settings
 from ..io.seqio import contig_id, is_binnable, iter_fasta
+from ..progress import bar
 from ._common import (
     absolutize_paths,
     align_read_sets,
@@ -51,6 +52,7 @@ from ._common import (
     finish_run,
     fs_move,
     fs_remove,
+    item_progress,
     listdir,
     make_checkpoint,
     memory_arg,
@@ -200,7 +202,9 @@ def _parse_args(argv: List[str]) -> argparse.Namespace:
         help="minimum alignment identity for a read to count toward a contig's depth (default "
         "90). Against jgi's 97, 90 gave 88 bins instead of 74, purer bins, and 47 clean "
         "high-quality MAGs instead of 35; on strain-rich data a high cutoff removes signal "
-        "without separating strains. Pass 97 to reproduce a jgi depth table, or 0 for no filter",
+        "without separating strains. Pass 97 for jgi's floor (identity here counts soft-clipped "
+        "bases in the read length, so the table is close to jgi's but not the same), or 0 for "
+        "no filter",
     )
     p.add_argument("--single-end", action="store_true", help="reads are single-end (*.fastq)")
     p.add_argument("--interleaved", action="store_true", help="reads are interleaved paired-end")
@@ -308,7 +312,9 @@ def write_catalogue(
     with open(out_path, "w") as out:
         for assembly in assemblies:
             count = 0
-            for header, seq in iter_fasta(assembly.path):
+            for header, seq in iter_fasta(
+                assembly.path, desc="coverage: adding %s to the catalogue" % assembly.label
+            ):
                 name = contig_id(header)
                 if separator in name:
                     raise ValueError(
@@ -575,54 +581,62 @@ def split_bams(
     # refuses the region file.
     _index_kept_bams(bams, threads, env)
     references = bam_references(bams[0], env)
-    for assembly in assemblies:
-        label_dir = os.path.join(out_dir, assembly.label)
-        ensure_dir(label_dir)
-        bed = os.path.join(label_dir, "regions.bed")
-        count = write_region_bed(references, assembly.label + separator, bed)
-        if not count:
-            warning(
-                "no contig in the catalogue BAMs is labelled %r; %s gets no per-assembly BAM"
-                % (assembly.label, assembly.label)
+    # One `samtools view` per assembly per BAM, each a pass over one sample's records.
+    with item_progress(
+        "coverage: splitting BAMs by assembly", len(assemblies) * len(bams), unit=" BAM"
+    ) as split:
+        for assembly in assemblies:
+            label_dir = os.path.join(out_dir, assembly.label)
+            ensure_dir(label_dir)
+            bed = os.path.join(label_dir, "regions.bed")
+            count = write_region_bed(references, assembly.label + separator, bed)
+            if not count:
+                warning(
+                    "no contig in the catalogue BAMs is labelled %r; %s gets no per-assembly BAM"
+                    % (assembly.label, assembly.label)
+                )
+                split.skip(len(bams))
+                continue
+            comm(
+                "extracting %d contig(s) of %s from %d BAM(s)" % (count, assembly.label, len(bams))
             )
-            continue
-        comm("extracting %d contig(s) of %s from %d BAM(s)" % (count, assembly.label, len(bams)))
-        produced = []
-        for bam in bams:
-            sample = os.path.splitext(os.path.basename(bam))[0]
-            target = os.path.join(label_dir, sample + ".bam")
-            run(
-                fill_command(
-                    "samtools view -b -M -L {bed} -@ {threads} -o {target} {bam}",
-                    bed=bed,
-                    threads=max(1, threads - 1),
-                    target=target,
-                    bam=bam,
-                ),
-                env=env,
-                tool="samtools view",
-            )
-            header = _bam_header(env, target)
-            plain, renamed = plain_header(header, assembly.label, separator)
-            if renamed:
-                header_path = target + ".plain.sam"
-                with open(header_path, "w") as handle:
-                    handle.write(plain)
-                reheadered = target + ".plain.bam"
+            produced = []
+            for bam in bams:
+                sample = os.path.splitext(os.path.basename(bam))[0]
+                target = os.path.join(label_dir, sample + ".bam")
                 run(
                     fill_command(
-                        "samtools reheader {header} {bam}", header=header_path, bam=target
+                        "samtools view -b -M -L {bed} -@ {threads} -o {target} {bam}",
+                        bed=bed,
+                        threads=max(1, threads - 1),
+                        target=target,
+                        bam=bam,
                     ),
                     env=env,
-                    tool="samtools reheader",
-                    stdout_path=reheadered,
+                    tool="samtools view",
                 )
-                fs_move(reheadered, target)
-                fs_remove(header_path)
-            produced.append(target)
-        _index_kept_bams(produced, threads, env)
-        written[assembly.label] = produced
-        comm("wrote %s" % label_dir)
+                header = _bam_header(env, target)
+                plain, renamed = plain_header(header, assembly.label, separator)
+                if renamed:
+                    header_path = target + ".plain.sam"
+                    with open(header_path, "w") as handle:
+                        handle.write(plain)
+                    reheadered = target + ".plain.bam"
+                    run(
+                        fill_command(
+                            "samtools reheader {header} {bam}", header=header_path, bam=target
+                        ),
+                        env=env,
+                        tool="samtools reheader",
+                        stdout_path=reheadered,
+                    )
+                    fs_move(reheadered, target)
+                    fs_remove(header_path)
+                produced.append(target)
+                split.done()
+            _index_kept_bams(produced, threads, env)
+            written[assembly.label] = produced
+            comm("wrote %s" % label_dir)
     return written
 
 
@@ -670,7 +684,8 @@ def _deprefix_kept_bams(
         "rewriting the kept BAM headers to drop the '%s%s' catalogue prefix, so BAM-reading "
         "binners see the contig names of the assembly and depth table" % (label, separator)
     )
-    for bam in bams:
+    # `samtools reheader` copies the whole BAM, so this takes time with several large ones.
+    for bam in bar(bams, desc="coverage: rewriting BAM headers", unit=" BAM"):
         header = _bam_header(env, bam)
         rewritten, renamed = plain_header(header, label, separator)
         if not renamed:
@@ -849,6 +864,7 @@ def main(argv: List[str]) -> int:
                     single_end=args.single_end,
                     interleaved=args.interleaved,
                     memory_gb=args.memory,
+                    desc="coverage: aligning reads",
                 )
                 ckpt.done("align_reads")
             else:

@@ -39,6 +39,7 @@ from .constants import (
     bin_label,
     is_refined_bins_dirname,
     is_unbinned_name,
+    refined_bins_dirname,
 )
 from .utils import flag_text, parse_flag
 
@@ -58,9 +59,9 @@ TABLE_NAME = "mag_table" + TSV_SUFFIX
 #: Label for a genome scored below every tier, distinct from :data:`BLANK` ("not measured").
 BELOW_TIERS = "below_medium_quality"
 
-#: Prefix for ``quant_bins``' abundance columns. It marks the values as abundances (coverage for
-#: salmon and the depth route, relative abundance for sylph) and stops a sample named e.g.
-#: "genome" or "n50" from colliding with a base column.
+#: Prefix for ``quant_bins``' abundance columns. It marks the values as abundances (median contig
+#: TPM for salmon, coverage for the depth route, a percentage of the sample for sylph and CoverM) and stops a sample
+#: named e.g. "genome" or "n50" from colliding with a base column.
 ABUNDANCE_PREFIX = "abundance."
 
 #: Leftmost column when the table covers more than one bin set: the sample a row's bin set came
@@ -123,6 +124,12 @@ QUALIFIER = "__"
 #: ``reassemble_bins``' output set. When a study ran reassembly it is the bin set of record: the
 #: driver hands it, not the refined set, to ``quant_bins`` and ``classify_bins``.
 REASSEMBLED_STEM = "reassembled_bins"
+
+#: The study driver's gated copy of a refined set (``passing_70_10_bins`` beside
+#: ``metawrap_70_10_bins``): the bins meeting -c/-x, which is what it hands to the steps after
+#: refinement. The consolidator applies no completeness gate, so the refined set itself can hold
+#: bins below -c that nothing downstream used.
+PASSING_STEM = re.compile(r"^passing_(\d+)_(\d+)_bins$")
 
 #: The study driver's directory names for refinement and reassembly, used to pair a reassembled
 #: set with the refined set it was built from when no ``run_config.json`` records it.
@@ -277,6 +284,10 @@ def find_stats(dirs: Sequence[str]) -> List[str]:
     A directory with no consolidated set contributes its alphabetically first table (the case for
     a ``binning``-only run).
 
+    The driver's gated set (:data:`PASSING_STEM`) is preferred to the consolidated set it was
+    copied from, because it holds the bins the later steps used. Listing the ungated set counted
+    bins below -c in "Genomes (N)" and the tier chart, with blank abundance and taxonomy.
+
     A ``reassembled_bins`` table replaces the refined set it was built from
     (:func:`_reassembly_sources`), because a study that ran ``reassemble_bins`` delivers those
     bins: reporting the refined set showed pre-reassembly CheckM numbers, and the reassembled bins
@@ -307,8 +318,16 @@ def find_stats(dirs: Sequence[str]) -> List[str]:
         for directory in reassembled
         for source in _reassembly_sources(directory, list(by_directory))
     }
-    if any(refined.values()):
-        chosen = {directory: min(paths) for directory, paths in refined.items() if paths}
+    passing = {
+        directory: [p for p in paths if PASSING_STEM.match(_stats_stem(p))]
+        for directory, paths in by_directory.items()
+    }
+    if any(refined.values()) or any(passing.values()):
+        chosen = {
+            directory: min(passing[directory] or refined[directory])
+            for directory in by_directory
+            if passing[directory] or refined[directory]
+        }
     else:
         chosen = {directory: min(paths) for directory, paths in by_directory.items()}
     chosen.update(reassembled)
@@ -400,10 +419,18 @@ def find_contigs(stats_path: str) -> Optional[str]:
 
     Derived from the stats path so the contig counts are for the same bins as the rest of the row.
     """
-    root = os.path.join(os.path.dirname(stats_path), _stats_stem(stats_path))
-    for ending in _endings(CONTIGS_SUFFIX):
-        if os.path.isfile(root + ending):
-            return root + ending
+    stem = _stats_stem(stats_path)
+    stems = [stem]
+    gated = PASSING_STEM.match(stem)
+    if gated:
+        # The gated copy has no contig table of its own; its bins keep their names and contents
+        # from the refined set, whose table therefore covers them.
+        stems.append(refined_bins_dirname(int(gated.group(1)), int(gated.group(2))))
+    for name in stems:
+        root = os.path.join(os.path.dirname(stats_path), name)
+        for ending in _endings(CONTIGS_SUFFIX):
+            if os.path.isfile(root + ending):
+                return root + ending
     return None
 
 
@@ -692,6 +719,13 @@ def build(inputs: Inputs) -> Table:
         }
         for bin_set in inputs.bin_sets
     ]
+    # A gated set (PASSING_STEM) shares its directory's contig table and GUNC report with the
+    # refined set it was copied from, and those also list the bins the gate left out.
+    for index, bin_set in enumerate(inputs.bin_sets):
+        if bin_set.stats and PASSING_STEM.match(_stats_stem(bin_set.stats)):
+            kept = all_stats[index]
+            contig_tables[index] = {k: v for k, v in contig_tables[index].items() if k in kept}
+            gunc_tables[index] = {k: v for k, v in gunc_tables[index].items() if k in kept}
     names_per_set = [
         _genomes(stats, contigs, gunc)
         for stats, contigs, gunc in zip(all_stats, contig_tables, gunc_tables)

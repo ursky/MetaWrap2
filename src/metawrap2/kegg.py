@@ -8,8 +8,10 @@ Completeness is computed here instead of by an external tool (as :mod:`metawrap2
 the depth table), and every module gets two scores:
 
 * **pathwise**: enumerate every alternative path through the definition, score each as the
-  fraction of its steps whose KOs are present, and take the best. This is anvi'o's primary score;
-  it is optimistic because the best path is chosen after seeing the data.
+  fraction of the KOs it requires that are present, and take the best. A complex of n essential
+  subunits counts n times, so this differs from anvi'o's primary score, which counts each step
+  once and scores a complex by the share of its subunits present. It is optimistic because the
+  best path is chosen after seeing the data.
 * **stepwise**: the fraction of top-level steps that are complete, where a step is complete if
   any of its alternatives is. This is stricter and measures whether the pathway is present.
 
@@ -73,7 +75,7 @@ DEFINITION_SNAPSHOT = "2026-10-12"
 #: module docstring.
 NO_KO = "--"
 
-#: Cap on path enumeration. M00001 has the most routes (~22k), so the cap is not normally reached;
+#: Cap on path enumeration. M00001 has the most routes (33,600), so the cap is not normally reached;
 #: it prevents a pathological definition from hanging. ``paths_truncated`` records when it is hit.
 MAX_PATHS = 200_000
 
@@ -304,6 +306,9 @@ def _required_sets(node: Node) -> List[FrozenSet[str]]:
             out.extend(_required_sets(child))
         return out[:MAX_PATHS]
     if isinstance(node, (Seq, All)):
+        # At the cap the product stops growing but every child is still applied, so each route
+        # kept requires every step. Returning the partial product would drop the later steps and
+        # let a genome without them score 1.0.
         combined: List[FrozenSet[str]] = [frozenset()]
         for child in node.children:
             child_sets = _required_sets(child)
@@ -312,7 +317,9 @@ def _required_sets(node: Node) -> List[FrozenSet[str]]:
                 for right in child_sets:
                     grown.append(left | right)
                     if len(grown) >= MAX_PATHS:
-                        return grown
+                        break
+                if len(grown) >= MAX_PATHS:
+                    break
             combined = grown
         return combined
     raise TypeError("not a definition node: %r" % (node,))
@@ -342,7 +349,7 @@ class ModuleScore:
     module: str
     name: str
     module_class: str
-    #: Best alternative route's fraction of present steps. anvi'o's primary score.
+    #: Best alternative route's fraction of present KOs (a complex counts once per subunit).
     completeness_pathwise: float
     #: Fraction of top-level steps that can be fully satisfied. The stricter reading.
     completeness_stepwise: float
@@ -357,7 +364,8 @@ class ModuleScore:
     #: Fraction of this module's KOs found in no other module (anvi'o's measure for shared KOs,
     #: which can make a module look present). 45 KOs appear in five or more modules.
     proportion_unique_enzymes: float
-    #: True if path enumeration hit MAX_PATHS, in which case pathwise is a lower bound.
+    #: True if path enumeration hit MAX_PATHS, in which case pathwise is a lower bound: every
+    #: route scored requires every step, but not every route was scored.
     paths_truncated: bool
     definition_snapshot: str = DEFINITION_SNAPSHOT
 

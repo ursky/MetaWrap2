@@ -587,8 +587,8 @@ def _run_cazy(args, genes_dir: str, todo: List[tuple]) -> None:
 
     _require_some_output("dbCAN", failed, len(todo), _unit(args))
     comm(
-        "%d CAZyme gene(s), %d of them found by at least %d of dbCAN's three methods -> %s"
-        % (total, confident, cazy.MIN_TOOLS, gene_path)
+        "%d CAZyme gene(s), %d of them with one family from at least %d of dbCAN's three "
+        "methods -> %s" % (total, confident, cazy.MIN_TOOLS, gene_path)
     )
     comm(
         "CBMs are binding modules, not enzymes, so %s lists them separately from the catalytic "
@@ -652,7 +652,10 @@ def _run_bgc(args, genes_dir: str, todo: List[tuple]) -> None:
                 failed += 1
                 warning("gecco failed on %s; it contributes no clusters" % name)
                 continue
-            lengths = {contig_id(header): len(seq) for header, seq in iter_fasta(path)}
+            lengths = {
+                contig_id(header): len(seq)
+                for header, seq in iter_fasta(path, desc="annotate: contig lengths of %s" % name)
+            }
             clusters = bgc.parse_clusters(table, name, lengths)
             for cluster in clusters:
                 cluster_writer.writerow(bgc.cluster_row(cluster))
@@ -707,8 +710,19 @@ def _run_kofam(args, genes_dir: str, todo: List[tuple]) -> None:
                 failed += 1
                 warning("no proteins for %s; skipping KO assignment" % name)
                 continue
-            hits = kofam.search(faa, profile_files, threads=args.threads)
-            for call in kofam.assign(hits, profiles, policy):
+            try:
+                # Assigned in full before any row is written, so a genome that fails partway
+                # leaves no partial rows behind.
+                calls = list(
+                    kofam.assign(
+                        kofam.search(faa, profile_files, threads=args.threads), profiles, policy
+                    )
+                )
+            except Exception as problem:  # noqa: BLE001 - one genome failing must not lose the rest
+                failed += 1
+                warning("KOfam search failed on %s: %s" % (name, problem))
+                continue
+            for call in calls:
                 writer.writerow(kofam.ko_row(name, call, policy, ko_list_tag))
                 counts[call.evidence] += 1
     _require_some_output("KOfam", failed, len(todo), _unit(args))

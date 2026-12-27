@@ -14,6 +14,8 @@ from __future__ import annotations
 import sys
 from typing import Dict, Iterator, List
 
+from ..io.stream import stream_file
+
 # "domain" is included with "superkingdom" because NCBI renamed that rank; current taxdumps have
 # no "superkingdom" nodes, so hits whose only ranked ancestor is a domain would be dropped.
 INCLUDE = {"species", "genus", "family", "order", "class", "phylum", "superkingdom", "domain"}
@@ -22,7 +24,7 @@ INCLUDE = {"species", "genus", "family", "order", "class", "phylum", "superkingd
 def load_ranks(nodes_dmp: str) -> Dict[str, str]:
     """Map tax id -> rank from an NCBI ``nodes.dmp`` file."""
     ranks = {}
-    with open(nodes_dmp) as fh:
+    with stream_file(nodes_dmp, desc="loading nodes.dmp") as fh:
         for line in fh:
             cut = line.split("\t")
             ranks[cut[0]] = cut[4]

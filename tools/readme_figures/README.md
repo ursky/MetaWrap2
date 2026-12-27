@@ -11,7 +11,7 @@ literals and reads nothing from disk, so a figure can be checked against the tab
 | `figure_3.py` | `docs/figures/figure_3.png` | consolidators given the same bin sets |
 | `figure_4.py` | `docs/figures/figure_4.png` | co-assembly grouping against MAGNETO and Bin Chicken |
 | `figure_5.py` | `docs/figures/figure_5.png` | read filtering before assembly |
-| `e2e_pipelines_clean_hq.py` | `docs/figures/e2e_pipelines_clean_hq.png` | clean MAGs per end-to-end pipeline, embedded in `docs/benchmarks.md` |
+| `e2e_pipelines_clean_hq.py` | `docs/figures/e2e_pipelines_clean_hq.png` | clean MAGs per end-to-end pipeline at 2.1.8; no page embeds it |
 
 Run one from this directory:
 

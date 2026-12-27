@@ -30,8 +30,7 @@ from .. import bracken as _bracken
 from ..cliformat import make_parser
 from ..config import MODULE_ENVS, load_settings
 from ..constants import TSV_SUFFIX
-from ..io.seqio import smart_open
-from ..progress import bar
+from ..io.stream import stream_file
 from ..scripts import kraken2_translate, kraken_to_krona
 from ._common import (
     absolutize_paths,
@@ -43,6 +42,8 @@ from ._common import (
     error,
     fill_command,
     finish_run,
+    input_bytes,
+    item_progress,
     make_checkpoint,
     output_existed,
     quoted_words,
@@ -176,9 +177,12 @@ def _fastq_sample(reads_1: str) -> str:
     return os.path.splitext(base)[0]
 
 
-def _iter_records(path):
-    """Yield 4-line FASTQ records as single strings (gz/bz2-transparent)."""
-    with smart_open(path, "rt") as fh:
+def _iter_records(path, desc=None, quiet=False):
+    """Yield 4-line FASTQ records as single strings (gz/bz2-transparent).
+
+    With *desc*, a large file shows its progress in bytes read (see :func:`stream_file`).
+    """
+    with stream_file(path, desc=desc, quiet=quiet) as fh:
         block = []
         for line in fh:
             block.append(line if line.endswith("\n") else line + "\n")
@@ -197,8 +201,12 @@ def _subsample_pairs(r1: str, r2: str, depth: int, out1: str, out2: str) -> None
     Uses reservoir sampling, so peak memory is bounded by *depth*, not by the input size.
     """
     reservoir = []
-    pairs = zip(_iter_records(r1), _iter_records(r2))
-    for i, pair in enumerate(bar(pairs, desc="subsampling read pairs", unit=" pair")):
+    # The forward file's bytes give the ETA; the reverse file is read in step with it.
+    pairs = zip(
+        _iter_records(r1, desc="kraken2: subsampling %s" % os.path.basename(r1)),
+        _iter_records(r2, quiet=True),
+    )
+    for i, pair in enumerate(pairs):
         if i < depth:
             reservoir.append(pair)
         else:
@@ -233,67 +241,91 @@ def _read_samples(args) -> List[Tuple[str, str]]:
     return [(_fastq_sample(path), path) for path in args.seqs if path.endswith(READ_1_SUFFIXES)]
 
 
+def _input_weight(path: str) -> int:
+    """Bytes kraken2 reads for one input: both mates for a ``_1`` read file, 0 for a ``_2``."""
+    if path.endswith(READ_1_SUFFIXES):
+        return input_bytes([path, path.replace("_1.fastq", "_2.fastq").replace("_1.fq", "_2.fq")])
+    return input_bytes([path]) if _is_fasta(path) else 0
+
+
 def _run_kraken_on_inputs(args, env, db) -> None:
-    for num in args.seqs:
-        if num.endswith(READ_1_SUFFIXES):
-            reads_1 = num
-            reads_2 = num.replace("_1.fastq", "_2.fastq").replace("_1.fq", "_2.fq")
-            if not os.path.isfile(reads_2):
-                error("%s does not exist. Exiting..." % reads_2)
-            sample = _fastq_sample(reads_1)
-            comm("Now processing %s and %s with %d threads" % (reads_1, reads_2, args.threads))
-
-            if args.subsample is not None and not dry_run():
-                comm("subsampling down to %d reads..." % args.subsample)
-                tmp_1 = os.path.join(args.output, "tmp_1.fastq")
-                tmp_2 = os.path.join(args.output, "tmp_2.fastq")
-                _subsample_pairs(reads_1, reads_2, args.subsample, tmp_1, tmp_2)
-                reads_1, reads_2 = tmp_1, tmp_2
-                comm("Subsampling done. Starting KRAKEN...")
-                if not os.path.getsize(reads_1):
-                    error("something went wrong with subsampling sequences. Exiting...")
-
-            krak2 = os.path.join(args.output, "%s.krak2" % sample)
-            if not dry_run() and os.path.isfile(krak2) and os.path.getsize(krak2):
-                comm("%s already exists - skipping running kraken2" % krak2)
+    # Counted in input bytes, since kraken2's time grows with the reads it classifies.
+    weights = {num: _input_weight(num) for num in args.seqs}
+    with item_progress(
+        "kraken2: classifying", sum(weights.values()), unit="B", unit_scale=True
+    ) as count:
+        for num in args.seqs:
+            if _run_kraken_on_input(args, env, db, num):
+                count.done(weights[num])
             else:
-                cmd = _kraken2(
-                    fill_command(
-                        KRAKEN2_PAIRED,
-                        db=db,
-                        threads=args.threads,
-                        out=krak2,
-                        r1=reads_1,
-                        r2=reads_2,
-                    ),
-                    args,
-                    sample,
-                )
-                run(cmd, env=env, tool="kraken2")
-            if not dry_run() and not (os.path.isfile(krak2) and os.path.getsize(krak2)):
-                error(
-                    "Something went wrong with running kraken2 on %s and %s . Exiting..."
-                    % (reads_1, reads_2)
-                )
-            if args.subsample is not None and not dry_run():
-                os.remove(os.path.join(args.output, "tmp_1.fastq"))
-                os.remove(os.path.join(args.output, "tmp_2.fastq"))
+                count.skip(weights[num])
 
-        elif _is_fasta(num):
-            sample = _fasta_sample(num)
-            comm("Now processing %s with %d threads" % (num, args.threads))
-            krak2 = os.path.join(args.output, "%s.krak2" % sample)
-            if not dry_run() and os.path.isfile(krak2) and os.path.getsize(krak2):
-                comm("%s already exists - skipping running kraken2" % krak2)
-            else:
-                cmd = _kraken2(
-                    fill_command(KRAKEN2_SINGLE, db=db, threads=args.threads, out=krak2, seq=num),
-                    args,
-                    sample,
-                )
-                run(cmd, env=env, tool="kraken2")
-            if not dry_run() and not (os.path.isfile(krak2) and os.path.getsize(krak2)):
-                error("Something went wrong with running kraken2 on %s. Exiting..." % num)
+
+def _run_kraken_on_input(args, env, db, num: str) -> bool:
+    """Classify one input with kraken2. False if it was skipped (its output was already there)."""
+    ran = False
+    if num.endswith(READ_1_SUFFIXES):
+        reads_1 = num
+        reads_2 = num.replace("_1.fastq", "_2.fastq").replace("_1.fq", "_2.fq")
+        if not os.path.isfile(reads_2):
+            error("%s does not exist. Exiting..." % reads_2)
+        sample = _fastq_sample(reads_1)
+        comm("Now processing %s and %s with %d threads" % (reads_1, reads_2, args.threads))
+
+        if args.subsample is not None and not dry_run():
+            comm("subsampling down to %d reads..." % args.subsample)
+            tmp_1 = os.path.join(args.output, "tmp_1.fastq")
+            tmp_2 = os.path.join(args.output, "tmp_2.fastq")
+            _subsample_pairs(reads_1, reads_2, args.subsample, tmp_1, tmp_2)
+            reads_1, reads_2 = tmp_1, tmp_2
+            comm("Subsampling done. Starting KRAKEN...")
+            if not os.path.getsize(reads_1):
+                error("something went wrong with subsampling sequences. Exiting...")
+
+        krak2 = os.path.join(args.output, "%s.krak2" % sample)
+        if not dry_run() and os.path.isfile(krak2) and os.path.getsize(krak2):
+            comm("%s already exists - skipping running kraken2" % krak2)
+        else:
+            cmd = _kraken2(
+                fill_command(
+                    KRAKEN2_PAIRED,
+                    db=db,
+                    threads=args.threads,
+                    out=krak2,
+                    r1=reads_1,
+                    r2=reads_2,
+                ),
+                args,
+                sample,
+            )
+            run(cmd, env=env, tool="kraken2")
+            ran = True
+        if not dry_run() and not (os.path.isfile(krak2) and os.path.getsize(krak2)):
+            error(
+                "Something went wrong with running kraken2 on %s and %s . Exiting..."
+                % (reads_1, reads_2)
+            )
+        if args.subsample is not None and not dry_run():
+            os.remove(os.path.join(args.output, "tmp_1.fastq"))
+            os.remove(os.path.join(args.output, "tmp_2.fastq"))
+
+    elif _is_fasta(num):
+        sample = _fasta_sample(num)
+        comm("Now processing %s with %d threads" % (num, args.threads))
+        krak2 = os.path.join(args.output, "%s.krak2" % sample)
+        if not dry_run() and os.path.isfile(krak2) and os.path.getsize(krak2):
+            comm("%s already exists - skipping running kraken2" % krak2)
+        else:
+            cmd = _kraken2(
+                fill_command(KRAKEN2_SINGLE, db=db, threads=args.threads, out=krak2, seq=num),
+                args,
+                sample,
+            )
+            run(cmd, env=env, tool="kraken2")
+            ran = True
+        if not dry_run() and not (os.path.isfile(krak2) and os.path.getsize(krak2)):
+            error("Something went wrong with running kraken2 on %s. Exiting..." % num)
+    return ran
 
 
 # ─── Bracken ─────────────────────────────────────────────────────────────────────────────

@@ -357,25 +357,62 @@ def evaluate(counts: np.ndarray, groups: Sequence[Sequence[int]], th: Thresholds
 # --- partitions from a distance matrix ----------------------------------------------------
 
 
+#: The similarities :func:`read_pairwise` keeps when the table has them.
+PAIRWISE_FIELDS = ("containment", "max_containment", "jaccard", "average_containment")
+
+
+def _average_containment(row: Dict[str, str]) -> Optional[float]:
+    """Both containments' mean, from a row of a ``pairwise`` that predates the column.
+
+    branchwater 0.9.14 added ``average_containment``; 0.9.11 to 0.9.13 write ``containment`` (the
+    query's), ``jaccard`` and ``intersect_hashes``, from which the match's containment follows:
+    the union is ``intersect / jaccard``, so the match holds ``union - intersect / containment +
+    intersect`` hashes. None when a needed field is missing or not a number.
+    """
+    try:
+        query = float(row["containment"])
+        jaccard = float(row["jaccard"])
+        shared = float(row["intersect_hashes"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    if shared <= 0 or query <= 0 or jaccard <= 0:
+        return 0.0
+    match_size = shared / jaccard - shared / query + shared
+    match = shared / match_size if match_size > 0 else 0.0
+    return (query + match) / 2.0
+
+
 def read_pairwise(path: str) -> Dict[Tuple[str, str], Dict[str, float]]:
     """Read a branchwater ``pairwise`` CSV into a per-pair record, both orders.
 
     ``pairwise`` emits one row per unordered pair and omits self-pairs, so a caller must treat a
     missing diagonal as identity rather than as missing data.
+
+    A record holds only the :data:`PAIRWISE_FIELDS` the table has, so :func:`distance_matrix`
+    names a similarity it cannot find. They used to be zero-filled, and a plugin that wrote no
+    ``average_containment`` column (before 0.9.14) made every distance 1.0 with no error. That
+    column is derived from the others when it is missing.
     """
     pairs: Dict[Tuple[str, str], Dict[str, float]] = {}
     with open(path, newline="") as fh:
         reader = csv.DictReader(fh)
+        header = set(reader.fieldnames or ())
+        fields = [name for name in PAIRWISE_FIELDS if name in header]
+        derive = "average_containment" not in header
         for row in reader:
             query, match = row.get("query_name"), row.get("match_name")
             if not query or not match:
                 continue
             record = {}
-            for field_name in ("containment", "max_containment", "jaccard", "average_containment"):
+            for field_name in fields:
                 try:
                     record[field_name] = float(row.get(field_name) or 0.0)
                 except ValueError:
                     record[field_name] = 0.0
+            if derive:
+                average = _average_containment(row)
+                if average is not None:
+                    record["average_containment"] = average
             pairs[(query, match)] = record
             pairs[(match, query)] = record
     return pairs
@@ -396,7 +433,7 @@ def distance_matrix(
     A *field_name* :func:`read_pairwise` does not keep raises, naming the fields it does, rather
     than giving a bare ``KeyError`` on the first pair that has a row.
     """
-    held = next((set(record) for record in pairs.values()), None)
+    held = set.intersection(*(set(record) for record in pairs.values())) if pairs else None
     if held is not None and field_name not in held:
         raise ValueError(
             "%r is not a similarity this pairwise table was read for; it holds %s"

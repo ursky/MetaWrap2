@@ -257,7 +257,7 @@ def _cluster_votus(args, env, viral_fasta: str, contigs: List[_viruses.ViralCont
     ensure_dir(work)
     lengths: Dict[str, int] = {}
     paths: List[str] = []
-    for header, sequence in iter_fasta(viral_fasta):
+    for header, sequence in iter_fasta(viral_fasta, desc="viruses: splitting viral contigs"):
         name = contig_id(header)
         lengths[name] = len(sequence)
         # Named by index, since contig ids can contain characters awkward in a filename. Names
@@ -296,7 +296,7 @@ def _cluster_votus(args, env, viral_fasta: str, contigs: List[_viruses.ViralCont
         return
 
     # skani reports the file paths it was given; map them back to the sequence names.
-    by_path = {os.path.realpath(p): contig_id(next(iter_fasta(p))[0]) for p in paths}
+    by_path = {os.path.realpath(p): contig_id(next(iter_fasta(p, quiet=True))[0]) for p in paths}
 
     def rename(value: str) -> str:
         return by_path.get(os.path.realpath(value), value)
@@ -363,7 +363,10 @@ def _crispr_host_links(args, env, viral_fasta: str) -> None:
     if not bins:
         warning("no genomes in %s, so no host linking" % args.crispr_hosts)
         return
-    viral_sequences = {contig_id(header): seq for header, seq in iter_fasta(viral_fasta)}
+    viral_sequences = {
+        contig_id(header): seq
+        for header, seq in iter_fasta(viral_fasta, desc="viruses: reading viral contigs")
+    }
     if not viral_sequences:
         comm("no viral sequences, so nothing to link a host to")
         return
@@ -553,7 +556,9 @@ def main(argv: List[str]) -> int:
                 }
                 fasta = os.path.join(outdir, "%s_summary" % name, "%s_virus.fna" % name)
                 if os.path.isfile(fasta):
-                    for header, sequence in iter_fasta(fasta):
+                    for header, sequence in iter_fasta(
+                        fasta, desc="viruses: collecting %s viral contigs" % name
+                    ):
                         if contig_id(header) in per_input[name]:
                             out.write(">%s\n%s\n" % (contig_id(header), sequence))
                 plasmids = _genomad_summary(outdir, name, "plasmid")

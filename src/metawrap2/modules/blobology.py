@@ -174,6 +174,22 @@ def _plot(
     run(cmd, env=None, tool="makeblobplot")
 
 
+def copy_path(assembly: str, out: str) -> str:
+    """Where the working copy of *assembly* goes in *out*.
+
+    ``<out>/<assembly name>``, unless that is the assembly itself (``-o`` is the folder holding
+    it, or a link to it): opening the copy for writing then emptied the input before it was read.
+    The copy is then ``<out>/<name>.blobology<ext>``.
+    """
+    copy = os.path.join(out, os.path.basename(assembly))
+    if os.path.realpath(copy) == os.path.realpath(assembly) or (
+        os.path.exists(copy) and os.path.samefile(copy, assembly)
+    ):
+        stem, extension = os.path.splitext(os.path.basename(assembly))
+        copy = os.path.join(out, "%s.blobology%s" % (stem, extension))
+    return copy
+
+
 def main(argv: List[str]) -> int:
     args = _parse_args(argv)
     settings = load_settings(args.config)
@@ -217,7 +233,7 @@ def main(argv: List[str]) -> int:
         ensure_dir(out)
         assembly = os.path.basename(args.assembly)
         sample = os.path.splitext(assembly)[0]
-        assembly_copy = os.path.join(out, assembly)
+        assembly_copy = copy_path(args.assembly, out)
 
         megablast = os.path.join(out, "%s.nt.%s.megablast" % (sample, EVALUE))
         if ckpt.todo("megablast"):
@@ -227,7 +243,10 @@ def main(argv: List[str]) -> int:
                 if not dry_run():
                     with open(assembly_copy, "w") as fh:
                         fh.writelines(
-                            ">%s\n%s\n" % (header, seq) for header, seq in iter_fasta(args.assembly)
+                            ">%s\n%s\n" % (header, seq)
+                            for header, seq in iter_fasta(
+                                args.assembly, desc="blobology: copying the assembly"
+                            )
                         )
             else:
                 comm("Choosing %d contigs at random from %s" % (args.subsample, args.assembly))

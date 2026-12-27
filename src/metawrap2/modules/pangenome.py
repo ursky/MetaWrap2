@@ -134,6 +134,13 @@ def _groups(args) -> List[_pan.GenomeGroup]:
     paths = _pan.genome_paths(args.bins or [])
     if not paths:
         error("no genomes under %s" % ", ".join(args.bins or ["(nothing given)"]))
+    paths, moved = _pan.resolve_genome_paths(paths, _pan.recorded_paths(args.clusters))
+    if moved:
+        warning(
+            "%d genome label(s) from --bins name a different file than %s records (for example "
+            "%s), because folders that share a name were given in another order than to "
+            "dereplicate; the recorded files are used" % (len(moved), args.clusters, moved[0])
+        )
     groups, census = _pan.groups_from_clusters(clusters, paths, min_genomes=args.min_genomes)
     for line in _pan.census_lines(census):
         comm(line)

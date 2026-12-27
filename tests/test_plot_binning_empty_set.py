@@ -92,3 +92,27 @@ def test_the_progress_line_names_only_the_figure_it_writes(tmp_path):
     assert ".eps" not in result.stdout
     assert os.path.isfile(tmp_path / "binning_results.png")
     assert not os.path.isfile(tmp_path / "binning_results.eps")
+
+
+def test_fractional_thresholds_are_used_as_given(tmp_path):
+    """-c 72.5 -x 5.5 plots the bins bin_refinement kept, not those at 72 and 5.
+
+    bin_refinement passed int(comp) and int(cont) and the script parsed ints, so a bin at 72.2%
+    completeness was drawn although it was not kept, and one at 5.2% contamination was left out.
+    """
+    full = _stats(tmp_path / "binsB.stats.tsv", [(95, 1), (72.2, 1), (90, 5.2), (90, 5.8)])
+    result = _plot(tmp_path, "72.5", "5.5", [full])
+    assert result.returncode == 0, result.stderr[-2000:]
+    # (95, 1) and (90, 5.2) are within the thresholds.
+    assert "binsB: 2 bins within the thresholds" in result.stdout
+    assert os.path.isfile(tmp_path / "binning_results.png")
+
+
+def test_bin_refinement_passes_the_thresholds_unrounded():
+    with open(
+        SOURCE.replace(
+            os.path.join("scripts", "plot_binning_results.py"), "modules/bin_refinement.py"
+        )
+    ) as fh:
+        source = fh.read()
+    assert "comp=int(comp)" not in source and "cont=int(cont)" not in source

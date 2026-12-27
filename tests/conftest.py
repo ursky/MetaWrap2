@@ -9,6 +9,10 @@ _HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(_HERE, "..", "src"))
 sys.path.insert(0, _HERE)
 
+# pytest captures stderr into a temporary regular file, which metawrap2.progress treats as a log
+# and would write progress lines to. Off unless a run asks for it; subprocesses inherit this.
+os.environ.setdefault("METAWRAP2_PROGRESS", "0")
+
 import run_on_small_machine
 
 # A pytest-xdist worker is a fresh interpreter, so it inherits none of the limits

@@ -38,6 +38,8 @@ from ._common import (
     error,
     fill_command,
     finish_run,
+    input_bytes,
+    item_progress,
     require_file,
     resolve_threads,
     run,
@@ -375,32 +377,40 @@ def main(argv: List[str]) -> int:
         kernel = _choose_kernel(args, lengths)
 
         curves: List[_np.Curve] = []
-        for name, reads in samples:
-            comm("%s: measuring redundancy" % name)
-            npo = _run_one(args, env, kernel, name, reads, workdir, lengths[name])
-            if npo is None:
-                continue
-            try:
-                curve = _np.curve_from_npo(npo, label=name, star=args.target_coverage)
-            except _np.NonpareilUnavailable as problem:
-                error(str(problem))
-                return 1
-            except ValueError as problem:
-                warning("%s: %s" % (name, problem))
-                continue
-            curves.append(curve)
-            if not curve.consistent:
-                for note in curve.warnings:
-                    warning("%s: %s" % (name, note))
-            projection = (
-                "%.3gx more sequencing would reach %.0f%%" % (fold, curve.star)
-                if (fold := curve.fold_more_needed)
-                else "no projection (the model did not converge)"
-            )
-            comm(
-                "%s: coverage %.1f%%, Nd %.2f, %s"
-                % (name, curve.C * 100, curve.diversity, projection)
-            )
+        # nonpareil's time grows with the reads, so progress is in read bytes.
+        with item_progress(
+            "nonpareil: samples",
+            input_bytes(reads for _name, reads in samples),
+            unit="B",
+            unit_scale=True,
+        ) as count:
+            for name, reads in samples:
+                comm("%s: measuring redundancy" % name)
+                npo = _run_one(args, env, kernel, name, reads, workdir, lengths[name])
+                count.done(input_bytes([reads]))
+                if npo is None:
+                    continue
+                try:
+                    curve = _np.curve_from_npo(npo, label=name, star=args.target_coverage)
+                except _np.NonpareilUnavailable as problem:
+                    error(str(problem))
+                    return 1
+                except ValueError as problem:
+                    warning("%s: %s" % (name, problem))
+                    continue
+                curves.append(curve)
+                if not curve.consistent:
+                    for note in curve.warnings:
+                        warning("%s: %s" % (name, note))
+                projection = (
+                    "%.3gx more sequencing would reach %.0f%%" % (fold, curve.star)
+                    if (fold := curve.fold_more_needed)
+                    else "no projection (the model did not converge)"
+                )
+                comm(
+                    "%s: coverage %.1f%%, Nd %.2f, %s"
+                    % (name, curve.C * 100, curve.diversity, projection)
+                )
 
         if not curves:
             error("no sample produced a curve, so there is nothing to report")

@@ -179,7 +179,7 @@ def _stage_bins(args, work: str, stems: List[str]) -> str:
 def _report_assembly(args, calls: Dict[str, str], eukaryotic_bins: List[str], contigs) -> None:
     """Log how much of the assembly's eukaryotic sequence is in a eukaryotic bin."""
     total = 0
-    for header, seq in iter_fasta(args.assembly):
+    for header, seq in iter_fasta(args.assembly, desc="eukaryotes: reading the assembly"):
         call = calls.get(contig_id(header))
         if call in _euk.EUKARYOTIC_CLASSES or call in _euk.ORGANELLE_CLASSES:
             total += len(seq)

@@ -22,6 +22,7 @@ import argparse
 import os
 from typing import Dict, Iterable, List, NamedTuple, Sequence, Set
 
+from ..checkpoint import stage_options
 from ..cliformat import make_parser, percent
 from ..config import MODULE_ENVS, load_settings
 from ..constants import BIN_EXTENSION, FASTA_EXTENSIONS, STATS_SUFFIX, TSV_SUFFIX
@@ -89,6 +90,9 @@ CLUSTER_COLUMNS = (
     "ani_to_representative",
     "quality_score",
     "size_bp",
+    # The genome's FASTA, so `pangenome` reads each genome from the file it was clustered from.
+    # Labels alone depend on the order of -b folders that share a basename.
+    "path",
 )
 # ───────────────────────────────────────────────────────────────────────────────────────────
 
@@ -374,6 +378,24 @@ def _preset_flag(preset: str) -> str:
     return "" if preset == "default" else " --" + preset
 
 
+def _clear_catalogue(catalogue: str) -> int:
+    """Remove the genome files and links a previous run left in *catalogue*; return how many.
+
+    The catalogue is rewritten from the current clusters, so a rerun with fewer clusters or another
+    representative would otherwise keep the old representatives beside the new ones. Only FASTA
+    files and links are removed, the only entries this module writes there.
+    """
+    removed = 0
+    for name in os.listdir(catalogue):
+        path = os.path.join(catalogue, name)
+        if name.endswith(tuple(FASTA_EXTENSIONS)) and (
+            os.path.islink(path) or os.path.isfile(path)
+        ):
+            os.remove(path)
+            removed += 1
+    return removed
+
+
 def _link_or_copy(src: str, dest: str, copy: bool) -> None:
     if os.path.lexists(dest):
         os.remove(dest)
@@ -402,7 +424,7 @@ def _write_clusters(
             for member in members:
                 identity = ani[number].get(member)
                 fh.write(
-                    "%s\t%s\t%s\t%s\t%s\t%s\t%d\n"
+                    "%s\t%s\t%s\t%s\t%s\t%s\t%d\t%s\n"
                     % (
                         "cluster_%04d" % number,
                         member,
@@ -411,6 +433,7 @@ def _write_clusters(
                         "%.2f" % identity if identity is not None else "NA",
                         "%.2f" % scores[member] if member in scores else "NA",
                         sizes.get(member, 0),
+                        os.path.abspath(genomes[member].path),
                     )
                 )
 
@@ -468,7 +491,12 @@ def main(argv: List[str]) -> int:
         if not dry_run():
             _write_genome_list(genomes, genome_list)
 
-        if ckpt.todo("ani"):
+        # skani's output depends on the genomes and on the aligned-fraction and preset it ran with
+        # (`--min-af` drops pairs it never writes); --ani is applied afterwards, when clustering.
+        ani_params = stage_options(
+            args, "min_aligned_fraction", "preset", genomes=[g.path for g in genomes]
+        )
+        if ckpt.todo("ani", params=ani_params):
             announcement("COMPARING EVERY PAIR OF BINS WITH SKANI")
             comm(
                 "clustering at %g%% ANI with at least %g%% of one genome aligned"
@@ -535,6 +563,9 @@ def main(argv: List[str]) -> int:
 
         catalogue = os.path.join(args.output, CATALOGUE_DIR)
         ensure_dir(catalogue)
+        stale = _clear_catalogue(catalogue)
+        if stale:
+            comm("removed %d genome(s) an earlier run left in %s" % (stale, catalogue))
         for number, members in enumerate(clusters, start=1):
             rep = representatives[number]
             _link_or_copy(

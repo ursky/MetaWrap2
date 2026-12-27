@@ -29,6 +29,7 @@ from typing import Dict, Iterator, List, Optional, Sequence, Tuple
 
 import pyrodigal
 
+from . import progress
 from .io.seqio import contig_id, iter_fasta, smart_open
 
 #: Translation table used to train a single-genome coding model: 11 (bacterial, archaeal, plant
@@ -190,14 +191,20 @@ def call_genome(path: str, name: Optional[str] = None, meta: bool = False) -> Ge
         finder, mode = _trained_finder(sequences)
 
     genes: List[Gene] = []
-    for contig, sequence in records:
-        genes.extend(_genes_of_contig(finder, contig, sequence))
+    total_bp = sum(len(s) for s in sequences)
+    # Silent inside a caller's per-genome bar; shown for one large genome or a whole assembly.
+    with progress.counter(
+        "calling genes in %s" % os.path.basename(path), total=total_bp, unit="bp", unit_scale=True
+    ) as called_bp:
+        for contig, sequence in records:
+            genes.extend(_genes_of_contig(finder, contig, sequence))
+            called_bp.update(len(sequence))
     return GenomeGenes(
         name=name if name is not None else os.path.splitext(os.path.basename(path))[0],
         genes=genes,
         mode=mode,
         n_contigs=len(records),
-        total_bp=sum(len(s) for s in sequences),
+        total_bp=total_bp,
     )
 
 

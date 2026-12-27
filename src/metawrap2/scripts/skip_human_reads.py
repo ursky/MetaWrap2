@@ -13,13 +13,13 @@ from __future__ import annotations
 import sys
 from typing import IO
 
-from ..io.seqio import smart_open
+from ..io.stream import stream_file
 
 
 def load_ids(list_path: str) -> set:
     """Load the set of read ids flagged by bmtagger."""
     ids = set()
-    with smart_open(list_path, "rt") as fh:
+    with stream_file(list_path) as fh:
         for line in fh:
             ids.add(line.strip())
     return ids
@@ -34,7 +34,7 @@ def filter_reads(list_path: str, fastq_path: str, out: IO, keep_host: bool = Fal
     """
     host = load_ids(list_path)
     skip = keep_host  # before the first header we keep nothing extra
-    with smart_open(fastq_path, "rt") as fh:
+    with stream_file(fastq_path) as fh:
         for i, line in enumerate(fh):
             if i % 4 == 0:
                 token = line[1:].split("/")[0].split()

@@ -45,6 +45,8 @@ from ._common import (
     error,
     fill_command,
     finish_run,
+    input_bytes,
+    item_progress,
     make_checkpoint,
     quoted_words,
     require_file,
@@ -110,7 +112,7 @@ MEMBERS_COLUMNS = (
     "member_gene_id",
     "is_representative",
 )
-#: Gene abundance per sample, in the long format that `quantify_function`, `diff_abundance` and the
+#: Gene abundance per sample, in the long format that `pathways -G`, `diff_abundance` and the
 #: BIOM writer read.
 ABUNDANCE_TABLE = "gene_abundance" + TSV_SUFFIX
 #: The fraction of each sample's reads that mapped to the catalogue. A sample not used to build the
@@ -173,7 +175,7 @@ def _parse_args(argv: List[str]) -> argparse.Namespace:
         metavar="SAMPLE=R1[,R2]",
         help="also map reads against the finished catalogue with salmon, one argument per sample: "
         "`gut1=gut1_1.fq,gut1_2.fq`, or `gut1=gut1.fq` for single-end. Writes gene abundance in "
-        "the long format that quantify_function and diff_abundance read",
+        "the long format that pathways -G and diff_abundance read",
     )
     p.add_argument(
         "--unit",
@@ -305,7 +307,7 @@ def write_prefixed(source: str, label: str, out_path: str, separator: str = SEPA
     """
     written = 0
     with open(out_path, "w") as out:
-        for header, sequence in iter_fasta(source):
+        for header, sequence in iter_fasta(source, desc="catalogue: prefixing %s genes" % label):
             gene = contig_id(header)
             if separator in gene:
                 raise ValueError(
@@ -341,7 +343,9 @@ def write_subset(source: str, keep: Set[str], out_path: str) -> int:
     """Write the records of *source* whose id is in *keep*, in the source's order."""
     written = 0
     with open(out_path, "w") as out:
-        for header, sequence in iter_fasta(source):
+        for header, sequence in iter_fasta(
+            source, desc="catalogue: writing %s" % os.path.basename(out_path)
+        ):
             if contig_id(header) in keep:
                 out.write(">%s\n%s\n" % (header, sequence))
                 written += 1
@@ -352,7 +356,9 @@ def _append_subset(sources: Iterable[str], keep: Set[str], out_path: str) -> int
     written = 0
     with open(out_path, "w") as out:
         for source in sources:
-            for header, sequence in iter_fasta(source):
+            for header, sequence in iter_fasta(
+                source, desc="catalogue: representatives from %s" % os.path.basename(source)
+            ):
                 if contig_id(header) in keep:
                     out.write(">%s\n%s\n" % (header, sequence))
                     written += 1
@@ -392,7 +398,7 @@ def _parse_quantify(specs: List[str]) -> List[Tuple[str, List[str]]]:
 def _quantify(args, settings, catalogue_ffn: str, samples: List[Tuple[str, List[str]]]) -> None:
     """Map each sample's reads against the catalogue and write gene abundance, long format.
 
-    `quantify_function` reads this table, so KO abundance can be computed for the whole sample
+    `pathways -G` reads this table, so pathway abundance can be computed for the whole sample
     without bins.
 
     salmon's per-sample mapping rate is also written. It is the bin-free counterpart of the binned
@@ -415,28 +421,38 @@ def _quantify(args, settings, catalogue_ffn: str, samples: List[Tuple[str, List[
 
     values: Dict[str, Dict[str, float]] = {}
     mapping: Dict[str, Optional[float]] = {}
-    for sample, reads in samples:
-        out_dir = os.path.join(work, sample)
-        flags = Raw(
-            fill_command("-1 {r1} -2 {r2}", r1=reads[0], r2=reads[1])
-            if len(reads) == 2
-            else fill_command("-r {reads}", reads=reads[0])
-        )
-        rc = run(
-            fill_command(SALMON_QUANT, index=index, reads=flags, out=out_dir, threads=args.threads),
-            env=env,
-            tool="salmon quant",
-            check=False,
-        )
-        quant = os.path.join(out_dir, "quant.sf")
-        if rc != 0 or not os.path.isfile(quant):
-            warning(
-                "salmon failed on %s; that sample is left out of %s (not written as zeroes)"
-                % (sample, ABUNDANCE_TABLE)
+    # salmon's time grows with the reads, so progress is in read bytes.
+    with item_progress(
+        "catalogue: salmon on samples",
+        sum(input_bytes(reads) for _sample, reads in samples),
+        unit="B",
+        unit_scale=True,
+    ) as count:
+        for sample, reads in samples:
+            out_dir = os.path.join(work, sample)
+            flags = Raw(
+                fill_command("-1 {r1} -2 {r2}", r1=reads[0], r2=reads[1])
+                if len(reads) == 2
+                else fill_command("-r {reads}", reads=reads[0])
             )
-            continue
-        values[sample] = _read_quant(quant, args.unit)
-        mapping[sample] = _mapping_rate(out_dir)
+            rc = run(
+                fill_command(
+                    SALMON_QUANT, index=index, reads=flags, out=out_dir, threads=args.threads
+                ),
+                env=env,
+                tool="salmon quant",
+                check=False,
+            )
+            count.done(input_bytes(reads))
+            quant = os.path.join(out_dir, "quant.sf")
+            if rc != 0 or not os.path.isfile(quant):
+                warning(
+                    "salmon failed on %s; that sample is left out of %s (not written as zeroes)"
+                    % (sample, ABUNDANCE_TABLE)
+                )
+                continue
+            values[sample] = _read_quant(quant, args.unit)
+            mapping[sample] = _mapping_rate(out_dir)
 
     if not values:
         warning("no sample quantified; no abundance table written")

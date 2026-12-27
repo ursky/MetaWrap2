@@ -103,3 +103,43 @@ def test_a_group_with_no_persistent_partition_is_still_flagged_suspect():
     )
     assert nothing.openness is None
     assert pan.suspect_groups([nothing]) == []
+
+
+def test_genomes_come_from_the_recorded_paths_whatever_the_bins_order(tmp_path):
+    """Folders sharing a basename get `_2` labels in -b order. dereplicate records each genome's
+    path, and pangenome uses it, so listing the folders the other way round still reads each
+    genome from its own file."""
+    folders = []
+    for sample in ("s1", "s2"):
+        folder = tmp_path / sample / "bins"
+        folder.mkdir(parents=True)
+        (folder / "bin_001.fasta").write_text(">c\nACGT\n")
+        folders.append(str(folder))
+    s1 = os.path.join(folders[0], "bin_001.fasta")
+    s2 = os.path.join(folders[1], "bin_001.fasta")
+    table = tmp_path / "clusters.tsv"
+    table.write_text(
+        "cluster\tgenome\tsource\trepresentative\tpath\n"
+        "cluster_0001\tbins__bin_001\tbins\tyes\t%s\n"
+        "cluster_0001\tbins__bin_001_2\tbins\tno\t%s\n" % (s1, s2)
+    )
+
+    # -b in the other order: the labels alone would swap the two genomes.
+    labelled = pan.genome_paths(list(reversed(folders)))
+    assert labelled == {"bins__bin_001": s2, "bins__bin_001_2": s1}
+    paths, moved = pan.resolve_genome_paths(labelled, pan.recorded_paths(str(table)))
+    assert paths == {"bins__bin_001": s1, "bins__bin_001_2": s2}
+    assert moved == ["bins__bin_001", "bins__bin_001_2"]
+
+    # A recorded genome whose folder was not given is left out, not replaced by another file.
+    paths, _moved = pan.resolve_genome_paths(
+        pan.genome_paths([folders[1]]), pan.recorded_paths(str(table))
+    )
+    assert paths == {"bins__bin_001_2": s2}
+
+
+def test_a_cluster_table_without_paths_falls_back_to_the_labels(tmp_path):
+    labelled = {"bins__bin_001": "/x/bin_001.fasta"}
+    table = tmp_path / "clusters.tsv"
+    table.write_text("cluster\tgenome\trepresentative\ncluster_0001\tbins__bin_001\tyes\n")
+    assert pan.resolve_genome_paths(labelled, pan.recorded_paths(str(table))) == (labelled, [])

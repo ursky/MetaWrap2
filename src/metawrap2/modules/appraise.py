@@ -37,6 +37,8 @@ from ._common import (
     error,
     fill_command,
     finish_run,
+    input_bytes,
+    item_progress,
     make_checkpoint,
     require_file,
     require_nonempty_dir,
@@ -277,36 +279,43 @@ def main(argv: List[str]) -> int:
         # derived from the file name; `labels` maps those back to MetaWrap2 sample names.
         per_sample: List[str] = []
         labels: dict = {}
-        for path in args.reads:
-            sample = _sample_name(path)
-            labels[_singlem_label(path)] = sample
-            table = os.path.join(otu_dir, "%s.otu%s" % (sample, TSV_SUFFIX))
-            if ckpt.todo("reads:%s" % sample):
-                comm("%s: finding marker genes in the reads" % sample)
-                rc = run(
-                    fill_command(
-                        SINGLEM_PIPE_READS,
-                        reads=path,
-                        out=table,
-                        metapackage=metapackage,
-                        threads=args.threads,
-                    ),
-                    env=env,
-                    tool="singlem pipe (reads)",
-                    check=False,
-                )
-                if rc != 0 or not os.path.isfile(table):
-                    warning("singlem pipe failed on %s; that sample is not appraised" % sample)
-                    continue
-                ckpt.done("reads:%s" % sample)
-            per_sample.append(table)
-            markers = _count_rows(table)
-            if markers == 0:
-                warning(
-                    "%s: no marker genes found. Single-copy markers are about 0.05%% of reads, so "
-                    "a shallow or subsampled file can have none. Sequence deeper or use the full "
-                    "read file" % sample
-                )
+        # singlem's time grows with the reads, so progress is in read bytes.
+        with item_progress(
+            "appraise: singlem on reads", input_bytes(args.reads), unit="B", unit_scale=True
+        ) as count:
+            for path in args.reads:
+                sample = _sample_name(path)
+                labels[_singlem_label(path)] = sample
+                table = os.path.join(otu_dir, "%s.otu%s" % (sample, TSV_SUFFIX))
+                if ckpt.todo("reads:%s" % sample):
+                    comm("%s: finding marker genes in the reads" % sample)
+                    rc = run(
+                        fill_command(
+                            SINGLEM_PIPE_READS,
+                            reads=path,
+                            out=table,
+                            metapackage=metapackage,
+                            threads=args.threads,
+                        ),
+                        env=env,
+                        tool="singlem pipe (reads)",
+                        check=False,
+                    )
+                    count.done(input_bytes([path]))
+                    if rc != 0 or not os.path.isfile(table):
+                        warning("singlem pipe failed on %s; that sample is not appraised" % sample)
+                        continue
+                    ckpt.done("reads:%s" % sample)
+                else:
+                    count.skip(input_bytes([path]))
+                per_sample.append(table)
+                markers = _count_rows(table)
+                if markers == 0:
+                    warning(
+                        "%s: no marker genes found. Single-copy markers are about 0.05%% of reads, so "
+                        "a shallow or subsampled file can have none. Sequence deeper or use the full "
+                        "read file" % sample
+                    )
 
         if not per_sample:
             error("no sample produced a marker profile, so there is nothing to appraise")

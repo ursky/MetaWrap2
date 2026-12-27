@@ -89,3 +89,43 @@ def test_the_lockfile_stays_at_version_3():
     """Cargo writes version 4 from 1.78 on, and an older cargo cannot parse it."""
     lock = Path(ie.MW2NORM_SRC, "Cargo.lock").read_text()
     assert "\nversion = 3\n" in lock
+
+
+def test_cargo_writes_outside_the_installed_package(monkeypatch):
+    """The source sits in the installed package, which a shared or system install cannot write."""
+    seen = {}
+
+    def fake_call(cmd, cwd=None, env=None, **kw):
+        seen["env"] = env
+        return 1
+
+    monkeypatch.setattr(ie.subprocess, "call", fake_call)
+    ie.build_mw2norm("metawrap2-norm", io.StringIO())
+
+    build_dir = seen["env"]["CARGO_TARGET_DIR"]
+    assert not build_dir.startswith(ie.MW2NORM_SRC)
+    assert not os.path.exists(build_dir), "the temporary build directory is removed afterwards"
+
+
+@pytest.mark.parametrize("present", [(), ("mw2norm",), ("mw2norm", "mw2depth")])
+def test_an_existing_norm_env_without_its_binaries_is_compiled_into(
+    present, tmp_path, monkeypatch, capsys
+):
+    """A failed compile left the env behind, and a plain re-run skipped it as already there."""
+    prefix = tmp_path / "metawrap2-norm"
+    (prefix / "bin").mkdir(parents=True)
+    for tool in present:
+        (prefix / "bin" / tool).write_text("")
+    compiled = []
+    monkeypatch.setattr(ie, "ensure_mamba", lambda: True)
+    monkeypatch.setattr(ie, "conda_env_exists", lambda env: True)
+    monkeypatch.setattr(ie, "env_prefix", lambda env: str(prefix))
+    monkeypatch.setattr(ie, "build_mw2norm", lambda env, fh: compiled.append(env) or 0)
+
+    assert ie.main(["norm", "--no-test", "--log-dir", str(tmp_path / "logs")]) == 0
+
+    if len(present) == 2:
+        assert compiled == []
+        assert "already exists" in capsys.readouterr().out
+    else:
+        assert compiled == ["metawrap2-norm"]

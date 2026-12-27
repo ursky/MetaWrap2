@@ -321,3 +321,16 @@ def test_every_container_recipe_states_its_own_path(recipe):
         if "containers/" in line and "packaging/containers/" not in line
     ]
     assert not stale, "%s refers to the pre-move path: %s" % (recipe, stale)
+
+
+def test_the_noarch_conda_recipe_uses_no_python_selectors():
+    """conda-build evaluates a selector once, on the build interpreter, for a noarch package.
+
+    `tomli  # [py<311]` was therefore dropped from a package built on Python 3.11 or later, and
+    that package then failed to import on the 3.10 its `python >=3.10` allows.
+    """
+    recipe = read(os.path.join("packaging", "conda_pkg", "meta.yaml"))
+    assert re.search(r"^\s*noarch:\s*python", recipe, re.MULTILINE)
+    selectors = re.findall(r"^\s*-[^#\n]*#\s*\[[^\]]*\]", recipe, re.MULTILINE)
+    assert not selectors, "selectors in a noarch recipe: %s" % selectors
+    assert re.search(r"^\s*-\s*tomli\b", recipe, re.MULTILINE)

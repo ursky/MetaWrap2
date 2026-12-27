@@ -9,8 +9,11 @@ The algorithm matches jgi's so numbers stay comparable with earlier measurements
 
 * Reads are filtered by mapping quality (``min_map_qual``) and alignment identity
   (``percent_identity``); unmapped, secondary, QC-failed and duplicate records are excluded. The
-  identity floor is 90%, the only change from jgi's defaults (97%); see :data:`PERCENT_IDENTITY`
-  for the measurement, including 26% fewer clean bins at 97% on strain-rich data.
+  identity floor is 90% where jgi's default is 97%; see :data:`PERCENT_IDENTITY` for the
+  measurement, including 26% fewer clean bins at 97% on strain-rich data. Identity is NM over the
+  read's query length, soft clips included, where jgi divides by the aligned length (see
+  :func:`metawrap2.sam.identity_expression`), so ``percent_identity=97`` gives a table close to
+  jgi's but not the same one.
 * ``edge_bases`` (75) are trimmed from each contig end before averaging, because coverage drops
   where reads cannot overhang the edge, which biases short contigs most. A contig of
   ``<= 2 * edge_bases`` is measured whole.
@@ -45,6 +48,7 @@ the table is identical; :func:`fast_consumer` says which path a run takes.
 
 from __future__ import annotations
 
+import csv
 import os
 import shutil
 import subprocess
@@ -68,7 +72,8 @@ from .sam import EXCLUDED_FROM_DEPTH, identity_expression
 EDGE_BASES = 75
 #: Minimum alignment identity, in percent, for a read to count toward a contig's depth.
 #:
-#: 90 instead of jgi's 97, the only change from ``jgi_summarize_bam_contig_depths``' defaults.
+#: 90 instead of jgi's 97. (The identity denominator also differs from jgi's; see
+#: :func:`metawrap2.sam.identity_expression`.)
 #: 97 was inherited without evaluation. On CAMI2 GI it discards half the mapped bases against the
 #: true reference genomes (the gold assembly), where divergence is sequencing error plus strain
 #: variation.
@@ -480,6 +485,12 @@ def _accumulate_bam(
                     chunksize=CHUNK_ROWS,
                     dtype={"contig": str, "pos": np.int64, "depth": np.float64},
                     engine="c",
+                    # A contig may be called NA, nan, null or None, or start with a quote. With
+                    # pandas' defaults those became NaN (and lost their depth) or opened a quoted
+                    # field, so the table differed from the mw2depth one.
+                    keep_default_na=False,
+                    na_filter=False,
+                    quoting=csv.QUOTE_NONE,
                 )
                 for chunk in frames:
                     _accumulate(chunk, column, lengths, index, edge_bases, total, total_sq)
@@ -677,6 +688,8 @@ def _sample_name(bam: str) -> str:
 
 def read_depth_table(path: str) -> Tuple[List[str], pd.DataFrame]:
     """Read a depth table, returning its sample names and the frame. For tests and for scoring."""
-    frame = pd.read_csv(path, sep="\t")
+    frame = pd.read_csv(
+        path, sep="\t", keep_default_na=False, na_filter=False, quoting=csv.QUOTE_NONE
+    )
     samples = [c for c in frame.columns[3:] if not c.endswith("-var")]
     return samples, frame

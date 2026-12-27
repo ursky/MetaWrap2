@@ -27,7 +27,7 @@ class _Checkpoint:
     def __init__(self):
         self.finished = []
 
-    def todo(self, name):
+    def todo(self, name, params=None):
         return True
 
     def done(self, name):

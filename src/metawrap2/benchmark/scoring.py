@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import csv
 import json
+import math
 import os
 from dataclasses import dataclass
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
@@ -94,6 +95,44 @@ UNITS = {
 #: already normalised). A new metric gets this pooling by declaring one of these units in UNITS.
 _AVERAGED_UNITS = frozenset(("fraction", "index"))
 
+#: Metrics where a smaller value is the better result: costs, the grouping memory proxy and
+#: redundancy, and abundance error. :func:`value_against_cost` ranks these smallest first; every
+#: other metric is ranked largest first.
+LOWER_IS_BETTER = frozenset(
+    (
+        "wall_seconds",
+        "cpu_hours",
+        "peak_rss_bytes",
+        "max_group_kmers",
+        "grouping_redundancy",
+        "abundance_l1",
+        "abundance_missing_bins",
+    )
+)
+
+#: Peaks, pooled across samples by their maximum. Summing per-sample memory peaks gives a number
+#: no run ever reached.
+_MAX_POOLED = frozenset(("peak_rss_bytes", "max_group_kmers"))
+
+
+def _pooling(metric: str) -> str:
+    """How *metric* is combined across samples: ``max``, ``mean`` or ``sum``."""
+    if metric in _MAX_POOLED:
+        return "max"
+    if UNITS.get(metric, "") in _AVERAGED_UNITS:
+        return "mean"
+    return "sum"
+
+
+def _pool(metric: str, values: Sequence[float]) -> float:
+    how = _pooling(metric)
+    if how == "max":
+        return max(values)
+    if how == "mean":
+        return sum(values) / len(values)
+    return sum(values)
+
+
 #: Every metric the benchmark can record, which is what a comparison may declare. Checked by
 #: :func:`metawrap2.benchmark.registry.load_configurations`: a comparison that names a metric no
 #: scorer emits is never ranked on it and prints nothing about it, so the question it was added to
@@ -107,6 +146,20 @@ KNOWN_METRICS = frozenset(
 #: Byte lookup marking Phred+33 quality characters of 30 or better (ASCII 63, ``?``, and up). Used
 #: with :meth:`bytes.translate` so the Q30 count runs in C instead of a per-base Python loop.
 _Q30_BYTES = bytes(1 if i >= 63 else 0 for i in range(256))
+
+
+def _format_value(value: Any) -> str:
+    """*value* as text that reads back to the same float.
+
+    A whole number is written without a decimal point (``12``, not ``12.0``); anything else uses
+    ``repr``, the shortest text that round-trips. ``%g`` kept six significant digits, so large
+    totals such as base counts and k-mer counts were rounded on the way out.
+    """
+    if not isinstance(value, float):
+        return str(value)
+    if math.isfinite(value) and value.is_integer() and abs(value) < 2**53:
+        return str(int(value))
+    return repr(value)
 
 
 @dataclass(frozen=True)
@@ -130,7 +183,7 @@ class Row:
             "sample": self.sample,
             "metric": self.metric,
             # Not rounded, so later calculations keep full precision.
-            "value": ("%g" % self.value) if isinstance(self.value, float) else str(self.value),
+            "value": _format_value(self.value),
             "unit": self.unit or UNITS.get(self.metric, ""),
             "source": self.source,
         }
@@ -504,9 +557,11 @@ def value_against_cost(
 ) -> List[Scored]:
     """Pair each variant's *metric* against its *cost_metric*, best on the metric first.
 
+    "Best" is the smallest value for a metric in :data:`LOWER_IS_BETTER` and the largest otherwise.
     Rows are combined across samples, giving one result per variant. Counts and durations are
     summed. Metrics whose unit is a fraction or an index are averaged (unweighted), since summing
-    them would favour variants measured on more samples. Cost is always summed. A figure that needs
+    them would favour variants measured on more samples. Peaks (:data:`_MAX_POOLED`) take the
+    maximum. The cost is pooled by the same rules as a metric of that name. A figure that needs
     weighted pooling must be recorded already pooled, with an empty sample; :attr:`Scored.samples`
     shows how many rows were combined.
 
@@ -524,38 +579,40 @@ def value_against_cost(
             continue
         latest[(row.dataset, row.comparison, row.variant, row.sample, row.metric)] = row
 
-    values: Dict[Tuple[str, str, str], float] = {}
-    counts: Dict[Tuple[str, str, str], int] = {}
-    costs: Dict[Tuple[str, str, str], float] = {}
+    values: Dict[Tuple[str, str, str], List[float]] = {}
+    costs: Dict[Tuple[str, str, str], List[float]] = {}
     for row in latest.values():
         key = (row.dataset, row.comparison, row.variant)
         if row.metric == metric:
-            values[key] = values.get(key, 0.0) + row.value
-            counts[key] = counts.get(key, 0) + 1
+            values.setdefault(key, []).append(row.value)
             # `--metric cpu_hours --cost-metric cpu_hours` asks for one metric beside itself. Count
             # the row as the cost too, so the cost column is the cost and not "unmeasured".
             if metric == cost_metric:
-                costs[key] = costs.get(key, 0.0) + row.value
+                costs.setdefault(key, []).append(row.value)
         else:
-            costs[key] = costs.get(key, 0.0) + row.value
+            costs.setdefault(key, []).append(row.value)
 
-    averaged = UNITS.get(metric, "") in _AVERAGED_UNITS
     out = [
         Scored(
             dataset=dataset,
             comparison=comparison,
             variant=variant,
             metric=metric,
-            value=(value / counts[(dataset, comparison, variant)]) if averaged else value,
+            value=_pool(metric, found),
             cost_metric=cost_metric,
-            cost=costs.get((dataset, comparison, variant), 0.0),
+            cost=(
+                _pool(cost_metric, costs[(dataset, comparison, variant)])
+                if (dataset, comparison, variant) in costs
+                else 0.0
+            ),
             is_default=variant in defaults,
-            samples=counts[(dataset, comparison, variant)],
+            samples=len(found),
         )
-        for (dataset, comparison, variant), value in values.items()
+        for (dataset, comparison, variant), found in values.items()
     ]
-    # Ties on the metric are broken by lower cost.
-    out.sort(key=lambda r: (-r.value, r.cost or float("inf")))
+    # Best first, in the metric's own direction. Ties on the metric are broken by lower cost.
+    sign = 1.0 if metric in LOWER_IS_BETTER else -1.0
+    out.sort(key=lambda r: (sign * r.value, r.cost or float("inf")))
     return out
 
 
@@ -574,21 +631,32 @@ def format_scores(scored: Sequence[Scored]) -> str:
     lines.extend("  " + r.describe() for r in scored)
     lines.append("")
     lines.append(
-        "  Ranked on %s. %s is shown for reference and is not used as a denominator:\n"
-        "  a quality-per-cost ratio favours the cheapest variant. A ranking on that ratio once\n"
-        "  chose a default that recovered fewer genomes than the tool it replaced."
-        % (head.metric, head.cost_metric)
+        "  Ranked on %s, %s first. %s is shown for reference and is not used as a\n"
+        "  denominator: a quality-per-cost ratio favours the cheapest variant. A ranking on that\n"
+        "  ratio once chose a default that recovered fewer genomes than the tool it replaced."
+        % (
+            head.metric,
+            "lowest" if head.metric in LOWER_IS_BETTER else "highest",
+            head.cost_metric,
+        )
     )
     # State how the value was pooled over samples, so a reader can recompute it.
     per_variant = ", ".join("%s over %d" % (r.variant, r.samples) for r in scored)
-    if UNITS.get(head.metric, "") in _AVERAGED_UNITS:
-        if max(r.samples for r in scored) > 1:
+    if max(r.samples for r in scored) > 1:
+        how = _pooling(head.metric)
+        if how == "mean":
             lines.append(
-                "  %s is a %s, so it is the unweighted mean over each variant's samples: %s.\n"
-                "  The cost column is a total." % (head.metric, UNITS[head.metric], per_variant)
+                "  %s is a %s, so it is the unweighted mean over each variant's samples: %s."
+                % (head.metric, UNITS[head.metric], per_variant)
             )
-    elif max(r.samples for r in scored) > 1:
-        lines.append("  The value is a total over the rows in the samples column, as the cost is.")
+        elif how == "max":
+            lines.append("  The value is the highest of the rows in the samples column.")
+        else:
+            lines.append("  The value is a total over the rows in the samples column.")
+        lines.append(
+            "  The cost column is %s."
+            % ("the highest per-sample value" if _pooling(head.cost_metric) == "max" else "a total")
+        )
     # The results TSV is appended to and shared by every run of a dataset, so one variant can end
     # up measured on more samples than another (a re-run with --max-samples, or a single --variant
     # on a larger subset). A summed metric then ranks on the sample count.
@@ -603,9 +671,14 @@ def format_scores(scored: Sequence[Scored]) -> str:
                 (
                     "Each value is a mean, so it is still per sample, but it rests on fewer "
                     "samples for some variants."
-                    if UNITS.get(head.metric, "") in _AVERAGED_UNITS
-                    else "The values are sums, so the variant with more samples is ahead by "
-                    "construction."
+                    if _pooling(head.metric) == "mean"
+                    else (
+                        "Each value is a peak, so a variant measured on more samples has had "
+                        "more chances to reach a high one."
+                        if _pooling(head.metric) == "max"
+                        else "The values are sums, so the variant with more samples is ahead by "
+                        "construction."
+                    )
                 ),
             )
         )
